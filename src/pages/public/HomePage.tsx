@@ -3,7 +3,7 @@ import { Link } from 'react-router-dom';
 import { ArrowRight } from 'lucide-react';
 import { ChannelPerformanceChart, type ChartMode } from '../../components/charts/ChannelPerformanceChart';
 import { FaqAccordion } from '../../components/marketing/FaqAccordion';
-import { PricingSection } from '../../components/marketing/PricingSection';
+import { HowItWorksSection } from '../../components/marketing/HowItWorksSection';
 import { DemoPreviewNotice } from '../../components/ui/DemoPreviewNotice';
 import { SafeImage } from '../../components/ui/SafeImage';
 import { DEMO_DAILY_SERIES_30D } from '../../data/demoPreview';
@@ -316,10 +316,10 @@ export function HomePage() {
         </div>
       </section>
 
-      {/* Pricing Preview */}
+      {/* How It Works */}
       <section className="border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#080D1A]">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-20">
-          <PricingSection compact />
+          <HowItWorksSection />
         </div>
       </section>
 

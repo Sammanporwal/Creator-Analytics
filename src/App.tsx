@@ -6,6 +6,7 @@ import { ThemeProvider } from './context/ThemeContext';
 import { NotFoundPage } from './pages/NotFoundPage';
 import { LoginPage } from './pages/auth/LoginPage';
 import { RegisterPage } from './pages/auth/RegisterPage';
+import { DashboardComparePage } from './pages/dashboard/DashboardComparePage';
 import { DashboardGrowthPage } from './pages/dashboard/DashboardGrowthPage';
 import { DashboardInstagramPage } from './pages/dashboard/DashboardInstagramPage';
 import { DashboardOverviewPage } from './pages/dashboard/DashboardOverviewPage';
@@ -22,7 +23,6 @@ import { ContactPage } from './pages/public/ContactPage';
 import { FeaturesPage } from './pages/public/FeaturesPage';
 import { HomePage } from './pages/public/HomePage';
 import { InstagramAnalyticsPage } from './pages/public/InstagramAnalyticsPage';
-import { PricingPage } from './pages/public/PricingPage';
 import { YouTubeAnalyticsPage } from './pages/public/YouTubeAnalyticsPage';
 
 export default function App() {
@@ -61,14 +61,6 @@ export default function App() {
             element={
               <PublicLayout>
                 <InstagramAnalyticsPage />
-              </PublicLayout>
-            }
-          />
-          <Route
-            path="/pricing"
-            element={
-              <PublicLayout>
-                <PricingPage />
               </PublicLayout>
             }
           />
@@ -171,6 +163,14 @@ export default function App() {
             element={
               <DashboardLayout>
                 <DashboardGrowthPage />
+              </DashboardLayout>
+            }
+          />
+          <Route
+            path="/app/compare"
+            element={
+              <DashboardLayout>
+                <DashboardComparePage />
               </DashboardLayout>
             }
           />

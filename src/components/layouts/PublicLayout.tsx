@@ -8,7 +8,6 @@ const PRIMARY_NAV = [
   { to: '/features', label: 'Features' },
   { to: '/youtube-analytics', label: 'YouTube' },
   { to: '/instagram-analytics', label: 'Instagram' },
-  { to: '/pricing', label: 'Pricing' },
   { to: '/blog', label: 'Blog' },
 ];
 
@@ -166,11 +165,6 @@ export function PublicLayout({ children }: { children: ReactNode }) {
                 <li>
                   <Link to="/instagram-analytics" className="hover:text-slate-900 dark:hover:text-white transition-colors">
                     Instagram Analytics
-                  </Link>
-                </li>
-                <li>
-                  <Link to="/pricing" className="hover:text-slate-900 dark:hover:text-white transition-colors">
-                    Pricing
                   </Link>
                 </li>
               </ul>

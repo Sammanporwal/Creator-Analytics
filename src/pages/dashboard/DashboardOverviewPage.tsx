@@ -15,7 +15,10 @@ import {
   type DatePreset,
 } from '../../data/demoAnalytics';
 
+type PlatformFilter = 'all' | 'youtube' | 'instagram';
+
 export function DashboardOverviewPage() {
+  const [platform, setPlatform] = useState<PlatformFilter>('all');
   const [preset, setPreset] = useState<DatePreset>('30d');
   const [customStart, setCustomStart] = useState(DEMO_DATE_BOUNDS.min);
   const [customEnd, setCustomEnd] = useState(DEMO_DATE_BOUNDS.max);
@@ -29,56 +32,56 @@ export function DashboardOverviewPage() {
   const summary = useMemo(() => summarizeSeries(series), [series]);
 
   const recentUploads = useMemo(() => {
-    const combined = [
-      ...DEMO_YOUTUBE_VIDEOS.map((v) => ({
-        id: v.id,
-        platform: 'YouTube' as const,
-        title: v.title,
-        uploadDate: v.uploadDate,
-        uploadLabel: v.uploadLabel,
-        duration: v.duration,
-        thumbnailSrc: v.thumbnailSrc,
-        accent: v.thumbnailAccent,
-        views: v.views,
-        to: `/app/videos/${v.id}`,
-      })),
-      ...DEMO_INSTAGRAM_REELS.map((r) => ({
-        id: r.id,
-        platform: 'Instagram' as const,
-        title: r.caption,
-        uploadDate: r.uploadDate,
-        uploadLabel: r.uploadLabel,
-        duration: r.duration,
-        thumbnailSrc: r.thumbnailSrc,
-        accent: r.thumbnailAccent,
-        views: r.views,
-        to: `/app/reels/${r.id}`,
-      })),
-    ];
+    const yt = DEMO_YOUTUBE_VIDEOS.map((v) => ({
+      id: v.id,
+      platform: 'YouTube' as const,
+      title: v.title,
+      uploadDate: v.uploadDate,
+      uploadLabel: v.uploadLabel,
+      duration: v.duration,
+      thumbnailSrc: v.thumbnailSrc,
+      accent: v.thumbnailAccent,
+      views: v.views,
+      to: `/app/videos/${v.id}`,
+    }));
+    const ig = DEMO_INSTAGRAM_REELS.map((r) => ({
+      id: r.id,
+      platform: 'Instagram' as const,
+      title: r.caption,
+      uploadDate: r.uploadDate,
+      uploadLabel: r.uploadLabel,
+      duration: r.duration,
+      thumbnailSrc: r.thumbnailSrc,
+      accent: r.thumbnailAccent,
+      views: r.views,
+      to: `/app/reels/${r.id}`,
+    }));
+    const combined =
+      platform === 'youtube' ? yt : platform === 'instagram' ? ig : [...yt, ...ig];
     return combined.sort((a, b) => (a.uploadDate < b.uploadDate ? 1 : -1)).slice(0, 5);
-  }, []);
+  }, [platform]);
 
   const topContent = useMemo(() => {
-    const combined = [
-      ...DEMO_YOUTUBE_VIDEOS.map((v) => ({
-        id: v.id,
-        platform: 'YouTube' as const,
-        title: v.title,
-        views: v.views,
-        secondary: `${v.watchHours.toLocaleString()} watch hrs`,
-        to: `/app/videos/${v.id}`,
-      })),
-      ...DEMO_INSTAGRAM_REELS.map((r) => ({
-        id: r.id,
-        platform: 'Instagram' as const,
-        title: r.caption,
-        views: r.views,
-        secondary: `${r.saves.toLocaleString()} saves`,
-        to: `/app/reels/${r.id}`,
-      })),
-    ];
+    const yt = DEMO_YOUTUBE_VIDEOS.map((v) => ({
+      id: v.id,
+      platform: 'YouTube' as const,
+      title: v.title,
+      views: v.views,
+      secondary: `${v.watchHours.toLocaleString()} watch hrs`,
+      to: `/app/videos/${v.id}`,
+    }));
+    const ig = DEMO_INSTAGRAM_REELS.map((r) => ({
+      id: r.id,
+      platform: 'Instagram' as const,
+      title: r.caption,
+      views: r.views,
+      secondary: `${r.saves.toLocaleString()} saves`,
+      to: `/app/reels/${r.id}`,
+    }));
+    const combined =
+      platform === 'youtube' ? yt : platform === 'instagram' ? ig : [...yt, ...ig];
     return combined.sort((a, b) => b.views - a.views).slice(0, 5);
-  }, []);
+  }, [platform]);
 
   const platformComparisonData = useMemo(
     () => [
@@ -94,23 +97,86 @@ export function DashboardOverviewPage() {
     [summary]
   );
 
+  const viewsSeries = useMemo(() => {
+    const list = [];
+    if (platform === 'all' || platform === 'youtube') {
+      list.push({ dataKey: 'youtubeViews', label: 'YouTube Views', color: '#dc2626' });
+    }
+    if (platform === 'all' || platform === 'instagram') {
+      list.push({ dataKey: 'instagramViews', label: 'Instagram Views', color: '#a21caf' });
+    }
+    return list;
+  }, [platform]);
+
+  const engagementSeries = useMemo(() => {
+    if (platform === 'youtube') {
+      return [
+        { dataKey: 'youtubeLikes', label: 'YouTube Likes', color: '#dc2626' },
+        { dataKey: 'youtubeComments', label: 'YouTube Comments', color: '#1d4ed8' },
+      ];
+    }
+    if (platform === 'instagram') {
+      return [
+        { dataKey: 'instagramLikes', label: 'Instagram Likes', color: '#a21caf' },
+        { dataKey: 'instagramSaves', label: 'Instagram Saves', color: '#0f766e' },
+        { dataKey: 'instagramShares', label: 'Instagram Shares', color: '#1d4ed8' },
+      ];
+    }
+    return [
+      { dataKey: 'youtubeLikes', label: 'YouTube Likes', color: '#dc2626' },
+      { dataKey: 'instagramLikes', label: 'Instagram Likes', color: '#a21caf' },
+      { dataKey: 'youtubeComments', label: 'YT Comments', color: '#1d4ed8' },
+    ];
+  }, [platform]);
+
   return (
     <div className="space-y-8">
-      <div className="flex flex-col xl:flex-row xl:items-end justify-between gap-4">
-        <div className="space-y-1">
-          <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
-            Overview
-          </h1>
-          <p className="text-sm text-slate-600 dark:text-slate-400">
-            Combined YouTube and Instagram performance snapshot across {series.length}{' '}
-            {series.length === 1 ? 'day' : 'days'}.
-          </p>
+      <div className="flex flex-col gap-4">
+        <div className="flex flex-col xl:flex-row xl:items-end justify-between gap-4">
+          <div className="space-y-1">
+            <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
+              Overview Dashboard
+            </h1>
+            <p className="text-sm text-slate-600 dark:text-slate-400">
+              Know Your Growth. Every Single Day. · Showing {series.length}{' '}
+              {series.length === 1 ? 'day' : 'days'} ({platform === 'all' ? 'All platforms' : platform === 'youtube' ? 'YouTube' : 'Instagram'}).
+            </p>
+          </div>
+
+          <div
+            role="tablist"
+            aria-label="Platform filter"
+            className="inline-flex items-center p-1 rounded-lg bg-slate-200/70 dark:bg-slate-800/80 border border-slate-200/80 dark:border-slate-700/80 self-start xl:self-auto"
+          >
+            {(
+              [
+                { id: 'all', label: 'All Platforms' },
+                { id: 'youtube', label: 'YouTube' },
+                { id: 'instagram', label: 'Instagram' },
+              ] as const
+            ).map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                role="tab"
+                aria-selected={platform === item.id}
+                onClick={() => setPlatform(item.id)}
+                className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                  platform === item.id
+                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
         </div>
 
         <DateRangeBar
           preset={preset}
           onPresetChange={setPreset}
-          presets={['today', '7d', '30d', '90d', '365d', 'custom']}
+          presets={['today', 'yesterday', '7d', '30d', '90d', '365d', 'custom']}
           customStart={customStart}
           customEnd={customEnd}
           onCustomChange={(s, e) => {
@@ -122,42 +188,64 @@ export function DashboardOverviewPage() {
 
       <DemoPreviewNotice
         title="DEMO DATA"
-        description="All figures, charts, uploads, and comparisons below are sample demo data. Real YouTube Data API and Instagram Graph API integrations are not connected yet."
+        description="All figures, charts, uploads, and comparisons below are sample demo data. Real YouTube and Instagram APIs are not connected yet."
       />
 
-      {/* Primary KPI Grid (all requested overview metrics) */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-4">
-        <KpiCard
-          label="YouTube views"
-          value={summary.youtubeViews.toLocaleString()}
-          meta="DEMO DATA"
-        />
-        <KpiCard
-          label="Instagram views"
-          value={summary.instagramViews.toLocaleString()}
-          meta="DEMO DATA"
-        />
-        <KpiCard
-          label="Likes & comments"
-          value={(summary.totalLikes + summary.totalComments).toLocaleString()}
-          meta={`${summary.totalLikes.toLocaleString()} likes · ${summary.totalComments.toLocaleString()} comments`}
-        />
-        <KpiCard
-          label="YT subscribers"
-          value={summary.youtubeSubsCurrent.toLocaleString()}
-          meta={`${summary.youtubeSubsNet >= 0 ? '+' : ''}${summary.youtubeSubsNet.toLocaleString()} in period`}
-        />
-        <KpiCard
-          label="IG followers"
-          value={summary.instagramFollowersCurrent.toLocaleString()}
-          meta={`${summary.instagramFollowersNet >= 0 ? '+' : ''}${summary.instagramFollowersNet.toLocaleString()} in period`}
-        />
-        <KpiCard
-          label="Watch time"
-          value={`${summary.youtubeWatchHours.toLocaleString()} hrs`}
-          meta="YouTube DEMO DATA"
-        />
-      </div>
+      {/* Platform-Aware KPI Cards */}
+      {platform === 'all' && (
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-4">
+          <KpiCard label="YouTube views" value={summary.youtubeViews.toLocaleString()} meta="DEMO DATA" />
+          <KpiCard label="Instagram views" value={summary.instagramViews.toLocaleString()} meta="DEMO DATA" />
+          <KpiCard
+            label="Likes & comments"
+            value={(summary.totalLikes + summary.totalComments).toLocaleString()}
+            meta={`${summary.totalLikes.toLocaleString()} likes · ${summary.totalComments.toLocaleString()} comments`}
+          />
+          <KpiCard
+            label="YT subscribers"
+            value={summary.youtubeSubsCurrent.toLocaleString()}
+            meta={`${summary.youtubeSubsNet >= 0 ? '+' : ''}${summary.youtubeSubsNet.toLocaleString()} in period`}
+          />
+          <KpiCard
+            label="IG followers"
+            value={summary.instagramFollowersCurrent.toLocaleString()}
+            meta={`${summary.instagramFollowersNet >= 0 ? '+' : ''}${summary.instagramFollowersNet.toLocaleString()} in period`}
+          />
+          <KpiCard
+            label="Watch time"
+            value={`${summary.youtubeWatchHours.toLocaleString()} hrs`}
+            meta="YouTube DEMO DATA"
+          />
+        </div>
+      )}
+
+      {platform === 'youtube' && (
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
+          <KpiCard label="YouTube views" value={summary.youtubeViews.toLocaleString()} meta="DEMO DATA" />
+          <KpiCard label="Likes" value={summary.youtubeLikes.toLocaleString()} meta="DEMO DATA" />
+          <KpiCard label="Comments" value={summary.youtubeComments.toLocaleString()} meta="DEMO DATA" />
+          <KpiCard label="Watch time" value={`${summary.youtubeWatchHours.toLocaleString()} hrs`} meta="DEMO DATA" />
+          <KpiCard
+            label="YT subscribers"
+            value={summary.youtubeSubsCurrent.toLocaleString()}
+            meta={`${summary.youtubeSubsNet >= 0 ? '+' : ''}${summary.youtubeSubsNet.toLocaleString()} net`}
+          />
+        </div>
+      )}
+
+      {platform === 'instagram' && (
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
+          <KpiCard label="Instagram views" value={summary.instagramViews.toLocaleString()} meta="DEMO DATA" />
+          <KpiCard label="Reach" value={summary.instagramReach.toLocaleString()} meta="DEMO DATA" />
+          <KpiCard label="Likes" value={summary.instagramLikes.toLocaleString()} meta="DEMO DATA" />
+          <KpiCard label="Saves & shares" value={(summary.instagramSaves + summary.instagramShares).toLocaleString()} meta="DEMO DATA" />
+          <KpiCard
+            label="IG followers"
+            value={summary.instagramFollowersCurrent.toLocaleString()}
+            meta={`${summary.instagramFollowersNet >= 0 ? '+' : ''}${summary.instagramFollowersNet.toLocaleString()} net`}
+          />
+        </div>
+      )}
 
       {/* Main Daily Chart */}
       <section className="p-6 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0B1120] space-y-5">
@@ -200,35 +288,18 @@ export function DashboardOverviewPage() {
                   : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
               }`}
             >
-              Likes &amp; comments
+              Engagement
             </button>
           </div>
         </div>
 
-        {chartTab === 'views' ? (
-          <MultiSeriesAreaChart
-            data={series as unknown as Array<Record<string, unknown>>}
-            xKey="label"
-            series={[
-              { dataKey: 'youtubeViews', label: 'YouTube Views', color: '#dc2626' },
-              { dataKey: 'instagramViews', label: 'Instagram Views', color: '#a21caf' },
-            ]}
-            height={320}
-            ariaLabel="Daily YouTube and Instagram views demo chart"
-          />
-        ) : (
-          <MultiSeriesAreaChart
-            data={series as unknown as Array<Record<string, unknown>>}
-            xKey="label"
-            series={[
-              { dataKey: 'youtubeLikes', label: 'YouTube Likes', color: '#dc2626' },
-              { dataKey: 'instagramLikes', label: 'Instagram Likes', color: '#a21caf' },
-              { dataKey: 'youtubeComments', label: 'YT Comments', color: '#1d4ed8' },
-            ]}
-            height={320}
-            ariaLabel="Daily likes and comments demo chart"
-          />
-        )}
+        <MultiSeriesAreaChart
+          data={series as unknown as Array<Record<string, unknown>>}
+          xKey="label"
+          series={chartTab === 'views' ? viewsSeries : engagementSeries}
+          height={320}
+          ariaLabel="Daily performance demo chart"
+        />
       </section>
 
       {/* Platform Comparison + Top Performing Content */}
@@ -244,10 +315,10 @@ export function DashboardOverviewPage() {
               </p>
             </div>
             <Link
-              to="/app/growth"
+              to="/app/compare"
               className="inline-flex items-center gap-1 text-xs font-medium text-blue-700 dark:text-blue-400 hover:underline whitespace-nowrap shrink-0"
             >
-              Full comparison
+              Content Comparison
               <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
             </Link>
           </div>
@@ -307,10 +378,10 @@ export function DashboardOverviewPage() {
           </h2>
           <div className="flex items-center gap-4 text-xs font-medium">
             <Link to="/app/videos" className="text-blue-700 dark:text-blue-400 hover:underline whitespace-nowrap">
-              All videos
+              YouTube Videos
             </Link>
             <Link to="/app/reels" className="text-blue-700 dark:text-blue-400 hover:underline whitespace-nowrap">
-              All Reels
+              Instagram Reels
             </Link>
           </div>
         </div>

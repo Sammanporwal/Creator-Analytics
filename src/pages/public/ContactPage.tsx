@@ -186,7 +186,7 @@ export function ContactPage() {
                     className="w-full px-3.5 py-2.5 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0B1120] text-slate-900 dark:text-white"
                   >
                     <option value="early_access">Early access</option>
-                    <option value="studio_plan">Studio plan inquiry</option>
+                    <option value="studio_plan">Team &amp; multi-channel inquiry</option>
                     <option value="technical">Technical question</option>
                     <option value="general">General feedback</option>
                   </select>

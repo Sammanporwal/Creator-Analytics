@@ -66,17 +66,6 @@ export const ROUTE_SEO_LIST: RouteSeoMeta[] = [
     schemaType: 'WebPage',
   },
   {
-    path: '/pricing',
-    title: 'Pricing Plans – Creator, Pro & Studio Tiers | CreatorPulse',
-    description:
-      'Compare transparent placeholder plans for solo creators, growing channels, and multi-channel production studios on CreatorPulse.',
-    indexable: true,
-    priority: '0.8',
-    changefreq: 'monthly',
-    ogType: 'website',
-    schemaType: 'WebPage',
-  },
-  {
     path: '/blog',
     title: 'Blog – Measurement Guides & Creator Data Strategy | CreatorPulse',
     description:
@@ -159,13 +148,19 @@ export const ROUTE_SEO_LIST: RouteSeoMeta[] = [
   },
   {
     path: '/app/growth',
-    title: 'Growth & Comparison | CreatorPulse',
-    description: 'Compare YouTube vs Instagram, videos, Reels, and growth periods.',
+    title: 'Growth Analytics | CreatorPulse',
+    description: 'Track daily, weekly, and monthly audience growth across YouTube and Instagram.',
+    indexable: false,
+  },
+  {
+    path: '/app/compare',
+    title: 'Content Comparison | CreatorPulse',
+    description: 'Compare YouTube vs Instagram, videos, and Reels side by side.',
     indexable: false,
   },
   {
     path: '/app/settings',
-    title: 'Settings | CreatorPulse',
+    title: 'Account Settings | CreatorPulse',
     description: 'Workspace appearance, preferences, and integration readiness.',
     indexable: false,
   },
@@ -248,12 +243,6 @@ export function buildStructuredData(meta: RouteSeoMeta, canonicalUrl: string): R
       operatingSystem: 'Web',
       url: canonicalUrl,
       description: meta.description,
-      offers: {
-        '@type': 'Offer',
-        price: '0',
-        priceCurrency: 'USD',
-        availability: 'https://schema.org/PreOrder',
-      },
     };
   }
 

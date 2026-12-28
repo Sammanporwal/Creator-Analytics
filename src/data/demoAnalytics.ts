@@ -2,7 +2,7 @@
  * DEMO DATA ONLY — PHASE 2 DASHBOARD UI.
  *
  * All metrics, daily histories, subscriber totals, videos, and Reels below are
- * deterministic sample datasets created solely to preview the Creator Analytics
+ * deterministic sample datasets created solely to preview the CreatorPulse
  * dashboard interface. No live YouTube or Instagram APIs are connected.
  */
 
@@ -341,6 +341,38 @@ const RAW_VIDEOS = [
     ctrPct: 9.1,
     description: 'Before-and-after comparison of 14 packaging tests focused on single focal subjects.',
   },
+  {
+    id: 'vid-color-grading-basics',
+    title: 'Color grading log footage for consistent skin tones',
+    format: 'Long-form' as const,
+    duration: '15:18',
+    daysAgo: 68,
+    thumbnailSrc: YT_THUMB_STUDIO,
+    thumbnailAccent: '#0369a1',
+    views: 34820,
+    likes: 2390,
+    comments: 173,
+    watchHours: 4120,
+    avgViewPct: 55.4,
+    ctrPct: 7.5,
+    description: 'Simple two-node correction workflow before applying a subtle filmic look.',
+  },
+  {
+    id: 'vid-hook-rewrites-short',
+    title: 'Rewriting weak video hooks in 45 seconds',
+    format: 'Short' as const,
+    duration: '0:45',
+    daysAgo: 74,
+    thumbnailSrc: YT_THUMB_HERO,
+    thumbnailAccent: '#1e40af',
+    views: 61900,
+    likes: 3720,
+    comments: 118,
+    watchHours: 640,
+    avgViewPct: 88.7,
+    ctrPct: 6.3,
+    description: 'Trimming throat-clearing intros down to a direct visual promise.',
+  },
 ];
 
 export const DEMO_YOUTUBE_VIDEOS: YouTubeVideoItem[] = RAW_VIDEOS.map((v, idx) => {
@@ -468,6 +500,54 @@ const RAW_REELS = [
     saves: 4190,
     completionPct: 70.6,
     audioLabel: 'Original audio · Audio Tip',
+  },
+  {
+    id: 'reel-color-palette',
+    caption: 'Building a consistent studio backdrop palette on a budget',
+    duration: '0:33',
+    daysAgo: 46,
+    thumbnailSrc: YT_THUMB_HERO,
+    thumbnailAccent: '#1d4ed8',
+    views: 59400,
+    reach: 48200,
+    likes: 3910,
+    comments: 138,
+    shares: 840,
+    saves: 2410,
+    completionPct: 61.5,
+    audioLabel: 'Original audio · Set Design',
+  },
+  {
+    id: 'reel-caption-rhythm',
+    caption: 'Subtitle sizing and pacing rules for silent mobile viewers',
+    duration: '0:22',
+    daysAgo: 53,
+    thumbnailSrc: IG_THUMB_REELS,
+    thumbnailAccent: '#a21caf',
+    views: 78100,
+    reach: 64300,
+    likes: 5140,
+    comments: 204,
+    shares: 1320,
+    saves: 2890,
+    completionPct: 74.2,
+    audioLabel: 'Original audio · Editing Tip',
+  },
+  {
+    id: 'reel-broll-stack',
+    caption: 'Three simple B-roll shots that elevate desk tutorials',
+    duration: '0:35',
+    daysAgo: 61,
+    thumbnailSrc: YT_THUMB_TEAM,
+    thumbnailAccent: '#0f766e',
+    views: 66200,
+    reach: 54700,
+    likes: 4430,
+    comments: 166,
+    shares: 1050,
+    saves: 2560,
+    completionPct: 63.1,
+    audioLabel: 'Minimal Pulse (instrumental)',
   },
 ];
 

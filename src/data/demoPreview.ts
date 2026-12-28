@@ -52,24 +52,6 @@ export interface BlogArticle {
   body: string[];
 }
 
-export interface PricingTier {
-  id: 'starter' | 'creator' | 'studio';
-  name: string;
-  audience: string;
-  monthlyPrice: number | null;
-  annualPrice: number | null;
-  description: string;
-  limits: {
-    channels: string;
-    history: string;
-    syncCadence: string;
-    exports: string;
-    seats: string;
-  };
-  features: string[];
-  highlighted?: boolean;
-}
-
 export interface FaqItem {
   question: string;
   answer: string;
@@ -287,70 +269,6 @@ export const BLOG_ARTICLES: BlogArticle[] = [
   },
 ];
 
-export const PRICING_TIERS: PricingTier[] = [
-  {
-    id: 'starter',
-    name: 'Starter',
-    audience: 'For solo creators tracking one channel',
-    monthlyPrice: 0,
-    annualPrice: 0,
-    description: 'Planned entry tier for evaluating daily snapshots and core video or Reel tables.',
-    limits: {
-      channels: '1 YouTube or Instagram profile',
-      history: '90 days rolling archive',
-      syncCadence: 'Daily snapshot (planned)',
-      exports: 'CSV export',
-      seats: '1 workspace member',
-    },
-    features: [
-      'Daily channel follower and reach snapshots',
-      'Individual video and Reel performance tables',
-      'Light and dark workspace themes',
-    ],
-  },
-  {
-    id: 'creator',
-    name: 'Creator',
-    audience: 'For cross-platform creators publishing weekly',
-    monthlyPrice: 19,
-    annualPrice: 15,
-    description: 'Planned tier for pairing YouTube long-form, Shorts, and Instagram Reels side by side.',
-    limits: {
-      channels: 'Up to 4 connected profiles',
-      history: '2 years historical archive',
-      syncCadence: 'Daily + manual refresh (planned)',
-      exports: 'CSV and PDF summaries',
-      seats: '2 workspace members',
-    },
-    features: [
-      'Unified YouTube and Instagram timeline charts',
-      'Launch comparisons at Day 1, 7, and 30',
-      'Scheduled weekly email digest (planned)',
-    ],
-    highlighted: true,
-  },
-  {
-    id: 'studio',
-    name: 'Studio',
-    audience: 'For production teams and talent managers',
-    monthlyPrice: 49,
-    annualPrice: 39,
-    description: 'Planned multi-channel workspace for agencies and studios managing creator rosters.',
-    limits: {
-      channels: 'Up to 15 connected profiles',
-      history: 'Unlimited archive retention',
-      syncCadence: 'Priority queue sync (planned)',
-      exports: 'CSV, PDF, and API export',
-      seats: '10 workspace members',
-    },
-    features: [
-      'Multi-channel rollup reporting across rosters',
-      'Role-based workspace access controls (planned)',
-      'Dedicated onboarding and custom retention rules',
-    ],
-  },
-];
-
 export const FAQ_ITEMS: FaqItem[] = [
   {
     question: 'Are YouTube and Instagram OAuth connections live right now?',
@@ -366,11 +284,6 @@ export const FAQ_ITEMS: FaqItem[] = [
     question: 'Are private dashboard routes blocked from search engines?',
     answer:
       'Yes. Routes under /app, /login, and /register send both server-side X-Robots-Tag: noindex, nofollow headers and HTML robots meta tags, and they are excluded from /robots.txt and /sitemap.xml.',
-  },
-  {
-    question: 'Are the prices shown final?',
-    answer:
-      'The pricing page shows placeholder tiers to establish layout structure, concrete feature limits, and billing cadence toggles prior to public launch.',
   },
   {
     question: 'How will API credentials be handled when integrations are added?',
