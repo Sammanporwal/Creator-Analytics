@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>CreatorPulse – Know Your Growth. Every Single Day.</title>
+    <meta
+      name="description"
+      content="CreatorPulse is a Daily YouTube and Instagram Analytics Platform. Know Your Growth. Every Single Day."
+    />
+    <meta name="robots" content="index, follow" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="CreatorPulse" />
+    <meta property="og:title" content="CreatorPulse – Know Your Growth. Every Single Day." />
+    <meta
+      property="og:description"
+      content="CreatorPulse is a Daily YouTube and Instagram Analytics Platform. Know Your Growth. Every Single Day."
+    />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="CreatorPulse – Know Your Growth. Every Single Day." />
+    <meta
+      name="twitter:description"
+      content="CreatorPulse is a Daily YouTube and Instagram Analytics Platform. Know Your Growth. Every Single Day."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var stored = localStorage.getItem('ca_theme');
+          var prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+          if (stored === 'dark' || (!stored && prefersDark)) {
+            document.documentElement.classList.add('dark');
+          } else {
+            document.documentElement.classList.remove('dark');
+          }
+        } catch (e) {}
+      })();
+    </script>
+    <!--SEO_HEAD_SLOT-->
+  </head>
+  <body class="bg-white text-slate-900 dark:bg-[#0B1120] dark:text-slate-100 antialiased selection:bg-blue-600/15 selection:text-blue-700 dark:selection:text-blue-300">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

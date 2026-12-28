@@ -1,0 +1,351 @@
+import { useMemo, useState } from 'react';
+import { Link } from 'react-router-dom';
+import { ArrowRight } from 'lucide-react';
+import { MultiSeriesAreaChart, MultiSeriesBarChart } from '../../components/charts/AnalyticsCharts';
+import { DateRangeBar } from '../../components/dashboard/DateRangeBar';
+import { KpiCard } from '../../components/dashboard/KpiCard';
+import { MediaThumbnail } from '../../components/dashboard/MediaThumbnail';
+import { DemoPreviewNotice } from '../../components/ui/DemoPreviewNotice';
+import {
+  DEMO_DATE_BOUNDS,
+  DEMO_INSTAGRAM_REELS,
+  DEMO_YOUTUBE_VIDEOS,
+  filterSeriesByDateRange,
+  summarizeSeries,
+  type DatePreset,
+} from '../../data/demoAnalytics';
+
+export function DashboardOverviewPage() {
+  const [preset, setPreset] = useState<DatePreset>('30d');
+  const [customStart, setCustomStart] = useState(DEMO_DATE_BOUNDS.min);
+  const [customEnd, setCustomEnd] = useState(DEMO_DATE_BOUNDS.max);
+  const [chartTab, setChartTab] = useState<'views' | 'engagement'>('views');
+
+  const series = useMemo(
+    () => filterSeriesByDateRange(preset, customStart, customEnd),
+    [preset, customStart, customEnd]
+  );
+
+  const summary = useMemo(() => summarizeSeries(series), [series]);
+
+  const recentUploads = useMemo(() => {
+    const combined = [
+      ...DEMO_YOUTUBE_VIDEOS.map((v) => ({
+        id: v.id,
+        platform: 'YouTube' as const,
+        title: v.title,
+        uploadDate: v.uploadDate,
+        uploadLabel: v.uploadLabel,
+        duration: v.duration,
+        thumbnailSrc: v.thumbnailSrc,
+        accent: v.thumbnailAccent,
+        views: v.views,
+        to: `/app/videos/${v.id}`,
+      })),
+      ...DEMO_INSTAGRAM_REELS.map((r) => ({
+        id: r.id,
+        platform: 'Instagram' as const,
+        title: r.caption,
+        uploadDate: r.uploadDate,
+        uploadLabel: r.uploadLabel,
+        duration: r.duration,
+        thumbnailSrc: r.thumbnailSrc,
+        accent: r.thumbnailAccent,
+        views: r.views,
+        to: `/app/reels/${r.id}`,
+      })),
+    ];
+    return combined.sort((a, b) => (a.uploadDate < b.uploadDate ? 1 : -1)).slice(0, 5);
+  }, []);
+
+  const topContent = useMemo(() => {
+    const combined = [
+      ...DEMO_YOUTUBE_VIDEOS.map((v) => ({
+        id: v.id,
+        platform: 'YouTube' as const,
+        title: v.title,
+        views: v.views,
+        secondary: `${v.watchHours.toLocaleString()} watch hrs`,
+        to: `/app/videos/${v.id}`,
+      })),
+      ...DEMO_INSTAGRAM_REELS.map((r) => ({
+        id: r.id,
+        platform: 'Instagram' as const,
+        title: r.caption,
+        views: r.views,
+        secondary: `${r.saves.toLocaleString()} saves`,
+        to: `/app/reels/${r.id}`,
+      })),
+    ];
+    return combined.sort((a, b) => b.views - a.views).slice(0, 5);
+  }, []);
+
+  const platformComparisonData = useMemo(
+    () => [
+      { metric: 'Views', youtube: summary.youtubeViews, instagram: summary.instagramViews },
+      { metric: 'Likes', youtube: summary.youtubeLikes, instagram: summary.instagramLikes },
+      { metric: 'Comments', youtube: summary.youtubeComments, instagram: summary.instagramComments },
+      {
+        metric: 'Net Audience',
+        youtube: Math.max(0, summary.youtubeSubsNet),
+        instagram: Math.max(0, summary.instagramFollowersNet),
+      },
+    ],
+    [summary]
+  );
+
+  return (
+    <div className="space-y-8">
+      <div className="flex flex-col xl:flex-row xl:items-end justify-between gap-4">
+        <div className="space-y-1">
+          <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
+            Overview
+          </h1>
+          <p className="text-sm text-slate-600 dark:text-slate-400">
+            Combined YouTube and Instagram performance snapshot across {series.length}{' '}
+            {series.length === 1 ? 'day' : 'days'}.
+          </p>
+        </div>
+
+        <DateRangeBar
+          preset={preset}
+          onPresetChange={setPreset}
+          presets={['today', '7d', '30d', '90d', '365d', 'custom']}
+          customStart={customStart}
+          customEnd={customEnd}
+          onCustomChange={(s, e) => {
+            setCustomStart(s);
+            setCustomEnd(e);
+          }}
+        />
+      </div>
+
+      <DemoPreviewNotice
+        title="DEMO DATA"
+        description="All figures, charts, uploads, and comparisons below are sample demo data. Real YouTube Data API and Instagram Graph API integrations are not connected yet."
+      />
+
+      {/* Primary KPI Grid (all requested overview metrics) */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-4">
+        <KpiCard
+          label="YouTube views"
+          value={summary.youtubeViews.toLocaleString()}
+          meta="DEMO DATA"
+        />
+        <KpiCard
+          label="Instagram views"
+          value={summary.instagramViews.toLocaleString()}
+          meta="DEMO DATA"
+        />
+        <KpiCard
+          label="Likes & comments"
+          value={(summary.totalLikes + summary.totalComments).toLocaleString()}
+          meta={`${summary.totalLikes.toLocaleString()} likes · ${summary.totalComments.toLocaleString()} comments`}
+        />
+        <KpiCard
+          label="YT subscribers"
+          value={summary.youtubeSubsCurrent.toLocaleString()}
+          meta={`${summary.youtubeSubsNet >= 0 ? '+' : ''}${summary.youtubeSubsNet.toLocaleString()} in period`}
+        />
+        <KpiCard
+          label="IG followers"
+          value={summary.instagramFollowersCurrent.toLocaleString()}
+          meta={`${summary.instagramFollowersNet >= 0 ? '+' : ''}${summary.instagramFollowersNet.toLocaleString()} in period`}
+        />
+        <KpiCard
+          label="Watch time"
+          value={`${summary.youtubeWatchHours.toLocaleString()} hrs`}
+          meta="YouTube DEMO DATA"
+        />
+      </div>
+
+      {/* Main Daily Chart */}
+      <section className="p-6 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0B1120] space-y-5">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="space-y-0.5">
+            <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
+              Daily performance
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              DEMO DATA · {series[0]?.date} to {series[series.length - 1]?.date}
+            </p>
+          </div>
+
+          <div
+            role="tablist"
+            aria-label="Overview chart metric"
+            className="inline-flex items-center p-1 rounded-lg bg-slate-100 dark:bg-slate-800/80 self-start"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={chartTab === 'views'}
+              onClick={() => setChartTab('views')}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                chartTab === 'views'
+                  ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+              }`}
+            >
+              Daily views
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={chartTab === 'engagement'}
+              onClick={() => setChartTab('engagement')}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                chartTab === 'engagement'
+                  ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+              }`}
+            >
+              Likes &amp; comments
+            </button>
+          </div>
+        </div>
+
+        {chartTab === 'views' ? (
+          <MultiSeriesAreaChart
+            data={series as unknown as Array<Record<string, unknown>>}
+            xKey="label"
+            series={[
+              { dataKey: 'youtubeViews', label: 'YouTube Views', color: '#dc2626' },
+              { dataKey: 'instagramViews', label: 'Instagram Views', color: '#a21caf' },
+            ]}
+            height={320}
+            ariaLabel="Daily YouTube and Instagram views demo chart"
+          />
+        ) : (
+          <MultiSeriesAreaChart
+            data={series as unknown as Array<Record<string, unknown>>}
+            xKey="label"
+            series={[
+              { dataKey: 'youtubeLikes', label: 'YouTube Likes', color: '#dc2626' },
+              { dataKey: 'instagramLikes', label: 'Instagram Likes', color: '#a21caf' },
+              { dataKey: 'youtubeComments', label: 'YT Comments', color: '#1d4ed8' },
+            ]}
+            height={320}
+            ariaLabel="Daily likes and comments demo chart"
+          />
+        )}
+      </section>
+
+      {/* Platform Comparison + Top Performing Content */}
+      <div className="grid grid-cols-1 xl:grid-cols-12 gap-6">
+        <section className="xl:col-span-6 p-6 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0B1120] space-y-5">
+          <div className="flex items-center justify-between gap-4">
+            <div className="space-y-0.5">
+              <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
+                Platform comparison
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Selected period totals · DEMO DATA
+              </p>
+            </div>
+            <Link
+              to="/app/growth"
+              className="inline-flex items-center gap-1 text-xs font-medium text-blue-700 dark:text-blue-400 hover:underline whitespace-nowrap shrink-0"
+            >
+              Full comparison
+              <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
+            </Link>
+          </div>
+          <MultiSeriesBarChart
+            data={platformComparisonData as unknown as Array<Record<string, unknown>>}
+            xKey="metric"
+            series={[
+              { dataKey: 'youtube', label: 'YouTube', color: '#dc2626' },
+              { dataKey: 'instagram', label: 'Instagram', color: '#a21caf' },
+            ]}
+            height={260}
+            ariaLabel="YouTube vs Instagram comparison demo bar chart"
+          />
+        </section>
+
+        <section className="xl:col-span-6 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0B1120] overflow-hidden">
+          <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-4">
+            <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
+              Top performing content
+            </h2>
+            <span className="text-xs text-slate-500 dark:text-slate-400">DEMO DATA</span>
+          </div>
+          <div className="divide-y divide-slate-200 dark:divide-slate-800">
+            {topContent.map((item, idx) => (
+              <Link
+                key={item.id}
+                to={item.to}
+                className="px-5 py-3.5 flex items-center justify-between gap-4 hover:bg-slate-50 dark:hover:bg-slate-900/60 transition-colors"
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <span className="font-mono text-xs text-slate-400 w-5 shrink-0 tabular-nums">
+                    0{idx + 1}
+                  </span>
+                  <div className="min-w-0">
+                    <p className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
+                      {item.title}
+                    </p>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      {item.platform} · {item.secondary}
+                    </p>
+                  </div>
+                </div>
+                <span className="font-mono text-xs font-medium tabular-nums text-slate-900 dark:text-slate-100 shrink-0">
+                  {item.views.toLocaleString()} views
+                </span>
+              </Link>
+            ))}
+          </div>
+        </section>
+      </div>
+
+      {/* Recent Uploads */}
+      <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0B1120] overflow-hidden">
+        <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-4">
+          <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
+            Recent uploads
+          </h2>
+          <div className="flex items-center gap-4 text-xs font-medium">
+            <Link to="/app/videos" className="text-blue-700 dark:text-blue-400 hover:underline whitespace-nowrap">
+              All videos
+            </Link>
+            <Link to="/app/reels" className="text-blue-700 dark:text-blue-400 hover:underline whitespace-nowrap">
+              All Reels
+            </Link>
+          </div>
+        </div>
+        <div className="divide-y divide-slate-200 dark:divide-slate-800">
+          {recentUploads.map((item) => (
+            <Link
+              key={item.id}
+              to={item.to}
+              className="px-5 py-3.5 flex items-center justify-between gap-4 hover:bg-slate-50 dark:hover:bg-slate-900/60 transition-colors"
+            >
+              <div className="flex items-center gap-3.5 min-w-0">
+                <MediaThumbnail
+                  src={item.thumbnailSrc}
+                  alt={item.title}
+                  variant={item.platform === 'YouTube' ? 'video' : 'reel'}
+                  duration={item.duration}
+                  accentColor={item.accent}
+                  className={item.platform === 'YouTube' ? 'w-20' : 'w-10'}
+                />
+                <div className="min-w-0">
+                  <p className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
+                    {item.title}
+                  </p>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    {item.platform} · Uploaded {item.uploadLabel}
+                  </p>
+                </div>
+              </div>
+              <span className="font-mono text-xs tabular-nums text-slate-700 dark:text-slate-300 shrink-0 hidden sm:inline">
+                {item.views.toLocaleString()} views
+              </span>
+            </Link>
+          ))}
+        </div>
+      </section>
+    </div>
+  );
+}
