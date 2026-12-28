@@ -160,8 +160,8 @@ export const ROUTE_SEO_LIST: RouteSeoMeta[] = [
   },
   {
     path: '/app/settings',
-    title: 'Account Settings | CreatorPulse',
-    description: 'Workspace appearance, preferences, and integration readiness.',
+    title: 'Settings & Privacy | CreatorPulse',
+    description: 'Guest tracking, optional OAuth connections, backend readiness, and workspace preferences.',
     indexable: false,
   },
 ];

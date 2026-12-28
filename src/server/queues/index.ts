@@ -3,8 +3,8 @@ import { getServerEnv } from '../config/env.js';
 /**
  * Queue architecture scaffold prepared for Redis + BullMQ.
  *
- * When REDIS_URL is configured and `bullmq` / `ioredis` workers are deployed,
- * each queue maps to a dedicated repeatable or event-driven background job.
+ * Guest-tracked public jobs do NOT require a mandatory user account; they reference
+ * `trackedChannelId` and `accessMode` ('public' vs 'connected').
  */
 
 export const QUEUE_NAMES = {
@@ -19,8 +19,9 @@ export const QUEUE_NAMES = {
 export type QueueName = (typeof QUEUE_NAMES)[keyof typeof QUEUE_NAMES];
 
 export interface SyncJobPayload {
-  channelId: string;
-  userId: string;
+  trackedChannelId: string;
+  connectedAccountId?: string;
+  accessMode: 'public' | 'connected';
   platform: 'youtube' | 'instagram';
   requestedAt: string;
   reason: 'scheduled_daily' | 'manual_refresh' | 'initial_backfill';
@@ -28,7 +29,7 @@ export interface SyncJobPayload {
 
 export interface ReportExportPayload {
   reportId: string;
-  userId: string;
+  trackingOwnerHash: string;
   dateRangeStart: string;
   dateRangeEnd: string;
   format: 'csv' | 'pdf';

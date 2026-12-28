@@ -1,5 +1,9 @@
 import { useEffect, useState } from 'react';
+import { Trash2 } from 'lucide-react';
+import { GuestChannelTracker } from '../../components/dashboard/GuestChannelTracker';
+import { OptionalOAuthCard } from '../../components/dashboard/OptionalOAuthCard';
 import { useTheme } from '../../context/ThemeContext';
+import { useTracking } from '../../context/TrackingContext';
 
 interface ReadinessItem {
   provider: string;
@@ -12,6 +16,8 @@ interface HealthResponse {
   integrations: {
     database: ReadinessItem;
     queue: ReadinessItem;
+    tokenEncryption: ReadinessItem;
+    youtubePublicApi: ReadinessItem;
     youtubeOAuth: ReadinessItem;
     instagramOAuth: ReadinessItem;
   };
@@ -19,7 +25,6 @@ interface HealthResponse {
 
 interface WorkspacePrefs {
   displayName: string;
-  email: string;
   workspaceName: string;
   timezone: string;
   syncHourUtc: string;
@@ -30,8 +35,7 @@ interface WorkspacePrefs {
 const PREFS_KEY = 'ca_workspace_prefs_v2';
 
 const DEFAULT_PREFS: WorkspacePrefs = {
-  displayName: 'Demo Creator',
-  email: 'creator@example.com',
+  displayName: 'Guest Workspace',
   workspaceName: 'CreatorPulse Studio',
   timezone: 'UTC',
   syncHourUtc: '02:00',
@@ -41,9 +45,9 @@ const DEFAULT_PREFS: WorkspacePrefs = {
 
 export function DashboardSettingsPage() {
   const { theme, setTheme } = useTheme();
+  const { clearLocalTracking, trackingId, channels } = useTracking();
   const [prefs, setPrefs] = useState<WorkspacePrefs>(DEFAULT_PREFS);
   const [savedSection, setSavedSection] = useState<string | null>(null);
-  const [platformNotice, setPlatformNotice] = useState<string | null>(null);
   const [readiness, setReadiness] = useState<HealthResponse['integrations'] | null>(null);
   const [healthError, setHealthError] = useState(false);
 
@@ -52,7 +56,16 @@ export function DashboardSettingsPage() {
       const raw = window.localStorage.getItem(PREFS_KEY);
       if (raw) {
         const parsed = JSON.parse(raw) as Partial<WorkspacePrefs>;
-        setPrefs((prev) => ({ ...prev, ...parsed }));
+        setPrefs((prev) => ({
+          ...prev,
+          displayName: parsed.displayName || prev.displayName,
+          workspaceName: parsed.workspaceName || prev.workspaceName,
+          timezone: parsed.timezone || prev.timezone,
+          syncHourUtc: parsed.syncHourUtc || prev.syncHourUtc,
+          dailyAutoSync:
+            typeof parsed.dailyAutoSync === 'boolean' ? parsed.dailyAutoSync : prev.dailyAutoSync,
+          backfillDays: parsed.backfillDays || prev.backfillDays,
+        }));
       }
     } catch {
       // Ignore storage access errors.
@@ -87,90 +100,29 @@ export function DashboardSettingsPage() {
     <div className="space-y-8 max-w-4xl">
       <div className="space-y-1">
         <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
-          Settings
+          Settings &amp; Privacy
         </h1>
         <p className="text-sm text-slate-600 dark:text-slate-400">
-          Account profile, connected platform readiness, sync schedule, timezone, and theme preferences.
+          Manage guest channel tracking, optional OAuth connections, backend readiness, sync preferences, timezone, and theme. No account or password is required.
         </p>
       </div>
 
-      {/* Account Settings */}
-      <section className="p-6 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0B1120] space-y-5">
-        <div className="space-y-1">
-          <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
-            Account settings
-          </h2>
-          <p className="text-xs text-slate-500 dark:text-slate-400">
-            Stored locally in this preview until user authentication is connected.
-          </p>
-        </div>
+      {/* Guest Tracking (No Login Required) */}
+      <GuestChannelTracker />
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-          <label className="space-y-1.5 text-sm">
-            <span className="font-medium text-slate-900 dark:text-slate-100">Display name</span>
-            <input
-              type="text"
-              value={prefs.displayName}
-              onChange={(e) => setPrefs((p) => ({ ...p, displayName: e.target.value }))}
-              className="w-full px-3.5 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0B1120] text-slate-900 dark:text-white"
-            />
-          </label>
-          <label className="space-y-1.5 text-sm">
-            <span className="font-medium text-slate-900 dark:text-slate-100">Email address</span>
-            <input
-              type="email"
-              value={prefs.email}
-              onChange={(e) => setPrefs((p) => ({ ...p, email: e.target.value }))}
-              className="w-full px-3.5 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0B1120] text-slate-900 dark:text-white"
-            />
-          </label>
-        </div>
+      {/* Optional OAuth Connections */}
+      <OptionalOAuthCard />
 
-        <label className="block space-y-1.5 text-sm max-w-md">
-          <span className="font-medium text-slate-900 dark:text-slate-100">Workspace name</span>
-          <input
-            type="text"
-            value={prefs.workspaceName}
-            onChange={(e) => setPrefs((p) => ({ ...p, workspaceName: e.target.value }))}
-            className="w-full px-3.5 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0B1120] text-slate-900 dark:text-white"
-          />
-        </label>
-
-        <div className="flex items-center gap-3">
-          <button
-            type="button"
-            onClick={() => persist('account')}
-            className="px-4 py-2 text-sm font-medium rounded-lg bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 text-white transition-colors"
-          >
-            Save account details
-          </button>
-          {savedSection === 'account' && (
-            <span role="status" className="text-xs font-medium text-emerald-700 dark:text-emerald-400">
-              Saved locally
-            </span>
-          )}
-        </div>
-      </section>
-
-      {/* Connected Platforms */}
+      {/* Server Infrastructure Readiness */}
       <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0B1120] overflow-hidden">
         <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-800 space-y-1">
           <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
-            Connected platforms
+            Server readiness (environment keys only)
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            Server-side readiness only. OAuth credentials are configured via environment variables, never in the browser.
+            API keys, database URLs, and encryption keys remain strictly on the backend server.
           </p>
         </div>
-
-        {platformNotice && (
-          <div
-            role="status"
-            className="mx-6 mt-4 px-4 py-3 rounded-lg border border-blue-200 dark:border-blue-900/60 bg-blue-50 dark:bg-blue-950/40 text-xs text-blue-900 dark:text-blue-200 leading-relaxed"
-          >
-            {platformNotice}
-          </div>
-        )}
 
         {healthError ? (
           <p className="px-6 py-5 text-sm text-slate-600 dark:text-slate-400">
@@ -183,35 +135,105 @@ export function DashboardSettingsPage() {
         ) : (
           <div className="divide-y divide-slate-200 dark:divide-slate-800 text-sm">
             {[
-              { ...readiness.youtubeOAuth, envHint: 'YOUTUBE_CLIENT_ID and YOUTUBE_CLIENT_SECRET' },
-              { ...readiness.instagramOAuth, envHint: 'INSTAGRAM_APP_ID and INSTAGRAM_APP_SECRET' },
               { ...readiness.database, envHint: 'MONGODB_URI' },
               { ...readiness.queue, envHint: 'REDIS_URL' },
+              { ...readiness.tokenEncryption, envHint: 'TOKEN_ENCRYPTION_KEY' },
+              { ...readiness.youtubePublicApi, envHint: 'YOUTUBE_API_KEY' },
+              { ...readiness.youtubeOAuth, envHint: 'YOUTUBE_CLIENT_ID / YOUTUBE_CLIENT_SECRET' },
+              { ...readiness.instagramOAuth, envHint: 'INSTAGRAM_APP_ID / INSTAGRAM_APP_SECRET' },
             ].map((item) => (
               <div
                 key={item.provider}
-                className="px-6 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                className="px-6 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
               >
                 <div className="space-y-0.5">
                   <p className="font-medium text-slate-900 dark:text-slate-100">{item.provider}</p>
-                  <p className="text-xs text-slate-500 dark:text-slate-400">
-                    {item.configured ? 'Configured in server env' : 'Not connected yet'}
+                  <p className="text-xs font-mono text-slate-500 dark:text-slate-400">
+                    {item.envHint}
                   </p>
                 </div>
-                <button
-                  type="button"
-                  onClick={() =>
-                    setPlatformNotice(
-                      `${item.provider} is ${item.configured ? 'present in server environment' : 'not configured yet'}. Set ${item.envHint} in your server .env before enabling live syncing.`
-                    )
-                  }
-                  className="px-3.5 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors self-start sm:self-auto whitespace-nowrap"
+                <span
+                  className={`text-xs font-medium whitespace-nowrap ${
+                    item.configured
+                      ? 'text-emerald-700 dark:text-emerald-400'
+                      : 'text-slate-500 dark:text-slate-400'
+                  }`}
                 >
-                  Setup requirements
-                </button>
+                  {item.configured ? 'Configured in env' : 'Not configured'}
+                </span>
               </div>
             ))}
           </div>
+        )}
+      </section>
+
+      {/* Optional Local Workspace Label */}
+      <section className="p-6 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0B1120] space-y-5">
+        <div className="space-y-1">
+          <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
+            Local workspace label (optional)
+          </h2>
+          <p className="text-xs text-slate-500 dark:text-slate-400">
+            Stored only in this browser. No email, password, or mandatory account is required.
+          </p>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <label className="space-y-1.5 text-sm">
+            <span className="font-medium text-slate-900 dark:text-slate-100">Display label</span>
+            <input
+              type="text"
+              value={prefs.displayName}
+              onChange={(e) => setPrefs((p) => ({ ...p, displayName: e.target.value }))}
+              className="w-full px-3.5 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0B1120] text-slate-900 dark:text-white"
+            />
+          </label>
+          <label className="space-y-1.5 text-sm">
+            <span className="font-medium text-slate-900 dark:text-slate-100">Workspace name</span>
+            <input
+              type="text"
+              value={prefs.workspaceName}
+              onChange={(e) => setPrefs((p) => ({ ...p, workspaceName: e.target.value }))}
+              className="w-full px-3.5 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0B1120] text-slate-900 dark:text-white"
+            />
+          </label>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={() => persist('workspace')}
+              className="px-4 py-2 text-sm font-medium rounded-lg bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 text-white transition-colors"
+            >
+              Save local label
+            </button>
+            {savedSection === 'workspace' && (
+              <span role="status" className="text-xs font-medium text-emerald-700 dark:text-emerald-400">
+                Saved in this browser
+              </span>
+            )}
+          </div>
+
+          {(trackingId || channels.length > 0) && (
+            <button
+              type="button"
+              onClick={() => {
+                clearLocalTracking();
+                setSavedSection('cleared');
+                window.setTimeout(() => setSavedSection(null), 2600);
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-red-200 dark:border-red-900/60 text-red-700 dark:text-red-300 hover:bg-red-50 dark:hover:bg-red-950/40 transition-colors"
+            >
+              <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+              Clear browser tracking data
+            </button>
+          )}
+        </div>
+        {savedSection === 'cleared' && (
+          <p role="status" className="text-xs text-slate-600 dark:text-slate-400">
+            Local tracking key and saved channel preferences cleared from this browser.
+          </p>
         )}
       </section>
 
@@ -222,7 +244,7 @@ export function DashboardSettingsPage() {
             Sync settings
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            Planned BullMQ worker schedule once Redis and OAuth tokens are active.
+            Planned BullMQ worker schedule once Redis and official API credentials are active.
           </p>
         </div>
 

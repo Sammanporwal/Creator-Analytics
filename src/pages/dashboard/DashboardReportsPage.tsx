@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react';
+import { DataModeBadge } from '../../components/dashboard/DataModeBadge';
 import { FileDown, Search } from 'lucide-react';
 import { DateRangeBar } from '../../components/dashboard/DateRangeBar';
 import { KpiCard } from '../../components/dashboard/KpiCard';
@@ -93,9 +94,12 @@ export function DashboardReportsPage() {
     <div className="space-y-8">
       <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4">
         <div className="space-y-1">
-          <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
-            Daily Reports
-          </h1>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
+              Daily Reports
+            </h1>
+            <DataModeBadge mode="demo" compact />
+          </div>
           <p className="text-sm text-slate-600 dark:text-slate-400">
             Filter daily snapshots across presets or custom dates and export the table to CSV.
           </p>

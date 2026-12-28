@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react';
+import { DataModeBadge } from '../../components/dashboard/DataModeBadge';
 import { Link } from 'react-router-dom';
 import { ArrowUpRight, Search } from 'lucide-react';
 import { MediaThumbnail } from '../../components/dashboard/MediaThumbnail';
@@ -37,9 +38,12 @@ export function DashboardVideosPage() {
   return (
     <div className="space-y-6">
       <div className="space-y-1">
-        <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
-          YouTube Video Tracking
-        </h1>
+        <div className="flex flex-wrap items-center gap-2.5">
+          <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
+            YouTube Video Tracking
+          </h1>
+          <DataModeBadge mode="demo" compact />
+        </div>
         <p className="text-sm text-slate-600 dark:text-slate-400">
           Select any video to inspect its daily performance history.
         </p>

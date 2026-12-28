@@ -20,7 +20,9 @@ import {
   Youtube,
 } from 'lucide-react';
 import { BrandMark } from '../brand/BrandMark';
+import { DataModeBadge } from '../dashboard/DataModeBadge';
 import { ThemeToggle } from '../ui/ThemeToggle';
+import { useTracking } from '../../context/TrackingContext';
 
 interface SidebarNavItem {
   to: string;
@@ -54,8 +56,8 @@ const SIDEBAR_GROUPS: Array<{ heading: string; items: SidebarNavItem[] }> = [
     ],
   },
   {
-    heading: 'Account',
-    items: [{ to: '/app/settings', label: 'Account Settings', icon: Settings }],
+    heading: 'Workspace',
+    items: [{ to: '/app/settings', label: 'Settings & Privacy', icon: Settings }],
   },
 ];
 
@@ -119,14 +121,14 @@ function readProfile() {
     if (raw) {
       const parsed = JSON.parse(raw) as { displayName?: string; email?: string };
       return {
-        name: parsed.displayName || 'Demo Creator',
-        email: parsed.email || 'creator@example.com',
+        name: parsed.displayName || 'Guest Workspace',
+        email: parsed.email || 'No login required',
       };
     }
   } catch {
     // Ignore storage read errors.
   }
-  return { name: 'Demo Creator', email: 'creator@example.com' };
+  return { name: 'Guest Workspace', email: 'No login required' };
 }
 
 export function DashboardLayout({ children }: { children: ReactNode }) {
@@ -148,6 +150,7 @@ export function DashboardLayout({ children }: { children: ReactNode }) {
   const notifRef = useRef<HTMLDivElement>(null);
   const profileRef = useRef<HTMLDivElement>(null);
   const location = useLocation();
+  const { dataMode } = useTracking();
   const breadcrumb = resolveBreadcrumb(location.pathname);
   const unreadCount = notifications.filter((n) => n.unread).length;
 
@@ -286,7 +289,7 @@ export function DashboardLayout({ children }: { children: ReactNode }) {
             <div className="flex items-start gap-2.5 text-xs text-slate-600 dark:text-slate-400">
               <BarChart3 className="w-4 h-4 mt-0.5 shrink-0 text-slate-400" aria-hidden="true" />
               <p className="leading-relaxed">
-                DEMO DATA mode. YouTube and Instagram APIs are not connected yet.
+                Guest Mode active. No mandatory login. Optional OAuth is available in Settings.
               </p>
             </div>
           )}
@@ -400,9 +403,9 @@ export function DashboardLayout({ children }: { children: ReactNode }) {
           </div>
 
           <div className="flex items-center gap-2.5 shrink-0">
-            <span className="hidden md:inline text-xs font-medium text-slate-500 dark:text-slate-400 whitespace-nowrap mr-1">
-              DEMO DATA
-            </span>
+            <div className="hidden md:flex items-center mr-1">
+              <DataModeBadge mode={dataMode} compact />
+            </div>
             <ThemeToggle />
 
             {/* Notifications popover */}

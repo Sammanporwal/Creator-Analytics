@@ -1,155 +1,410 @@
 import mongoose, { Schema, type Model, type Document } from 'mongoose';
 
-export type SocialPlatform = 'youtube' | 'instagram';
+/**
+ * Privacy-first CreatorPulse Mongoose data model.
+ *
+ * Official access model: NO MANDATORY LOGIN + OPTIONAL OAUTH.
+ * None of the core collections depend on a mandatory `users` collection.
+ * Guest-tracked channels are scoped by a SHA-256 hash of an opaque tracking ID
+ * (`trackingOwnerHash`), never by a plaintext tracking ID or email/password.
+ */
 
-export interface IUser extends Document {
-  email: string;
-  name: string;
-  passwordHash: string;
-  role: 'owner' | 'member';
-  plan: 'starter' | 'creator' | 'studio';
-  timezone: string;
-  createdAt: Date;
-  updatedAt: Date;
+export type SocialPlatform = 'youtube' | 'instagram';
+export type DataAccessMode = 'public' | 'connected';
+
+export interface IEncryptedToken {
+  ciphertext: string;
+  iv: string;
+  authTag: string;
+  keyVersion: string;
 }
 
-const UserSchema = new Schema<IUser>(
+const EncryptedTokenSchema = new Schema<IEncryptedToken>(
   {
-    email: { type: String, required: true, unique: true, lowercase: true, trim: true },
-    name: { type: String, required: true, trim: true },
-    passwordHash: { type: String, required: true },
-    role: { type: String, enum: ['owner', 'member'], default: 'owner' },
-    plan: { type: String, enum: ['starter', 'creator', 'studio'], default: 'starter' },
-    timezone: { type: String, default: 'UTC' },
+    ciphertext: { type: String, required: true },
+    iv: { type: String, required: true },
+    authTag: { type: String, required: true },
+    keyVersion: { type: String, required: true },
   },
-  { timestamps: true }
+  { _id: false }
 );
 
-export interface IConnectedChannel extends Document {
-  userId: mongoose.Types.ObjectId;
+/**
+ * 1. trackedChannels
+ * Public or connected channels registered by a guest tracking key (or optional future account).
+ */
+export interface ITrackedChannel extends Document {
+  trackingOwnerHash: string; // SHA-256 digest of opaque guest tracking ID
   platform: SocialPlatform;
-  externalChannelId: string;
-  handle: string;
+  normalizedHandle: string; // e.g. "@studiohandle" or "UC..."
+  externalChannelId?: string; // Populated once resolved by official API
+  canonicalUrl: string;
   displayName: string;
+  accessMode: DataAccessMode; // 'public' by default; 'connected' only with active OAuth grant
+  connectedAccountId?: mongoose.Types.ObjectId;
   syncStatus: 'pending' | 'active' | 'paused' | 'error';
   lastSyncedAt?: Date;
+  trackingStartedAt: Date;
   createdAt: Date;
   updatedAt: Date;
 }
 
-const ConnectedChannelSchema = new Schema<IConnectedChannel>(
+const TrackedChannelSchema = new Schema<ITrackedChannel>(
   {
-    userId: { type: Schema.Types.ObjectId, ref: 'User', required: true, index: true },
+    trackingOwnerHash: { type: String, required: true, index: true },
     platform: { type: String, enum: ['youtube', 'instagram'], required: true },
-    externalChannelId: { type: String, required: true, trim: true },
-    handle: { type: String, required: true, trim: true },
+    normalizedHandle: { type: String, required: true, trim: true },
+    externalChannelId: { type: String, trim: true },
+    canonicalUrl: { type: String, required: true, trim: true },
     displayName: { type: String, required: true, trim: true },
+    accessMode: { type: String, enum: ['public', 'connected'], default: 'public' },
+    connectedAccountId: { type: Schema.Types.ObjectId, ref: 'ConnectedAccount' },
     syncStatus: {
       type: String,
       enum: ['pending', 'active', 'paused', 'error'],
       default: 'pending',
     },
     lastSyncedAt: { type: Date },
+    trackingStartedAt: { type: Date, default: () => new Date() },
   },
-  { timestamps: true }
+  { timestamps: true, collection: 'trackedChannels' }
 );
-ConnectedChannelSchema.index({ platform: 1, externalChannelId: 1 }, { unique: true });
+TrackedChannelSchema.index(
+  { trackingOwnerHash: 1, platform: 1, normalizedHandle: 1 },
+  { unique: true }
+);
 
-export interface IDailyMetricSnapshot extends Document {
-  channelId: mongoose.Types.ObjectId;
+/**
+ * 2. connectedAccounts
+ * Optional OAuth connections storing strictly read-only scopes and AES-256-GCM encrypted tokens.
+ */
+export interface IConnectedAccount extends Document {
+  trackingOwnerHash: string;
+  platform: SocialPlatform;
+  externalAccountId: string;
+  accountLabel: string;
+  accountType?: 'personal' | 'creator' | 'business' | 'channel';
+  scopes: string[];
+  accessTokenEncrypted: IEncryptedToken;
+  refreshTokenEncrypted?: IEncryptedToken;
+  tokenExpiresAt?: Date;
+  status: 'active' | 'revoked' | 'expired' | 'error';
+  revokedAt?: Date;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+const ConnectedAccountSchema = new Schema<IConnectedAccount>(
+  {
+    trackingOwnerHash: { type: String, required: true, index: true },
+    platform: { type: String, enum: ['youtube', 'instagram'], required: true },
+    externalAccountId: { type: String, required: true, trim: true },
+    accountLabel: { type: String, required: true, trim: true },
+    accountType: {
+      type: String,
+      enum: ['personal', 'creator', 'business', 'channel'],
+    },
+    scopes: { type: [String], default: [] },
+    accessTokenEncrypted: { type: EncryptedTokenSchema, required: true },
+    refreshTokenEncrypted: { type: EncryptedTokenSchema },
+    tokenExpiresAt: { type: Date },
+    status: {
+      type: String,
+      enum: ['active', 'revoked', 'expired', 'error'],
+      default: 'active',
+    },
+    revokedAt: { type: Date },
+  },
+  { timestamps: true, collection: 'connectedAccounts' }
+);
+ConnectedAccountSchema.index(
+  { trackingOwnerHash: 1, platform: 1, externalAccountId: 1 },
+  { unique: true }
+);
+
+/**
+ * 3. channelSnapshots
+ * Daily channel-level snapshots collected after tracking starts.
+ * Private fields stay null/undefined unless collected via a valid OAuth connection.
+ */
+export interface IChannelSnapshot extends Document {
+  trackedChannelId: mongoose.Types.ObjectId;
   platform: SocialPlatform;
   snapshotDate: string; // YYYY-MM-DD in channel timezone
-  followersCount: number;
-  followersDelta: number;
-  viewsOrReach: number;
-  watchTimeMinutes?: number;
-  impressions?: number;
-  engagements: number;
+  accessMode: DataAccessMode;
+  publicMetrics: {
+    followersOrSubscribers?: number;
+    totalViews?: number;
+    mediaOrVideoCount?: number;
+  };
+  connectedMetrics?: {
+    watchTimeMinutes?: number;
+    subscribersGained?: number;
+    subscribersLost?: number;
+    reach?: number;
+    profileViews?: number;
+    impressions?: number;
+  };
   createdAt: Date;
 }
 
-const DailyMetricSnapshotSchema = new Schema<IDailyMetricSnapshot>(
+const ChannelSnapshotSchema = new Schema<IChannelSnapshot>(
   {
-    channelId: { type: Schema.Types.ObjectId, ref: 'ConnectedChannel', required: true, index: true },
+    trackedChannelId: {
+      type: Schema.Types.ObjectId,
+      ref: 'TrackedChannel',
+      required: true,
+      index: true,
+    },
     platform: { type: String, enum: ['youtube', 'instagram'], required: true },
     snapshotDate: { type: String, required: true },
-    followersCount: { type: Number, required: true, default: 0 },
-    followersDelta: { type: Number, required: true, default: 0 },
-    viewsOrReach: { type: Number, required: true, default: 0 },
-    watchTimeMinutes: { type: Number },
-    impressions: { type: Number },
-    engagements: { type: Number, required: true, default: 0 },
+    accessMode: { type: String, enum: ['public', 'connected'], required: true, default: 'public' },
+    publicMetrics: {
+      followersOrSubscribers: { type: Number },
+      totalViews: { type: Number },
+      mediaOrVideoCount: { type: Number },
+    },
+    connectedMetrics: {
+      watchTimeMinutes: { type: Number },
+      subscribersGained: { type: Number },
+      subscribersLost: { type: Number },
+      reach: { type: Number },
+      profileViews: { type: Number },
+      impressions: { type: Number },
+    },
   },
-  { timestamps: true }
+  { timestamps: true, collection: 'channelSnapshots' }
 );
-DailyMetricSnapshotSchema.index({ channelId: 1, snapshotDate: 1 }, { unique: true });
+ChannelSnapshotSchema.index({ trackedChannelId: 1, snapshotDate: 1 }, { unique: true });
 
-export interface IVideoMetric extends Document {
-  channelId: mongoose.Types.ObjectId;
-  externalVideoId: string;
-  title: string;
-  publishedAt: Date;
-  durationSeconds: number;
-  format: 'long_form' | 'short';
-  views: number;
-  likes: number;
-  comments: number;
-  averageViewDurationSeconds: number;
-  clickThroughRatePct: number;
+/**
+ * 4. contentItems
+ * Individual YouTube videos/Shorts or Instagram Reels/posts belonging to a tracked channel.
+ */
+export interface IContentItem extends Document {
+  trackedChannelId: mongoose.Types.ObjectId;
+  platform: SocialPlatform;
+  externalContentId: string;
+  contentType: 'youtube_video' | 'youtube_short' | 'instagram_reel' | 'instagram_post';
+  titleOrCaption: string;
+  canonicalUrl?: string;
+  thumbnailUrl?: string;
+  durationSeconds?: number;
+  publishedAt?: Date;
+  accessMode: DataAccessMode;
+  latestPublicMetrics: {
+    views?: number;
+    likes?: number;
+    comments?: number;
+  };
+  latestConnectedMetrics?: {
+    watchTimeMinutes?: number;
+    averageViewDurationSeconds?: number;
+    clickThroughRatePct?: number;
+    reach?: number;
+    saves?: number;
+    shares?: number;
+    completionRatePct?: number;
+  };
+  createdAt: Date;
+  updatedAt: Date;
 }
 
-const VideoMetricSchema = new Schema<IVideoMetric>(
+const ContentItemSchema = new Schema<IContentItem>(
   {
-    channelId: { type: Schema.Types.ObjectId, ref: 'ConnectedChannel', required: true, index: true },
-    externalVideoId: { type: String, required: true, trim: true },
-    title: { type: String, required: true, trim: true },
-    publishedAt: { type: Date, required: true },
-    durationSeconds: { type: Number, required: true, default: 0 },
-    format: { type: String, enum: ['long_form', 'short'], default: 'long_form' },
-    views: { type: Number, default: 0 },
-    likes: { type: Number, default: 0 },
-    comments: { type: Number, default: 0 },
-    averageViewDurationSeconds: { type: Number, default: 0 },
-    clickThroughRatePct: { type: Number, default: 0 },
+    trackedChannelId: {
+      type: Schema.Types.ObjectId,
+      ref: 'TrackedChannel',
+      required: true,
+      index: true,
+    },
+    platform: { type: String, enum: ['youtube', 'instagram'], required: true },
+    externalContentId: { type: String, required: true, trim: true },
+    contentType: {
+      type: String,
+      enum: ['youtube_video', 'youtube_short', 'instagram_reel', 'instagram_post'],
+      required: true,
+    },
+    titleOrCaption: { type: String, required: true, trim: true },
+    canonicalUrl: { type: String, trim: true },
+    thumbnailUrl: { type: String, trim: true },
+    durationSeconds: { type: Number },
+    publishedAt: { type: Date },
+    accessMode: { type: String, enum: ['public', 'connected'], required: true, default: 'public' },
+    latestPublicMetrics: {
+      views: { type: Number },
+      likes: { type: Number },
+      comments: { type: Number },
+    },
+    latestConnectedMetrics: {
+      watchTimeMinutes: { type: Number },
+      averageViewDurationSeconds: { type: Number },
+      clickThroughRatePct: { type: Number },
+      reach: { type: Number },
+      saves: { type: Number },
+      shares: { type: Number },
+      completionRatePct: { type: Number },
+    },
   },
-  { timestamps: true }
+  { timestamps: true, collection: 'contentItems' }
 );
-VideoMetricSchema.index({ channelId: 1, externalVideoId: 1 }, { unique: true });
+ContentItemSchema.index({ trackedChannelId: 1, externalContentId: 1 }, { unique: true });
 
-export interface IReelMetric extends Document {
-  channelId: mongoose.Types.ObjectId;
-  externalReelId: string;
-  captionPreview: string;
-  publishedAt: Date;
-  durationSeconds: number;
-  plays: number;
-  reach: number;
-  saves: number;
-  shares: number;
-  comments: number;
-  likes: number;
-  completionRatePct: number;
+/**
+ * 5. contentSnapshots
+ * Daily historical snapshots per individual video or Reel.
+ */
+export interface IContentSnapshot extends Document {
+  contentItemId: mongoose.Types.ObjectId;
+  trackedChannelId: mongoose.Types.ObjectId;
+  platform: SocialPlatform;
+  snapshotDate: string; // YYYY-MM-DD
+  accessMode: DataAccessMode;
+  publicMetrics: {
+    views?: number;
+    likes?: number;
+    comments?: number;
+  };
+  connectedMetrics?: {
+    watchTimeMinutes?: number;
+    averageViewDurationSeconds?: number;
+    reach?: number;
+    saves?: number;
+    shares?: number;
+  };
+  createdAt: Date;
 }
 
-const ReelMetricSchema = new Schema<IReelMetric>(
+const ContentSnapshotSchema = new Schema<IContentSnapshot>(
   {
-    channelId: { type: Schema.Types.ObjectId, ref: 'ConnectedChannel', required: true, index: true },
-    externalReelId: { type: String, required: true, trim: true },
-    captionPreview: { type: String, required: true, trim: true },
-    publishedAt: { type: Date, required: true },
-    durationSeconds: { type: Number, required: true, default: 0 },
-    plays: { type: Number, default: 0 },
-    reach: { type: Number, default: 0 },
-    saves: { type: Number, default: 0 },
-    shares: { type: Number, default: 0 },
-    comments: { type: Number, default: 0 },
-    likes: { type: Number, default: 0 },
-    completionRatePct: { type: Number, default: 0 },
+    contentItemId: {
+      type: Schema.Types.ObjectId,
+      ref: 'ContentItem',
+      required: true,
+      index: true,
+    },
+    trackedChannelId: {
+      type: Schema.Types.ObjectId,
+      ref: 'TrackedChannel',
+      required: true,
+      index: true,
+    },
+    platform: { type: String, enum: ['youtube', 'instagram'], required: true },
+    snapshotDate: { type: String, required: true },
+    accessMode: { type: String, enum: ['public', 'connected'], required: true, default: 'public' },
+    publicMetrics: {
+      views: { type: Number },
+      likes: { type: Number },
+      comments: { type: Number },
+    },
+    connectedMetrics: {
+      watchTimeMinutes: { type: Number },
+      averageViewDurationSeconds: { type: Number },
+      reach: { type: Number },
+      saves: { type: Number },
+      shares: { type: Number },
+    },
   },
-  { timestamps: true }
+  { timestamps: true, collection: 'contentSnapshots' }
 );
-ReelMetricSchema.index({ channelId: 1, externalReelId: 1 }, { unique: true });
+ContentSnapshotSchema.index({ contentItemId: 1, snapshotDate: 1 }, { unique: true });
 
+/**
+ * 6. syncJobs
+ * Background job log ready for Redis + BullMQ workers.
+ */
+export interface ISyncJob extends Document {
+  trackedChannelId?: mongoose.Types.ObjectId;
+  connectedAccountId?: mongoose.Types.ObjectId;
+  platform: SocialPlatform;
+  jobType: 'public_channel_snapshot' | 'public_content_sync' | 'connected_insights_sync' | 'backfill';
+  queueJobId?: string;
+  status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+  attempts: number;
+  startedAt?: Date;
+  finishedAt?: Date;
+  errorCode?: string;
+  errorSummary?: string;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+const SyncJobSchema = new Schema<ISyncJob>(
+  {
+    trackedChannelId: { type: Schema.Types.ObjectId, ref: 'TrackedChannel', index: true },
+    connectedAccountId: { type: Schema.Types.ObjectId, ref: 'ConnectedAccount', index: true },
+    platform: { type: String, enum: ['youtube', 'instagram'], required: true },
+    jobType: {
+      type: String,
+      enum: ['public_channel_snapshot', 'public_content_sync', 'connected_insights_sync', 'backfill'],
+      required: true,
+    },
+    queueJobId: { type: String, trim: true },
+    status: {
+      type: String,
+      enum: ['queued', 'running', 'completed', 'failed', 'cancelled'],
+      default: 'queued',
+      index: true,
+    },
+    attempts: { type: Number, default: 0 },
+    startedAt: { type: Date },
+    finishedAt: { type: Date },
+    errorCode: { type: String, trim: true },
+    errorSummary: { type: String, trim: true },
+  },
+  { timestamps: true, collection: 'syncJobs' }
+);
+
+/**
+ * 7. auditLogs
+ * Privacy-safe audit trail of tracking additions/removals, OAuth grants/revocations, and denials.
+ * Never store plaintext tracking IDs, OAuth tokens, or passwords in audit logs.
+ */
+export interface IAuditLog extends Document {
+  trackingOwnerHash?: string;
+  action:
+    | 'channel_track_added'
+    | 'channel_track_removed'
+    | 'oauth_connect_requested'
+    | 'oauth_connected'
+    | 'oauth_disconnected'
+    | 'oauth_revoked'
+    | 'private_access_denied'
+    | 'contact_inquiry_submitted';
+  platform?: SocialPlatform;
+  outcome: 'success' | 'denied' | 'failed';
+  metadata?: Record<string, string | number | boolean | null>;
+  createdAt: Date;
+}
+
+const AuditLogSchema = new Schema<IAuditLog>(
+  {
+    trackingOwnerHash: { type: String, index: true },
+    action: {
+      type: String,
+      enum: [
+        'channel_track_added',
+        'channel_track_removed',
+        'oauth_connect_requested',
+        'oauth_connected',
+        'oauth_disconnected',
+        'oauth_revoked',
+        'private_access_denied',
+        'contact_inquiry_submitted',
+      ],
+      required: true,
+      index: true,
+    },
+    platform: { type: String, enum: ['youtube', 'instagram'] },
+    outcome: { type: String, enum: ['success', 'denied', 'failed'], required: true },
+    metadata: { type: Schema.Types.Mixed },
+  },
+  { timestamps: { createdAt: true, updatedAt: false }, collection: 'auditLogs' }
+);
+
+/**
+ * Contact inquiries (existing public contact form collection).
+ */
 export interface IContactInquiry extends Document {
   name: string;
   email: string;
@@ -171,24 +426,33 @@ const ContactInquirySchema = new Schema<IContactInquiry>(
     },
     message: { type: String, required: true, trim: true },
   },
-  { timestamps: true }
+  { timestamps: true, collection: 'contactInquiries' }
 );
 
 function getOrCreateModel<T extends Document>(name: string, schema: Schema<T>): Model<T> {
   return (mongoose.models[name] as Model<T> | undefined) || mongoose.model<T>(name, schema);
 }
 
-export const UserModel = getOrCreateModel<IUser>('User', UserSchema);
-export const ConnectedChannelModel = getOrCreateModel<IConnectedChannel>(
-  'ConnectedChannel',
-  ConnectedChannelSchema
+// Primary Phase 3A privacy-first collections (no mandatory users collection)
+export const TrackedChannelModel = getOrCreateModel<ITrackedChannel>(
+  'TrackedChannel',
+  TrackedChannelSchema
 );
-export const DailyMetricSnapshotModel = getOrCreateModel<IDailyMetricSnapshot>(
-  'DailyMetricSnapshot',
-  DailyMetricSnapshotSchema
+export const ConnectedAccountModel = getOrCreateModel<IConnectedAccount>(
+  'ConnectedAccount',
+  ConnectedAccountSchema
 );
-export const VideoMetricModel = getOrCreateModel<IVideoMetric>('VideoMetric', VideoMetricSchema);
-export const ReelMetricModel = getOrCreateModel<IReelMetric>('ReelMetric', ReelMetricSchema);
+export const ChannelSnapshotModel = getOrCreateModel<IChannelSnapshot>(
+  'ChannelSnapshot',
+  ChannelSnapshotSchema
+);
+export const ContentItemModel = getOrCreateModel<IContentItem>('ContentItem', ContentItemSchema);
+export const ContentSnapshotModel = getOrCreateModel<IContentSnapshot>(
+  'ContentSnapshot',
+  ContentSnapshotSchema
+);
+export const SyncJobModel = getOrCreateModel<ISyncJob>('SyncJob', SyncJobSchema);
+export const AuditLogModel = getOrCreateModel<IAuditLog>('AuditLog', AuditLogSchema);
 export const ContactInquiryModel = getOrCreateModel<IContactInquiry>(
   'ContactInquiry',
   ContactInquirySchema

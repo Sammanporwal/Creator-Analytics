@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react';
+import { DataModeBadge } from '../../components/dashboard/DataModeBadge';
 import { Link } from 'react-router-dom';
 import { ArrowRight } from 'lucide-react';
 import { MultiSeriesAreaChart, MultiSeriesBarChart } from '../../components/charts/AnalyticsCharts';
@@ -31,9 +32,12 @@ export function DashboardInstagramPage() {
     <div className="space-y-8">
       <div className="flex flex-col xl:flex-row xl:items-end justify-between gap-4">
         <div className="space-y-1">
-          <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
-            Instagram Analytics
-          </h1>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
+              Instagram Analytics
+            </h1>
+            <DataModeBadge mode="demo" compact />
+          </div>
           <p className="text-sm text-slate-600 dark:text-slate-400">
             Followers, follower growth, reach, views, and engagement trends.
           </p>

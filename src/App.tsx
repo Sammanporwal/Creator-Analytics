@@ -3,6 +3,7 @@ import { DashboardLayout } from './components/layouts/DashboardLayout';
 import { PublicLayout } from './components/layouts/PublicLayout';
 import { RouteSeoManager } from './components/seo/RouteSeoManager';
 import { ThemeProvider } from './context/ThemeContext';
+import { TrackingProvider } from './context/TrackingContext';
 import { NotFoundPage } from './pages/NotFoundPage';
 import { LoginPage } from './pages/auth/LoginPage';
 import { RegisterPage } from './pages/auth/RegisterPage';
@@ -28,8 +29,9 @@ import { YouTubeAnalyticsPage } from './pages/public/YouTubeAnalyticsPage';
 export default function App() {
   return (
     <ThemeProvider>
-      <BrowserRouter>
-        <RouteSeoManager />
+      <TrackingProvider>
+        <BrowserRouter>
+          <RouteSeoManager />
         <Routes>
           {/* Public marketing routes */}
           <Route
@@ -194,6 +196,7 @@ export default function App() {
           />
         </Routes>
       </BrowserRouter>
+      </TrackingProvider>
     </ThemeProvider>
   );
 }

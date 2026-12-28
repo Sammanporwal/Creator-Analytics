@@ -62,13 +62,13 @@ export function PublicLayout({ children }: { children: ReactNode }) {
               to="/login"
               className="px-3 py-2 text-sm font-medium text-slate-700 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white transition-colors whitespace-nowrap shrink-0"
             >
-              Sign in
+              Sign in (optional)
             </Link>
             <Link
-              to="/register"
+              to="/app"
               className="px-4 py-2 text-sm font-medium text-white bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 rounded-lg transition-colors whitespace-nowrap shrink-0"
             >
-              Get started
+              Open Dashboard
             </Link>
           </div>
 
@@ -124,13 +124,13 @@ export function PublicLayout({ children }: { children: ReactNode }) {
                 to="/login"
                 className="px-3 py-2.5 text-center text-sm font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white"
               >
-                Sign in
+                Sign in (optional)
               </Link>
               <Link
-                to="/register"
+                to="/app"
                 className="px-3 py-2.5 text-center text-sm font-medium rounded-lg bg-blue-700 dark:bg-blue-600 text-white"
               >
-                Get started
+                Open Dashboard
               </Link>
             </div>
           </div>
@@ -196,17 +196,17 @@ export function PublicLayout({ children }: { children: ReactNode }) {
               <ul className="space-y-2.5 text-sm text-slate-600 dark:text-slate-400">
                 <li>
                   <Link to="/app" className="hover:text-slate-900 dark:hover:text-white transition-colors">
-                    Dashboard Preview
+                    Open Dashboard (Guest)
                   </Link>
                 </li>
                 <li>
                   <Link to="/login" className="hover:text-slate-900 dark:hover:text-white transition-colors">
-                    Sign in
+                    Sign in (optional)
                   </Link>
                 </li>
                 <li>
                   <Link to="/register" className="hover:text-slate-900 dark:hover:text-white transition-colors">
-                    Create account
+                    Create account (optional)
                   </Link>
                 </li>
               </ul>

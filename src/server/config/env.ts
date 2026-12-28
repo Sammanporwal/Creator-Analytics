@@ -1,6 +1,6 @@
 /**
  * Typed server-side environment loader.
- * Credentials are strictly read from process.env and never hardcoded.
+ * Credentials are strictly read from process.env and never hardcoded or exposed to client bundles.
  */
 
 export interface ServerEnv {
@@ -10,6 +10,8 @@ export interface ServerEnv {
   appUrl: string;
   mongodbUri: string;
   redisUrl: string;
+  tokenEncryptionKey: string;
+  youtubeApiKey: string;
   youtubeClientId: string;
   youtubeClientSecret: string;
   instagramAppId: string;
@@ -27,6 +29,8 @@ export function getServerEnv(): ServerEnv {
     appUrl: (process.env.APP_URL || '').trim().replace(/\/+$/, ''),
     mongodbUri: (process.env.MONGODB_URI || '').trim(),
     redisUrl: (process.env.REDIS_URL || '').trim(),
+    tokenEncryptionKey: (process.env.TOKEN_ENCRYPTION_KEY || '').trim(),
+    youtubeApiKey: (process.env.YOUTUBE_API_KEY || '').trim(),
     youtubeClientId: (process.env.YOUTUBE_CLIENT_ID || '').trim(),
     youtubeClientSecret: (process.env.YOUTUBE_CLIENT_SECRET || '').trim(),
     instagramAppId: (process.env.INSTAGRAM_APP_ID || '').trim(),
@@ -45,12 +49,20 @@ export function getIntegrationReadiness() {
       provider: 'Redis + BullMQ',
       configured: Boolean(env.redisUrl),
     },
+    tokenEncryption: {
+      provider: 'AES-256-GCM token encryption',
+      configured: Boolean(env.tokenEncryptionKey),
+    },
+    youtubePublicApi: {
+      provider: 'YouTube Data API v3 (Public)',
+      configured: Boolean(env.youtubeApiKey),
+    },
     youtubeOAuth: {
-      provider: 'YouTube Data & Analytics API',
+      provider: 'Google OAuth for YouTube (Optional)',
       configured: Boolean(env.youtubeClientId && env.youtubeClientSecret),
     },
     instagramOAuth: {
-      provider: 'Instagram Graph API',
+      provider: 'Meta OAuth for Instagram Professional (Optional)',
       configured: Boolean(env.instagramAppId && env.instagramAppSecret),
     },
   };

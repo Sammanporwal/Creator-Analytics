@@ -21,16 +21,16 @@ export function LoginPage() {
 
   return (
     <AuthLayout
-      title="Sign in to CreatorPulse"
-      subtitle="Access your private channel archives, video tables, and scheduled reports."
+      title="Optional Sign In"
+      subtitle="No CreatorPulse account is required to track public YouTube and Instagram analytics."
     >
       <div
         role="note"
-        className="flex items-start gap-2.5 p-3.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/70 text-xs text-slate-600 dark:text-slate-300 leading-relaxed"
+        className="flex items-start gap-2.5 p-3.5 rounded-lg border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/30 text-xs text-emerald-900 dark:text-emerald-200 leading-relaxed"
       >
-        <Info className="w-4 h-4 mt-0.5 shrink-0 text-blue-700 dark:text-blue-400" aria-hidden="true" />
+        <Info className="w-4 h-4 mt-0.5 shrink-0 text-emerald-700 dark:text-emerald-400" aria-hidden="true" />
         <span>
-          Foundation layout only. Backend authentication and social OAuth providers are not active yet.
+          CreatorPulse uses <strong>No Mandatory Login + Optional OAuth</strong>. You can open the dashboard as a guest with no email or password. Optional OAuth connections are available inside Settings.
         </span>
       </div>
 
@@ -89,7 +89,7 @@ export function LoginPage() {
           to="/app"
           className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
         >
-          Preview dashboard shell (demo data)
+          Continue as Guest (Open Dashboard)
           <ArrowRight className="w-4 h-4" aria-hidden="true" />
         </Link>
 

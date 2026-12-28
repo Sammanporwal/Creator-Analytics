@@ -1,0 +1,359 @@
+import { Router, type Request, type Response, type NextFunction } from 'express';
+import { z } from 'zod';
+import { isValidTrackingIdFormat } from '../../shared/channelInput.js';
+import { getServerEnv } from '../config/env.js';
+import { connectMongoDB } from '../db/mongoose.js';
+import { AuditLogModel, ConnectedAccountModel } from '../models/index.js';
+import {
+  isPersistentTokenEncryptionConfigured,
+  sha256Hex,
+} from '../security/crypto.js';
+import { createRateLimiter } from '../security/rateLimit.js';
+
+export const privateApiRouter = Router();
+
+const privateApiLimiter = createRateLimiter({
+  name: 'private_api',
+  windowMs: 60_000,
+  max: 30,
+});
+
+const platformParamSchema = z.enum(['youtube', 'instagram']);
+
+export interface OAuthScopeDescriptor {
+  scope: string;
+  label: string;
+  readOnly: boolean;
+}
+
+const PLATFORM_OAUTH_SPECS: Record<
+  'youtube' | 'instagram',
+  {
+    providerName: string;
+    accountRequirement: string;
+    authorizationEndpoint: string;
+    requiredEnvVars: string[];
+    callbackPath: string;
+    scopes: OAuthScopeDescriptor[];
+  }
+> = {
+  youtube: {
+    providerName: 'Google OAuth for YouTube',
+    accountRequirement: 'Any YouTube channel linked to a Google account.',
+    authorizationEndpoint: 'https://accounts.google.com/o/oauth2/v2/auth',
+    requiredEnvVars: ['YOUTUBE_CLIENT_ID', 'YOUTUBE_CLIENT_SECRET', 'TOKEN_ENCRYPTION_KEY'],
+    callbackPath: '/auth/callback/youtube',
+    scopes: [
+      {
+        scope: 'https://www.googleapis.com/auth/youtube.readonly',
+        label: 'Read basic channel details and public video list (read-only).',
+        readOnly: true,
+      },
+      {
+        scope: 'https://www.googleapis.com/auth/yt-analytics.readonly',
+        label: 'Read watch time, retention, and subscriber gains/losses where available (read-only).',
+        readOnly: true,
+      },
+    ],
+  },
+  instagram: {
+    providerName: 'Meta OAuth for Instagram Professional Accounts',
+    accountRequirement: 'Eligible Instagram Creator or Business account linked to a Meta app.',
+    authorizationEndpoint: 'https://www.facebook.com/v20.0/dialog/oauth',
+    requiredEnvVars: ['INSTAGRAM_APP_ID', 'INSTAGRAM_APP_SECRET', 'TOKEN_ENCRYPTION_KEY'],
+    callbackPath: '/auth/callback/instagram',
+    scopes: [
+      {
+        scope: 'instagram_basic',
+        label: 'Read basic professional profile information and media metadata (read-only).',
+        readOnly: true,
+      },
+      {
+        scope: 'instagram_manage_insights',
+        label: 'Read reach, saves, shares, and account insights where permitted (read-only).',
+        readOnly: true,
+      },
+    ],
+  },
+};
+
+function readTrackingOwnerHash(req: Request): string | null {
+  const headerVal = req.headers['x-tracking-id'];
+  if (typeof headerVal !== 'string') return null;
+  const trimmed = headerVal.trim();
+  return isValidTrackingIdFormat(trimmed) ? sha256Hex(trimmed) : null;
+}
+
+/**
+ * Authorization guard protecting all Connected Analytics endpoints.
+ * Private analytics MUST NEVER be returned without a verified, active OAuth grant.
+ */
+async function requireActiveConnectedGrant(req: Request, res: Response, next: NextFunction) {
+  const platformCheck = platformParamSchema.safeParse(req.params.platform);
+  if (!platformCheck.success) {
+    res.status(400).json({ ok: false, error: 'Unsupported platform.' });
+    return;
+  }
+
+  const ownerHash = readTrackingOwnerHash(req);
+  if (!ownerHash) {
+    res.status(401).json({
+      ok: false,
+      error: 'Valid authorization is required to access Connected Analytics.',
+      accessMode: 'connected',
+    });
+    return;
+  }
+
+  try {
+    const db = await connectMongoDB();
+    if (!db) {
+      res.status(401).json({
+        ok: false,
+        error: 'No authorized OAuth connection is active. Connected Analytics are unavailable without authorization.',
+        accessMode: 'connected',
+      });
+      return;
+    }
+
+    const account = await ConnectedAccountModel.findOne({
+      trackingOwnerHash: ownerHash,
+      platform: platformCheck.data,
+      status: 'active',
+    })
+      .select({ _id: 1, status: 1, tokenExpiresAt: 1 })
+      .lean();
+
+    const expired =
+      Boolean(account?.tokenExpiresAt) &&
+      new Date(account!.tokenExpiresAt!).getTime() <= Date.now();
+
+    if (!account || expired) {
+      await AuditLogModel.create({
+        trackingOwnerHash: ownerHash,
+        action: 'private_access_denied',
+        platform: platformCheck.data,
+        outcome: 'denied',
+        metadata: { reason: expired ? 'token_expired' : 'no_active_grant' },
+      });
+      res.status(401).json({
+        ok: false,
+        error: expired
+          ? 'Your OAuth authorization has expired. Reconnect your account for Connected Analytics.'
+          : 'No active OAuth authorization found for this platform.',
+        accessMode: 'connected',
+      });
+      return;
+    }
+
+    next();
+  } catch (err) {
+    console.error('[private/guard] error:', err);
+    res.status(500).json({ ok: false, error: 'Unable to verify authorization status.' });
+  }
+}
+
+/**
+ * Returns optional OAuth configuration readiness, read-only scopes, and active connection status.
+ * Never returns client secrets, access tokens, or refresh tokens.
+ */
+privateApiRouter.get('/oauth/status', privateApiLimiter, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const env = getServerEnv();
+  const ownerHash = readTrackingOwnerHash(req);
+  const encryptionConfigured = isPersistentTokenEncryptionConfigured();
+
+  let activeConnections: Array<{
+    platform: 'youtube' | 'instagram';
+    accountLabel: string;
+    scopes: string[];
+    status: string;
+  }> = [];
+
+  try {
+    const db = await connectMongoDB();
+    if (db && ownerHash) {
+      const docs = await ConnectedAccountModel.find({
+        trackingOwnerHash: ownerHash,
+        status: 'active',
+      })
+        .select({ platform: 1, accountLabel: 1, scopes: 1, status: 1 })
+        .lean();
+      activeConnections = docs.map((d) => ({
+        platform: d.platform,
+        accountLabel: d.accountLabel,
+        scopes: d.scopes,
+        status: d.status,
+      }));
+    }
+  } catch (err) {
+    console.error('[private/oauth/status] db lookup failed:', err);
+  }
+
+  const youtubeConfigured = Boolean(env.youtubeClientId && env.youtubeClientSecret);
+  const instagramConfigured = Boolean(env.instagramAppId && env.instagramAppSecret);
+
+  res.json({
+    ok: true,
+    optional: true,
+    tokenEncryptionConfigured: encryptionConfigured,
+    platforms: {
+      youtube: {
+        ...PLATFORM_OAUTH_SPECS.youtube,
+        configured: youtubeConfigured && encryptionConfigured,
+        credentialsPresent: youtubeConfigured,
+        connected: activeConnections.some((c) => c.platform === 'youtube'),
+        activeConnection: activeConnections.find((c) => c.platform === 'youtube') || null,
+      },
+      instagram: {
+        ...PLATFORM_OAUTH_SPECS.instagram,
+        configured: instagramConfigured && encryptionConfigured,
+        credentialsPresent: instagramConfigured,
+        connected: activeConnections.some((c) => c.platform === 'instagram'),
+        activeConnection: activeConnections.find((c) => c.platform === 'instagram') || null,
+      },
+    },
+  });
+});
+
+/**
+ * Initiates optional OAuth authorization ONLY when official credentials and token encryption
+ * are configured on the server. Never fakes authorization or collects passwords.
+ */
+privateApiRouter.post('/oauth/:platform/authorize', privateApiLimiter, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const platformCheck = platformParamSchema.safeParse(req.params.platform);
+  if (!platformCheck.success) {
+    res.status(400).json({ ok: false, error: 'Unsupported OAuth platform.' });
+    return;
+  }
+
+  const platform = platformCheck.data;
+  const spec = PLATFORM_OAUTH_SPECS[platform];
+  const env = getServerEnv();
+  const credentialsPresent =
+    platform === 'youtube'
+      ? Boolean(env.youtubeClientId && env.youtubeClientSecret)
+      : Boolean(env.instagramAppId && env.instagramAppSecret);
+  const encryptionReady = isPersistentTokenEncryptionConfigured();
+
+  const ownerHash = readTrackingOwnerHash(req);
+  try {
+    const db = await connectMongoDB();
+    if (db && ownerHash) {
+      await AuditLogModel.create({
+        trackingOwnerHash: ownerHash,
+        action: 'oauth_connect_requested',
+        platform,
+        outcome: credentialsPresent && encryptionReady ? 'success' : 'failed',
+        metadata: {
+          credentialsPresent,
+          encryptionReady,
+        },
+      });
+    }
+  } catch {
+    // Non-fatal audit write failure
+  }
+
+  if (!credentialsPresent || !encryptionReady) {
+    res.status(501).json({
+      ok: false,
+      configured: false,
+      platform,
+      error: `${spec.providerName} is not configured on the server yet. Configure ${spec.requiredEnvVars.join(', ')} in server environment variables before enabling live OAuth authorization.`,
+      requiredEnvVars: spec.requiredEnvVars,
+      callbackPath: spec.callbackPath,
+      scopes: spec.scopes,
+    });
+    return;
+  }
+
+  // Live token exchange + CSRF state cookie + AES-256-GCM persistence are completed in Phase 3B
+  // once provider app credentials and callback URLs are registered in Google Cloud / Meta dashboards.
+  res.status(501).json({
+    ok: false,
+    configured: true,
+    platform,
+    error:
+      'Credentials detected, but the live OAuth callback exchange handler is scheduled for Phase 3B. No authorization session was started.',
+    callbackPath: spec.callbackPath,
+    scopes: spec.scopes,
+  });
+});
+
+/**
+ * Disconnects and marks any optional OAuth grant as revoked for the caller's tracking key.
+ */
+privateApiRouter.post('/oauth/:platform/disconnect', privateApiLimiter, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const platformCheck = platformParamSchema.safeParse(req.params.platform);
+  if (!platformCheck.success) {
+    res.status(400).json({ ok: false, error: 'Unsupported OAuth platform.' });
+    return;
+  }
+
+  const platform = platformCheck.data;
+  const ownerHash = readTrackingOwnerHash(req);
+
+  try {
+    const db = await connectMongoDB();
+    if (!db || !ownerHash) {
+      res.json({
+        ok: true,
+        platform,
+        status: 'disconnected',
+        note: 'No server-side OAuth tokens are active for this browser.',
+      });
+      return;
+    }
+
+    const result = await ConnectedAccountModel.updateMany(
+      { trackingOwnerHash: ownerHash, platform, status: 'active' },
+      { $set: { status: 'revoked', revokedAt: new Date() } }
+    );
+
+    await AuditLogModel.create({
+      trackingOwnerHash: ownerHash,
+      action: 'oauth_revoked',
+      platform,
+      outcome: 'success',
+      metadata: { revokedCount: result.modifiedCount },
+    });
+
+    res.json({
+      ok: true,
+      platform,
+      status: 'revoked',
+      revokedCount: result.modifiedCount,
+      note: 'Local access revoked. To remove the grant completely on the provider side, also revoke CreatorPulse in your Google or Meta account security settings.',
+    });
+  } catch (err) {
+    console.error('[private/oauth/disconnect] failed:', err);
+    res.status(500).json({
+      ok: false,
+      error: 'Unable to revoke OAuth connection right now.',
+    });
+  }
+});
+
+/**
+ * Protected Connected Analytics endpoint.
+ * Always rejects unauthorized requests with 401 — never returns private or simulated metrics.
+ */
+privateApiRouter.get(
+  '/analytics/:platform',
+  privateApiLimiter,
+  requireActiveConnectedGrant,
+  (req, res) => {
+    const platform = req.params.platform;
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      accessMode: 'connected',
+      platform,
+      metricsAvailable: false,
+      note: 'Authorization verified, but live platform insights syncing is scheduled for Phase 3B.',
+    });
+  }
+);

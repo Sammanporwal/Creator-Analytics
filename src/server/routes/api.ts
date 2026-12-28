@@ -2,9 +2,18 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { getIntegrationReadiness } from '../config/env.js';
 import { connectMongoDB, isMongoConnected } from '../db/mongoose.js';
-import { ContactInquiryModel } from '../models/index.js';
+import { AuditLogModel, ContactInquiryModel } from '../models/index.js';
+import { createRateLimiter } from '../security/rateLimit.js';
+import { privateApiRouter } from './privateApi.js';
+import { publicApiRouter } from './publicApi.js';
 
 export const apiRouter = Router();
+
+const contactLimiter = createRateLimiter({
+  name: 'contact_form',
+  windowMs: 60_000,
+  max: 10,
+});
 
 const contactSchema = z.object({
   name: z.string().trim().min(2, 'Please enter your name.').max(100),
@@ -17,17 +26,22 @@ const contactSchema = z.object({
 // Bounded in-memory fallback for foundation preview when MONGODB_URI is not set.
 const previewInquiries: Array<{ id: string; receivedAt: string; topic: string }> = [];
 
+// Separated public & private analytics routers
+apiRouter.use('/public', publicApiRouter);
+apiRouter.use('/private', privateApiRouter);
+
 apiRouter.get('/health', (_req, res) => {
   res.json({
     ok: true,
     service: 'creator-analytics-foundation',
+    accessModel: 'no_mandatory_login_optional_oauth',
     timestamp: new Date().toISOString(),
     databaseConnected: isMongoConnected(),
     integrations: getIntegrationReadiness(),
   });
 });
 
-apiRouter.post('/contact', async (req, res) => {
+apiRouter.post('/contact', contactLimiter, async (req, res) => {
   const parsed = contactSchema.safeParse(req.body);
   if (!parsed.success) {
     const fieldErrors: Record<string, string> = {};
@@ -52,6 +66,11 @@ apiRouter.post('/contact', async (req, res) => {
         company: parsed.data.company || undefined,
         topic: parsed.data.topic,
         message: parsed.data.message,
+      });
+      await AuditLogModel.create({
+        action: 'contact_inquiry_submitted',
+        outcome: 'success',
+        metadata: { topic: parsed.data.topic },
       });
       res.status(201).json({
         ok: true,
