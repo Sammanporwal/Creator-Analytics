@@ -12,7 +12,11 @@ import {
 } from './src/server/db/mongoose.js';
 import { apiRouter } from './src/server/routes/api.js';
 import { logSecurityEvent } from './src/server/security/logger.js';
-import { disconnectRedis } from './src/server/security/redis.js';
+import {
+  disconnectRedis,
+  getRedisConnectionStatus,
+  initializeRedisForStartup,
+} from './src/server/security/redis.js';
 import {
   clientLogKey,
   resolveSafeOrigin,
@@ -130,6 +134,8 @@ function injectSeoIntoHtml(
 async function createServer() {
   // Connect MongoDB before listening so production never boots silently disconnected.
   await initializeMongoDBForStartup();
+  // Warm Redis eagerly (bounded wait) so initial health/rate-limited requests avoid cold-start races.
+  await initializeRedisForStartup();
 
   const app = express();
   app.disable('x-powered-by');
@@ -302,6 +308,7 @@ async function createServer() {
       trustProxy: String(env.trustProxy),
       trustCloudflareHeaders: env.trustCloudflareHeaders,
       mongoStatus: getMongoConnectionStatus(),
+      cacheStatus: getRedisConnectionStatus(),
     });
   });
 

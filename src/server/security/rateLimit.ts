@@ -143,7 +143,11 @@ export function createRateLimiter(options: RateLimiterOptions) {
         const { count, ttlMs } = await backend.increment(redisKey, options.windowMs);
         applyHeadersAndCheckLimit(req, res, next, options, count, ttlMs);
         return;
-      } catch {
+      } catch (err) {
+        const reason =
+          err instanceof Error && err.name === 'RedisNotReadyError'
+            ? 'client_not_ready'
+            : 'operation_failed';
         const shouldFailClosed =
           options.failClosed ?? getServerEnv().isProduction;
 
@@ -151,7 +155,7 @@ export function createRateLimiter(options: RateLimiterOptions) {
           logSecurityEvent(
             'warn',
             'redis_outage_fail_closed',
-            { limiter: options.name, path: req.originalUrl.split('?')[0] },
+            { limiter: options.name, path: req.originalUrl.split('?')[0], reason },
             clientLogKey(req)
           );
           res.setHeader('Retry-After', '30');
@@ -165,6 +169,7 @@ export function createRateLimiter(options: RateLimiterOptions) {
         logSecurityEvent('warn', 'redis_outage_fallback', {
           limiter: options.name,
           path: req.originalUrl.split('?')[0],
+          reason,
         });
       }
     }
