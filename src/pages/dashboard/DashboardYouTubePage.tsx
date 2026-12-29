@@ -5,8 +5,11 @@ import { ArrowRight } from 'lucide-react';
 import { MultiSeriesAreaChart, MultiSeriesBarChart } from '../../components/charts/AnalyticsCharts';
 import { DateRangeBar } from '../../components/dashboard/DateRangeBar';
 import { KpiCard } from '../../components/dashboard/KpiCard';
+import { LiveYouTubeAnalyticsPanel } from '../../components/dashboard/LiveYouTubeAnalyticsPanel';
 import { MediaThumbnail } from '../../components/dashboard/MediaThumbnail';
+import { YouTubeConnectBanner } from '../../components/dashboard/OptionalOAuthCard';
 import { DemoPreviewNotice } from '../../components/ui/DemoPreviewNotice';
+import { useYouTubeOAuth } from '../../hooks/useYouTubeOAuth';
 import {
   DEMO_DATE_BOUNDS,
   DEMO_YOUTUBE_VIDEOS,
@@ -16,6 +19,7 @@ import {
 } from '../../data/demoAnalytics';
 
 export function DashboardYouTubePage() {
+  const oauth = useYouTubeOAuth();
   const [preset, setPreset] = useState<DatePreset>('30d');
   const [customStart, setCustomStart] = useState(DEMO_DATE_BOUNDS.min);
   const [customEnd, setCustomEnd] = useState(DEMO_DATE_BOUNDS.max);
@@ -36,30 +40,42 @@ export function DashboardYouTubePage() {
             <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
               YouTube Analytics
             </h1>
-            <DataModeBadge mode="demo" compact />
+            <DataModeBadge mode={oauth.youtubeConnected ? 'connected' : 'demo'} compact />
           </div>
           <p className="text-sm text-slate-600 dark:text-slate-400">
             Channel overview, daily engagement, watch time, and subscriber gained vs lost.
           </p>
         </div>
 
-        <DateRangeBar
-          preset={preset}
-          onPresetChange={setPreset}
-          presets={['7d', '30d', '90d', '365d', 'custom']}
-          customStart={customStart}
-          customEnd={customEnd}
-          onCustomChange={(s, e) => {
-            setCustomStart(s);
-            setCustomEnd(e);
-          }}
-        />
+        {!oauth.youtubeConnected && (
+          <DateRangeBar
+            preset={preset}
+            onPresetChange={setPreset}
+            presets={['7d', '30d', '90d', '365d', 'custom']}
+            customStart={customStart}
+            customEnd={customEnd}
+            onCustomChange={(s, e) => {
+              setCustomStart(s);
+              setCustomEnd(e);
+            }}
+          />
+        )}
       </div>
 
-      <DemoPreviewNotice
-        title="DEMO DATA · YouTube API not connected"
-        description="Channel metrics below are sample figures. Live YouTube Data API v3 and Analytics API integration will replace them once OAuth is configured."
-      />
+      {oauth.youtubeConnected ? (
+        <LiveYouTubeAnalyticsPanel
+          onReconnect={() => void oauth.authorize('youtube')}
+          onDisconnect={() => void oauth.disconnect('youtube')}
+          disconnectBusy={oauth.busyPlatform === 'youtube'}
+        />
+      ) : (
+        <>
+          <YouTubeConnectBanner oauth={oauth} />
+
+          <DemoPreviewNotice
+            title="DEMO DATA · YouTube not connected yet"
+            description="Sample figures are shown below for preview only. Connect your YouTube channel above (optional, read-only, no account required) to replace them with your real YouTube Data API v3 and Analytics API numbers."
+          />
 
       {/* Channel Overview Strip */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-4">
@@ -222,6 +238,8 @@ export function DashboardYouTubePage() {
           ))}
         </div>
       </section>
+        </>
+      )}
     </div>
   );
 }

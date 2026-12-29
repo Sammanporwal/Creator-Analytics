@@ -1,29 +1,16 @@
-import { useState, type FormEvent } from 'react';
 import { Link } from 'react-router-dom';
-import { ArrowRight, Info } from 'lucide-react';
+import { AlertCircle, ArrowRight, CheckCircle2, Info, Youtube } from 'lucide-react';
 import { AuthLayout } from '../../components/layouts/AuthLayout';
+import { useYouTubeOAuth } from '../../hooks/useYouTubeOAuth';
 
 export function RegisterPage() {
-  const [name, setName] = useState('');
-  const [email, setEmail] = useState('');
-  const [password, setPassword] = useState('');
-  const [feedback, setFeedback] = useState<string | null>(null);
-
-  function handleSubmit(e: FormEvent) {
-    e.preventDefault();
-    if (!name.trim() || !email.trim() || password.length < 8) {
-      setFeedback('Enter your name, a valid email, and a password of at least 8 characters.');
-      return;
-    }
-    setFeedback(
-      'Account registration backend is not wired in this foundation phase. No user record was created. Use Contact for early access or preview the dashboard shell directly.'
-    );
-  }
+  const { status, feedback, feedbackTone, busyPlatform, authorize } = useYouTubeOAuth();
+  const youtube = status?.platforms.youtube;
 
   return (
     <AuthLayout
-      title="Optional CreatorPulse Account"
-      subtitle="Registration is never required. Track public channels immediately as a guest."
+      title="No Account Required"
+      subtitle="CreatorPulse does not require account registration. Track public channels immediately as a guest or optionally connect YouTube."
     >
       <div
         role="note"
@@ -31,78 +18,51 @@ export function RegisterPage() {
       >
         <Info className="w-4 h-4 mt-0.5 shrink-0 text-emerald-700 dark:text-emerald-400" aria-hidden="true" />
         <span>
-          CreatorPulse follows a privacy-first model: <strong>No Mandatory Login + Optional OAuth</strong>. You do not need an account, email, or password to open the dashboard and track public channels.
+          Traditional user registration is intentionally not used. Your privacy-first guest workspace works immediately with no email or password.
         </span>
       </div>
 
-      <form onSubmit={handleSubmit} className="space-y-4">
-        <div className="space-y-1.5">
-          <label htmlFor="register-name" className="block text-sm font-medium text-slate-900 dark:text-slate-100">
-            Full name
-          </label>
-          <input
-            id="register-name"
-            type="text"
-            autoComplete="name"
-            required
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            placeholder="Alex Rivera"
-            className="w-full px-3.5 py-2.5 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0B1120] text-slate-900 dark:text-white placeholder:text-slate-400"
-          />
+      {feedback && (
+        <div
+          role="status"
+          className={`px-3.5 py-2.5 rounded-lg border text-xs leading-relaxed flex items-start gap-2 ${
+            feedbackTone === 'success'
+              ? 'border-emerald-200 dark:border-emerald-900/60 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-900 dark:text-emerald-200'
+              : feedbackTone === 'error'
+                ? 'border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 text-red-900 dark:text-red-200'
+                : 'border-blue-200 dark:border-blue-900/60 bg-blue-50 dark:bg-blue-950/40 text-blue-900 dark:text-blue-200'
+          }`}
+        >
+          {feedbackTone === 'success' ? (
+            <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+          ) : feedbackTone === 'error' ? (
+            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+          ) : null}
+          <span>{feedback}</span>
         </div>
+      )}
 
-        <div className="space-y-1.5">
-          <label htmlFor="register-email" className="block text-sm font-medium text-slate-900 dark:text-slate-100">
-            Email address
-          </label>
-          <input
-            id="register-email"
-            type="email"
-            autoComplete="email"
-            required
-            value={email}
-            onChange={(e) => setEmail(e.target.value)}
-            placeholder="you@channel.example"
-            className="w-full px-3.5 py-2.5 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0B1120] text-slate-900 dark:text-white placeholder:text-slate-400"
-          />
-        </div>
-
-        <div className="space-y-1.5">
-          <label htmlFor="register-password" className="block text-sm font-medium text-slate-900 dark:text-slate-100">
-            Password
-          </label>
-          <input
-            id="register-password"
-            type="password"
-            autoComplete="new-password"
-            minLength={8}
-            required
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            placeholder="Minimum 8 characters"
-            className="w-full px-3.5 py-2.5 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0B1120] text-slate-900 dark:text-white placeholder:text-slate-400"
-          />
-        </div>
-
-        {feedback && (
-          <p
-            role="status"
-            className="text-xs leading-relaxed text-slate-700 dark:text-slate-300 bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 rounded-lg px-3.5 py-2.5"
+      <div className="space-y-3">
+        {youtube?.connected ? (
+          <Link
+            to="/app/youtube"
+            className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-medium rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white transition-colors"
           >
-            {feedback}
-          </p>
+            Open Live YouTube Analytics
+            <ArrowRight className="w-4 h-4" aria-hidden="true" />
+          </Link>
+        ) : (
+          <button
+            type="button"
+            disabled={busyPlatform === 'youtube'}
+            onClick={() => void authorize('youtube')}
+            className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-medium rounded-lg bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 disabled:opacity-60 text-white transition-colors"
+          >
+            <Youtube className="w-4 h-4" aria-hidden="true" />
+            {busyPlatform === 'youtube' ? 'Connecting...' : 'Connect YouTube (Optional)'}
+          </button>
         )}
 
-        <button
-          type="submit"
-          className="w-full px-4 py-2.5 text-sm font-medium rounded-lg bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 text-white transition-colors"
-        >
-          Create account
-        </button>
-      </form>
-
-      <div className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-4">
         <Link
           to="/app"
           className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
@@ -110,14 +70,14 @@ export function RegisterPage() {
           Continue as Guest (Open Dashboard)
           <ArrowRight className="w-4 h-4" aria-hidden="true" />
         </Link>
-
-        <p className="text-center text-sm text-slate-600 dark:text-slate-400">
-          Already have an account?{' '}
-          <Link to="/login" className="font-medium text-blue-700 dark:text-blue-400 hover:underline">
-            Sign in
-          </Link>
-        </p>
       </div>
+
+      <p className="text-center text-xs text-slate-500 dark:text-slate-400">
+        Need help or early access for studio teams?{' '}
+        <Link to="/contact" className="font-medium text-blue-700 dark:text-blue-400 hover:underline">
+          Contact us
+        </Link>
+      </p>
     </AuthLayout>
   );
 }

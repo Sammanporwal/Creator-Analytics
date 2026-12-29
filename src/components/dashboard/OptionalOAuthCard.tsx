@@ -1,188 +1,44 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { Instagram, Lock, ShieldCheck, Unplug, Youtube } from 'lucide-react';
+import { useState } from 'react';
+import { AlertCircle, CheckCircle2, Instagram, Lock, RefreshCw, ShieldCheck, Unplug, Youtube } from 'lucide-react';
+import { type OAuthFeedbackTone, type PlatformOAuthStatus, useYouTubeOAuth } from '../../hooks/useYouTubeOAuth';
 
-interface ScopeDescriptor {
-  scope: string;
-  label: string;
-  readOnly: boolean;
+function feedbackClasses(tone: OAuthFeedbackTone): string {
+  if (tone === 'success') {
+    return 'border-emerald-200 dark:border-emerald-900/60 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-900 dark:text-emerald-200';
+  }
+  if (tone === 'error') {
+    return 'border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 text-red-900 dark:text-red-200';
+  }
+  return 'border-blue-200 dark:border-blue-900/60 bg-blue-50 dark:bg-blue-950/40 text-blue-900 dark:text-blue-200';
 }
 
-interface PlatformOAuthStatus {
-  providerName: string;
-  accountRequirement: string;
-  callbackPath: string;
-  scopes: ScopeDescriptor[];
-  configured: boolean;
-  credentialsPresent: boolean;
-  connected: boolean;
-  activeConnection: {
-    accountLabel: string;
-    scopes: string[];
-    status: string;
-    analyticsPermissionGranted?: boolean;
-    lastRefreshedAt?: string | null;
-    lastSyncedAt?: string | null;
-  } | null;
+export type YouTubeOAuthState = ReturnType<typeof useYouTubeOAuth>;
+
+export function OptionalOAuthCard({ oauth }: { oauth?: YouTubeOAuthState }) {
+  if (oauth) {
+    return <OptionalOAuthCardContent oauth={oauth} />;
+  }
+  return <StandaloneOptionalOAuthCard />;
 }
 
-interface OAuthStatusPayload {
-  ok: boolean;
-  optional: boolean;
-  authenticated?: boolean;
-  tokenEncryptionConfigured: boolean;
-  platforms: {
-    youtube: PlatformOAuthStatus;
-    instagram: PlatformOAuthStatus;
-  };
+function StandaloneOptionalOAuthCard() {
+  const oauth = useYouTubeOAuth();
+  return <OptionalOAuthCardContent oauth={oauth} />;
 }
 
-export function OptionalOAuthCard() {
-  const [status, setStatus] = useState<OAuthStatusPayload | null>(null);
-  const [feedback, setFeedback] = useState<string | null>(null);
-  const [busyPlatform, setBusyPlatform] = useState<'youtube' | 'instagram' | null>(null);
+function OptionalOAuthCardContent({ oauth }: { oauth: YouTubeOAuthState }) {
+  const {
+    status,
+    loading,
+    loadError,
+    feedback,
+    feedbackTone,
+    busyPlatform,
+    refresh,
+    authorize,
+    disconnect,
+  } = oauth;
   const [expandedScopes, setExpandedScopes] = useState<'youtube' | 'instagram' | null>('youtube');
-  const popupRef = useRef<Window | null>(null);
-  const pollTimerRef = useRef<number | null>(null);
-
-  const stopPopupPolling = useCallback(() => {
-    if (pollTimerRef.current !== null) {
-      window.clearInterval(pollTimerRef.current);
-      pollTimerRef.current = null;
-    }
-  }, []);
-
-  const refreshStatus = useCallback(async () => {
-    try {
-      const r = await fetch('/api/private/oauth/status', { credentials: 'same-origin' });
-      if (!r.ok) throw new Error('status failed');
-      const data = (await r.json()) as OAuthStatusPayload;
-      if (data.ok) setStatus(data);
-    } catch {
-      setStatus(null);
-    }
-  }, []);
-
-  useEffect(() => {
-    void refreshStatus();
-
-    const params = new URLSearchParams(window.location.search);
-    const connected = params.get('connected');
-    const oauthError = params.get('oauth_error');
-    if (connected === 'youtube') {
-      setFeedback('YouTube channel connected. Read-only access is now active.');
-      params.delete('connected');
-      const next = params.toString();
-      window.history.replaceState({}, '', `${window.location.pathname}${next ? `?${next}` : ''}`);
-    } else if (oauthError) {
-      setFeedback(
-        oauthError === 'access_denied'
-          ? 'Google authorization was cancelled. You can continue using Public Analytics without connecting.'
-          : 'Authorization could not be completed. Please try again.'
-      );
-      params.delete('oauth_error');
-      const next = params.toString();
-      window.history.replaceState({}, '', `${window.location.pathname}${next ? `?${next}` : ''}`);
-    }
-
-    const onMessage = (event: MessageEvent) => {
-      if (event.origin !== window.location.origin) return;
-      if (!popupRef.current || event.source !== popupRef.current) return;
-      const data = event.data as { type?: string; platform?: string; message?: string } | null;
-      if (!data || (data.type !== 'OAUTH_AUTH_SUCCESS' && data.type !== 'OAUTH_AUTH_ERROR')) {
-        return;
-      }
-
-      stopPopupPolling();
-      popupRef.current = null;
-      setBusyPlatform(null);
-
-      if (data.type === 'OAUTH_AUTH_SUCCESS') {
-        setFeedback('YouTube channel connected. Read-only access is now active.');
-        void refreshStatus();
-      } else {
-        setFeedback(
-          typeof data.message === 'string' && data.message.trim()
-            ? data.message
-            : 'Authorization could not be completed. Please try again.'
-        );
-      }
-    };
-
-    window.addEventListener('message', onMessage);
-    return () => {
-      window.removeEventListener('message', onMessage);
-      stopPopupPolling();
-    };
-  }, [refreshStatus, stopPopupPolling]);
-
-  async function handleAuthorize(platform: 'youtube' | 'instagram') {
-    setBusyPlatform(platform);
-    setFeedback(null);
-    try {
-      const res = await fetch(`/api/private/oauth/${platform}/authorize`, {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: { 'X-Requested-With': 'CreatorPulse' },
-      });
-      const data = (await res.json()) as {
-        ok: boolean;
-        authorizationUrl?: string;
-        error?: string;
-      };
-
-      if (res.ok && data.ok && data.authorizationUrl) {
-        const popup = window.open(
-          data.authorizationUrl,
-          `creatorpulse_oauth_${platform}`,
-          'width=560,height=680,menubar=no,toolbar=no,status=no,resizable=yes,scrollbars=yes'
-        );
-        if (!popup) {
-          setFeedback('Popup window was blocked by your browser. Please allow popups for this site and try again.');
-          setBusyPlatform(null);
-          return;
-        }
-        popupRef.current = popup;
-        stopPopupPolling();
-        pollTimerRef.current = window.setInterval(() => {
-          if (!popupRef.current || popupRef.current.closed) {
-            stopPopupPolling();
-            popupRef.current = null;
-            setBusyPlatform(null);
-            void refreshStatus();
-          }
-        }, 600);
-        return;
-      }
-
-      setFeedback(
-        data.error ||
-          'Optional OAuth is not active on this server yet. You can continue using Public Analytics without connecting.'
-      );
-      setBusyPlatform(null);
-    } catch {
-      setFeedback('Unable to reach the authorization endpoint right now.');
-      setBusyPlatform(null);
-    }
-  }
-
-  async function handleDisconnect(platform: 'youtube' | 'instagram') {
-    setBusyPlatform(platform);
-    setFeedback(null);
-    try {
-      const res = await fetch(`/api/private/oauth/${platform}/disconnect`, {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: { 'X-Requested-With': 'CreatorPulse' },
-      });
-      const data = (await res.json()) as { ok: boolean; note?: string; error?: string };
-      setFeedback(data.note || data.error || 'Disconnected.');
-      await refreshStatus();
-    } catch {
-      setFeedback('Unable to revoke authorization right now.');
-    } finally {
-      setBusyPlatform(null);
-    }
-  }
 
   const platformEntries: Array<{ key: 'youtube' | 'instagram'; data: PlatformOAuthStatus }> = status
     ? [
@@ -203,7 +59,7 @@ export function OptionalOAuthCard() {
             Connect Account for Advanced Analytics
           </h2>
           <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
-            · Completely Optional
+            · Completely Optional · No Account Required
           </span>
         </div>
         <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed max-w-3xl">
@@ -214,16 +70,36 @@ export function OptionalOAuthCard() {
       {feedback && (
         <div
           role="status"
-          className="mx-6 mt-4 px-4 py-3 rounded-lg border border-blue-200 dark:border-blue-900/60 bg-blue-50 dark:bg-blue-950/40 text-xs text-blue-900 dark:text-blue-200 leading-relaxed"
+          className={`mx-6 mt-4 px-4 py-3 rounded-lg border text-xs leading-relaxed flex items-start gap-2 ${feedbackClasses(feedbackTone)}`}
         >
-          {feedback}
+          {feedbackTone === 'success' ? (
+            <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+          ) : feedbackTone === 'error' ? (
+            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+          ) : null}
+          <span>{feedback}</span>
         </div>
       )}
 
       <div className="divide-y divide-slate-200 dark:divide-slate-800">
-        {!status ? (
+        {loadError && !status ? (
+          <div className="px-6 py-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-2 text-xs text-red-700 dark:text-red-300">
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+              <span>{loadError}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => void refresh()}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors self-start sm:self-auto whitespace-nowrap"
+            >
+              <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+              Retry
+            </button>
+          </div>
+        ) : !status ? (
           <p className="px-6 py-5 text-xs text-slate-500 dark:text-slate-400">
-            Checking optional OAuth server readiness...
+            {loading ? 'Checking optional OAuth server readiness...' : 'Status unavailable.'}
           </p>
         ) : (
           platformEntries.map(({ key, data }) => {
@@ -276,8 +152,8 @@ export function OptionalOAuthCard() {
                       <button
                         type="button"
                         disabled={busyPlatform === key}
-                        onClick={() => void handleDisconnect(key)}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-red-200 dark:border-red-900/60 text-red-700 dark:text-red-300 hover:bg-red-50 dark:hover:bg-red-950/40 transition-colors whitespace-nowrap"
+                        onClick={() => void disconnect(key)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-red-200 dark:border-red-900/60 text-red-700 dark:text-red-300 hover:bg-red-50 dark:hover:bg-red-950/40 disabled:opacity-60 transition-colors whitespace-nowrap"
                       >
                         <Unplug className="w-3.5 h-3.5" aria-hidden="true" />
                         Disconnect &amp; revoke
@@ -286,10 +162,12 @@ export function OptionalOAuthCard() {
                       <button
                         type="button"
                         disabled={busyPlatform === key}
-                        onClick={() => void handleAuthorize(key)}
+                        onClick={() => void authorize(key)}
                         className="px-3.5 py-1.5 text-xs font-medium rounded-lg bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 disabled:opacity-60 text-white transition-colors whitespace-nowrap"
                       >
-                        {busyPlatform === key ? 'Checking...' : `Connect ${key === 'youtube' ? 'YouTube' : 'Instagram'}`}
+                        {busyPlatform === key
+                          ? 'Connecting...'
+                          : `Connect ${key === 'youtube' ? 'YouTube' : 'Instagram'}`}
                       </button>
                     )}
                   </div>
@@ -322,6 +200,109 @@ export function OptionalOAuthCard() {
           })
         )}
       </div>
+    </section>
+  );
+}
+
+interface YouTubeConnectBannerProps {
+  onViewLive?: () => void;
+  oauth: ReturnType<typeof useYouTubeOAuth>;
+}
+
+/**
+ * Compact, non-intrusive optional YouTube connection bar shown directly on the
+ * public Overview Dashboard and YouTube Analytics pages without requiring registration.
+ */
+export function YouTubeConnectBanner({ onViewLive, oauth }: YouTubeConnectBannerProps) {
+  const { status, loadError, feedback, feedbackTone, busyPlatform, refresh, authorize, disconnect } = oauth;
+  const youtube = status?.platforms.youtube;
+
+  return (
+    <section
+      aria-label="Optional YouTube connection"
+      className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0B1120] p-4 sm:p-5 space-y-3"
+    >
+      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+        <div className="flex items-start gap-3 min-w-0">
+          <div className="w-9 h-9 rounded-lg bg-red-50 dark:bg-red-950/40 flex items-center justify-center shrink-0 mt-0.5">
+            <Youtube className="w-4 h-4 text-red-600 dark:text-red-400" aria-hidden="true" />
+          </div>
+          <div className="space-y-0.5 min-w-0">
+            <p className="text-sm font-semibold text-slate-900 dark:text-white">
+              {youtube?.connected
+                ? `Connected: ${youtube.activeConnection?.accountLabel || 'YouTube Channel'}`
+                : 'Connect YouTube for live channel analytics'}
+            </p>
+            <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+              {youtube?.connected
+                ? youtube.activeConnection?.analyticsPermissionGranted === false
+                  ? 'Connected with basic channel read access. Reconnect to grant YouTube Analytics permission for watch time and subscriber changes.'
+                  : 'Authorized via read-only Google OAuth. No CreatorPulse password required — disconnect anytime.'
+                : loadError
+                  ? loadError
+                  : 'Completely optional · No account or registration required. Continue using Guest Mode anytime, or connect read-only via official Google OAuth to view your real watch time, views, and subscriber changes.'}
+            </p>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {loadError && !status ? (
+            <button
+              type="button"
+              onClick={() => void refresh()}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap"
+            >
+              <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+              Retry status
+            </button>
+          ) : youtube?.connected ? (
+            <>
+              {onViewLive && (
+                <button
+                  type="button"
+                  onClick={onViewLive}
+                  className="px-3.5 py-2 text-xs font-medium rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white transition-colors whitespace-nowrap"
+                >
+                  View live analytics
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={busyPlatform === 'youtube'}
+                onClick={() => void disconnect('youtube')}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-red-200 dark:border-red-900/60 text-red-700 dark:text-red-300 hover:bg-red-50 dark:hover:bg-red-950/40 disabled:opacity-60 transition-colors whitespace-nowrap"
+              >
+                <Unplug className="w-3.5 h-3.5" aria-hidden="true" />
+                Disconnect
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              disabled={busyPlatform === 'youtube'}
+              onClick={() => void authorize('youtube')}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 disabled:opacity-60 text-white transition-colors whitespace-nowrap"
+            >
+              <Youtube className="w-3.5 h-3.5" aria-hidden="true" />
+              {busyPlatform === 'youtube' ? 'Connecting...' : 'Connect YouTube'}
+            </button>
+          )}
+        </div>
+      </div>
+
+      {feedback && (
+        <div
+          role="status"
+          className={`px-3.5 py-2.5 rounded-lg border text-xs leading-relaxed flex items-start gap-2 ${feedbackClasses(feedbackTone)}`}
+        >
+          {feedbackTone === 'success' ? (
+            <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+          ) : feedbackTone === 'error' ? (
+            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+          ) : null}
+          <span>{feedback}</span>
+        </div>
+      )}
     </section>
   );
 }

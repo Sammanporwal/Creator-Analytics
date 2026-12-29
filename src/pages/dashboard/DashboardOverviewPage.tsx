@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { ArrowRight, Lock } from 'lucide-react';
 import { MultiSeriesAreaChart, MultiSeriesBarChart } from '../../components/charts/AnalyticsCharts';
@@ -6,10 +6,12 @@ import { DataModeBadge } from '../../components/dashboard/DataModeBadge';
 import { DateRangeBar } from '../../components/dashboard/DateRangeBar';
 import { GuestChannelTracker } from '../../components/dashboard/GuestChannelTracker';
 import { KpiCard } from '../../components/dashboard/KpiCard';
+import { LiveYouTubeAnalyticsPanel } from '../../components/dashboard/LiveYouTubeAnalyticsPanel';
 import { MediaThumbnail } from '../../components/dashboard/MediaThumbnail';
-import { OptionalOAuthCard } from '../../components/dashboard/OptionalOAuthCard';
+import { OptionalOAuthCard, YouTubeConnectBanner } from '../../components/dashboard/OptionalOAuthCard';
 import { DemoPreviewNotice } from '../../components/ui/DemoPreviewNotice';
 import { useTracking, type DashboardDataMode } from '../../context/TrackingContext';
+import { useYouTubeOAuth } from '../../hooks/useYouTubeOAuth';
 import {
   DEMO_DATE_BOUNDS,
   DEMO_INSTAGRAM_REELS,
@@ -29,11 +31,19 @@ const MODE_TABS: Array<{ id: DashboardDataMode; label: string }> = [
 
 export function DashboardOverviewPage() {
   const { dataMode, setDataMode, channels } = useTracking();
+  const oauth = useYouTubeOAuth();
   const [platform, setPlatform] = useState<PlatformFilter>('all');
   const [preset, setPreset] = useState<DatePreset>('30d');
   const [customStart, setCustomStart] = useState(DEMO_DATE_BOUNDS.min);
   const [customEnd, setCustomEnd] = useState(DEMO_DATE_BOUNDS.max);
   const [chartTab, setChartTab] = useState<'views' | 'engagement'>('views');
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('connected') === 'youtube' || params.get('oauth_error')) {
+      setDataMode('connected');
+    }
+  }, [setDataMode]);
 
   const series = useMemo(
     () => filterSeriesByDateRange(preset, customStart, customEnd),
@@ -229,6 +239,14 @@ export function DashboardOverviewPage() {
         )}
       </div>
 
+      {/* Direct Optional YouTube Connect Bar (visible to guest visitors in Demo & Public modes) */}
+      {dataMode !== 'connected' && (
+        <YouTubeConnectBanner
+          oauth={oauth}
+          onViewLive={() => setDataMode('connected')}
+        />
+      )}
+
       {/* PUBLIC ANALYTICS MODE: Guest tracking without login or OAuth */}
       {dataMode === 'public' && (
         <div className="space-y-6">
@@ -299,7 +317,15 @@ export function DashboardOverviewPage() {
             </div>
           </div>
 
-          <OptionalOAuthCard />
+          <OptionalOAuthCard oauth={oauth} />
+
+          {oauth.youtubeConnected && (
+            <LiveYouTubeAnalyticsPanel
+              onReconnect={() => void oauth.authorize('youtube')}
+              onDisconnect={() => void oauth.disconnect('youtube')}
+              disconnectBusy={oauth.busyPlatform === 'youtube'}
+            />
+          )}
         </div>
       )}
 

@@ -234,8 +234,8 @@ export function PublicLayout({ children }: { children: ReactNode }) {
               <h3 className="text-sm font-semibold text-slate-900 dark:text-white">Resources</h3>
               <ul className="space-y-2.5 text-sm text-slate-600 dark:text-slate-400">
                 <li>
-                  <Link to="/login" className="hover:text-slate-900 dark:hover:text-white transition-colors">
-                    Sign in (optional)
+                  <Link to="/app/settings" className="hover:text-slate-900 dark:hover:text-white transition-colors">
+                    Connect YouTube (optional)
                   </Link>
                 </li>
                 <li>

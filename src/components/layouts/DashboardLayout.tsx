@@ -79,9 +79,9 @@ const INITIAL_NOTIFICATIONS: DemoNotification[] = [
   },
   {
     id: 'n2',
-    title: 'OAuth connections inactive',
-    detail: 'Configure server env keys in Account Settings when ready for live syncing.',
-    time: 'Status',
+    title: 'Optional YouTube OAuth available',
+    detail: 'Connect YouTube anytime from Overview, YouTube Analytics, or Settings — no account required.',
+    time: 'OAuth',
     unread: true,
   },
   {

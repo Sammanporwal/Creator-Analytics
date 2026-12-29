@@ -1,9 +1,11 @@
 import { useEffect, useState } from 'react';
 import { Trash2 } from 'lucide-react';
 import { GuestChannelTracker } from '../../components/dashboard/GuestChannelTracker';
+import { LiveYouTubeAnalyticsPanel } from '../../components/dashboard/LiveYouTubeAnalyticsPanel';
 import { OptionalOAuthCard } from '../../components/dashboard/OptionalOAuthCard';
 import { useTheme } from '../../context/ThemeContext';
 import { useTracking } from '../../context/TrackingContext';
+import { useYouTubeOAuth } from '../../hooks/useYouTubeOAuth';
 
 interface ReadinessItem {
   provider: string;
@@ -46,6 +48,7 @@ const DEFAULT_PREFS: WorkspacePrefs = {
 export function DashboardSettingsPage() {
   const { theme, setTheme } = useTheme();
   const { clearLocalTracking, trackingId, channels } = useTracking();
+  const oauth = useYouTubeOAuth();
   const [prefs, setPrefs] = useState<WorkspacePrefs>(DEFAULT_PREFS);
   const [savedSection, setSavedSection] = useState<string | null>(null);
   const [readiness, setReadiness] = useState<HealthResponse['integrations'] | null>(null);
@@ -111,7 +114,15 @@ export function DashboardSettingsPage() {
       <GuestChannelTracker />
 
       {/* Optional OAuth Connections */}
-      <OptionalOAuthCard />
+      <OptionalOAuthCard oauth={oauth} />
+
+      {oauth.youtubeConnected && (
+        <LiveYouTubeAnalyticsPanel
+          onReconnect={() => void oauth.authorize('youtube')}
+          onDisconnect={() => void oauth.disconnect('youtube')}
+          disconnectBusy={oauth.busyPlatform === 'youtube'}
+        />
+      )}
 
       {/* Server Infrastructure Readiness */}
       <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0B1120] overflow-hidden">
