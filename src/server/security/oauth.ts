@@ -158,3 +158,105 @@ export function isTokenExpired(expiresAt?: Date | string | null, bufferMs = 60_0
   if (!Number.isFinite(ts)) return true;
   return ts - bufferMs <= Date.now();
 }
+
+export const OAUTH_STATE_TTL_MS = STATE_TTL_MS;
+export const OAUTH_STATE_TTL_SECONDS = Math.floor(STATE_TTL_MS / 1000);
+export const OAUTH_NONCE_COOKIE_SECURE = '__Host-cp_oauth_nonce';
+export const OAUTH_NONCE_COOKIE_LOCAL = 'cp_oauth_nonce';
+
+export function generateOpaqueOAuthValue(): string {
+  return crypto.randomBytes(32).toString('base64url');
+}
+
+export function isValidOpaqueOAuthStateFormat(value: unknown): value is string {
+  return typeof value === 'string' && /^[A-Za-z0-9_-]{32,128}$/.test(value);
+}
+
+export function formatOAuthNonceCookieHeader(
+  nonce: string,
+  options: { secure: boolean; maxAgeSeconds: number }
+): string {
+  const name = options.secure ? OAUTH_NONCE_COOKIE_SECURE : OAUTH_NONCE_COOKIE_LOCAL;
+  const parts = [
+    `${name}=${encodeURIComponent(nonce)}`,
+    'Path=/',
+    'HttpOnly',
+    `Max-Age=${Math.max(0, Math.floor(options.maxAgeSeconds))}`,
+  ];
+  if (options.secure) {
+    // Unpartitioned SameSite=None; Secure so top-level OAuth popups share the cookie jar with embedded iframes.
+    parts.push('Secure', 'SameSite=None');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  return parts.join('; ');
+}
+
+export function escapeCallbackText(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+/**
+ * Renders minimal HTML for OAuth popup/redirect completion.
+ * Uses exact same-origin postMessage (never wildcard) and a hardcoded relative fallback path.
+ * Never embeds tokens, authorization codes, or internal error details.
+ */
+export function renderOAuthCallbackHtml(params: {
+  success: boolean;
+  platform: OAuthPlatform;
+  nonce: string;
+  errorCode?: string;
+  message?: string;
+}): string {
+  const safeMessage =
+    params.message ||
+    (params.success
+      ? 'YouTube channel connected. This window will close automatically.'
+      : 'Authorization could not be completed. You can close this window and try again.');
+  const fallbackPath = params.success
+    ? `/app/settings?connected=${params.platform}`
+    : `/app/settings?oauth_error=${encodeURIComponent(params.errorCode || 'auth_failed')}`;
+  const payload = params.success
+    ? { type: 'OAUTH_AUTH_SUCCESS', platform: params.platform }
+    : {
+        type: 'OAUTH_AUTH_ERROR',
+        platform: params.platform,
+        error: params.errorCode || 'auth_failed',
+        message: safeMessage,
+      };
+  const safeJson = JSON.stringify(payload).replace(/</g, '\\u003c');
+  const safeFallbackJson = JSON.stringify(fallbackPath).replace(/</g, '\\u003c');
+  const safeNonce = escapeCallbackText(params.nonce);
+
+  return `<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="robots" content="noindex, nofollow" />
+    <title>CreatorPulse Authorization</title>
+  </head>
+  <body>
+    <p>${escapeCallbackText(safeMessage)}</p>
+    <script nonce="${safeNonce}">
+      (function () {
+        var msg = ${safeJson};
+        var fallback = ${safeFallbackJson};
+        try {
+          if (window.opener && !window.opener.closed) {
+            window.opener.postMessage(msg, window.location.origin);
+            window.close();
+            return;
+          }
+        } catch (_e) {}
+        window.location.replace(fallback);
+      })();
+    </script>
+  </body>
+</html>`;
+}

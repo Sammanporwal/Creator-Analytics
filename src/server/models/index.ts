@@ -99,7 +99,11 @@ export interface IConnectedAccount extends Document {
   scopes: string[];
   accessTokenEncrypted?: IEncryptedToken;
   refreshTokenEncrypted?: IEncryptedToken;
+  tokenType?: string;
   tokenExpiresAt?: Date;
+  analyticsPermissionGranted?: boolean;
+  lastRefreshedAt?: Date;
+  lastSyncedAt?: Date;
   status: 'active' | 'revoked' | 'expired' | 'error';
   revokedAt?: Date;
   createdAt: Date;
@@ -111,17 +115,22 @@ const ConnectedAccountSchema = new Schema<IConnectedAccount>(
     sessionOwnerId: { type: String, required: true, index: true },
     trackingOwnerHash: { type: String, index: true },
     platform: { type: String, enum: ['youtube', 'instagram'], required: true },
-    externalAccountId: { type: String, required: true, trim: true },
-    accountLabel: { type: String, required: true, trim: true },
+    externalAccountId: { type: String, required: true, trim: true, maxlength: 120 },
+    accountLabel: { type: String, required: true, trim: true, maxlength: 160 },
     accountType: {
       type: String,
       enum: ['personal', 'creator', 'business', 'channel'],
     },
     scopes: { type: [String], default: [] },
+    // Hidden by default from normal queries; opt in explicitly via .select('+accessTokenEncrypted +refreshTokenEncrypted').
     // Optional so revocation can $unset both access and refresh tokens cleanly.
-    accessTokenEncrypted: { type: EncryptedTokenSchema },
-    refreshTokenEncrypted: { type: EncryptedTokenSchema },
+    accessTokenEncrypted: { type: EncryptedTokenSchema, select: false },
+    refreshTokenEncrypted: { type: EncryptedTokenSchema, select: false },
+    tokenType: { type: String, trim: true, maxlength: 32 },
     tokenExpiresAt: { type: Date },
+    analyticsPermissionGranted: { type: Boolean, default: false },
+    lastRefreshedAt: { type: Date },
+    lastSyncedAt: { type: Date },
     status: {
       type: String,
       enum: ['active', 'revoked', 'expired', 'error'],
@@ -136,6 +145,41 @@ ConnectedAccountSchema.index(
   { unique: true }
 );
 ConnectedAccountSchema.index({ sessionOwnerId: 1, platform: 1, status: 1 });
+
+/**
+ * 2a. oauthStates
+ * Single-use, short-lived (10 min TTL) OAuth 2.0 state records persisted in MongoDB.
+ * Stores SHA-256 hashes of `state` and browser-binding `nonce`, and AES-256-GCM encrypted PKCE `codeVerifier`.
+ */
+export interface IOAuthState extends Document {
+  stateHash: string;
+  platform: SocialPlatform;
+  sessionOwnerId: string;
+  existingSessionTokenHash?: string;
+  browserNonceHash: string;
+  codeVerifierEncrypted: IEncryptedToken;
+  redirectUri: string;
+  usedAt?: Date;
+  expiresAt: Date;
+  createdAt: Date;
+}
+
+const OAuthStateSchema = new Schema<IOAuthState>(
+  {
+    stateHash: { type: String, required: true, unique: true, maxlength: 64 },
+    platform: { type: String, enum: ['youtube', 'instagram'], required: true },
+    sessionOwnerId: { type: String, required: true, index: true, maxlength: 120 },
+    existingSessionTokenHash: { type: String, maxlength: 64 },
+    browserNonceHash: { type: String, required: true, maxlength: 64 },
+    codeVerifierEncrypted: { type: EncryptedTokenSchema, required: true },
+    redirectUri: { type: String, required: true, trim: true, maxlength: 300 },
+    usedAt: { type: Date },
+    expiresAt: { type: Date, required: true },
+  },
+  { timestamps: { createdAt: true, updatedAt: false }, collection: 'oauthStates' }
+);
+OAuthStateSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
+OAuthStateSchema.index({ stateHash: 1, platform: 1, usedAt: 1 });
 
 /**
  * 2b. privateSessions
@@ -434,6 +478,10 @@ export interface IAuditLog extends Document {
     | 'oauth_connected'
     | 'oauth_disconnected'
     | 'oauth_revoked'
+    | 'oauth_state_invalid'
+    | 'oauth_token_refreshed'
+    | 'oauth_token_refresh_failed'
+    | 'youtube_analytics_fetched'
     | 'private_access_denied'
     | 'private_session_revoked'
     | 'cross_account_access_denied'
@@ -456,6 +504,10 @@ const AuditLogSchema = new Schema<IAuditLog>(
         'oauth_connected',
         'oauth_disconnected',
         'oauth_revoked',
+        'oauth_state_invalid',
+        'oauth_token_refreshed',
+        'oauth_token_refresh_failed',
+        'youtube_analytics_fetched',
         'private_access_denied',
         'private_session_revoked',
         'cross_account_access_denied',
@@ -532,6 +584,10 @@ export const TrackedChannelModel = getOrCreateModel<ITrackedChannel>(
 export const ConnectedAccountModel = getOrCreateModel<IConnectedAccount>(
   'ConnectedAccount',
   ConnectedAccountSchema
+);
+export const OAuthStateModel = getOrCreateModel<IOAuthState>(
+  'OAuthState',
+  OAuthStateSchema
 );
 export const PrivateSessionModel = getOrCreateModel<IPrivateSession>(
   'PrivateSession',

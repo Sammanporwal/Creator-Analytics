@@ -35,7 +35,13 @@ export type SecurityEventType =
   | 'oauth_state_invalid'
   | 'oauth_redirect_rejected'
   | 'oauth_connect_requested'
+  | 'oauth_connected'
+  | 'oauth_callback_succeeded'
+  | 'oauth_callback_failed'
+  | 'oauth_token_refreshed'
+  | 'oauth_token_refresh_failed'
   | 'oauth_revoked'
+  | 'youtube_api_error'
   | 'suspicious_activity_threshold'
   | 'api_error'
   | 'mongodb_connecting'
@@ -47,12 +53,16 @@ export type SecurityEventType =
   | 'server_config_warning';
 
 const REDACTED_KEY_RE =
-  /password|passcode|secret|token|authorization|cookie|set-cookie|api[_-]?key|tracking[_-]?id|x-tracking-id|session[_-]?id|cp_session|mongodb|redis|encryption[_-]?key|email|message/i;
+  /password|passcode|secret|token|authorization|cookie|set-cookie|api[_-]?key|tracking[_-]?id|x-tracking-id|session[_-]?id|cp_session|cp_oauth_nonce|code[_-]?verifier|auth[_-]?code|client[_-]?secret|access[_-]?token|refresh[_-]?token|id[_-]?token|nonce|mongodb|redis|encryption[_-]?key|email|message/i;
 
 const SENSITIVE_VALUE_PATTERNS: RegExp[] = [
   /cps_[A-Za-z0-9_-]{20,}/g,
   /cp_[A-Za-z0-9_-]{20,}/g,
   /Bearer\s+[A-Za-z0-9._~+/-]+=*/gi,
+  /ya29\.[A-Za-z0-9._-]+/g,
+  /1\/\/[A-Za-z0-9._-]{16,}/g,
+  /GOCSPX-[A-Za-z0-9._-]+/g,
+  /([?&]code=)[^&\s"']+/gi,
   /mongodb(\+srv)?:\/\/[^\s"']+/gi,
   /rediss?:\/\/[^\s"']+/gi,
   /AIza[0-9A-Za-z_-]{30,}/g,

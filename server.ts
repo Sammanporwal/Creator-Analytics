@@ -11,6 +11,7 @@ import {
   initializeMongoDBForStartup,
 } from './src/server/db/mongoose.js';
 import { apiRouter } from './src/server/routes/api.js';
+import { oauthCallbackRouter } from './src/server/routes/oauthCallback.js';
 import { logSecurityEvent } from './src/server/security/logger.js';
 import {
   disconnectRedis,
@@ -241,6 +242,9 @@ async function createServer() {
 
   // API routes
   app.use('/api', apiRouter);
+
+  // Official OAuth callback route (mounted before Vite / static SPA fallback)
+  app.use(oauthCallbackRouter);
 
   if (!env.isProduction) {
     const { createServer: createViteServer } = await import('vite');

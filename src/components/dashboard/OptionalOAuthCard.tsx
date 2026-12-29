@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Instagram, Lock, ShieldCheck, Unplug, Youtube } from 'lucide-react';
 
 interface ScopeDescriptor {
@@ -19,6 +19,9 @@ interface PlatformOAuthStatus {
     accountLabel: string;
     scopes: string[];
     status: string;
+    analyticsPermissionGranted?: boolean;
+    lastRefreshedAt?: string | null;
+    lastSyncedAt?: string | null;
   } | null;
 }
 
@@ -38,23 +41,79 @@ export function OptionalOAuthCard() {
   const [feedback, setFeedback] = useState<string | null>(null);
   const [busyPlatform, setBusyPlatform] = useState<'youtube' | 'instagram' | null>(null);
   const [expandedScopes, setExpandedScopes] = useState<'youtube' | 'instagram' | null>('youtube');
+  const popupRef = useRef<Window | null>(null);
+  const pollTimerRef = useRef<number | null>(null);
+
+  const stopPopupPolling = useCallback(() => {
+    if (pollTimerRef.current !== null) {
+      window.clearInterval(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+  }, []);
+
+  const refreshStatus = useCallback(async () => {
+    try {
+      const r = await fetch('/api/private/oauth/status', { credentials: 'same-origin' });
+      if (!r.ok) throw new Error('status failed');
+      const data = (await r.json()) as OAuthStatusPayload;
+      if (data.ok) setStatus(data);
+    } catch {
+      setStatus(null);
+    }
+  }, []);
 
   useEffect(() => {
-    let cancelled = false;
+    void refreshStatus();
 
-    fetch('/api/private/oauth/status', { credentials: 'same-origin' })
-      .then((r) => (r.ok ? r.json() : Promise.reject(new Error('status failed'))))
-      .then((data: OAuthStatusPayload) => {
-        if (!cancelled && data.ok) setStatus(data);
-      })
-      .catch(() => {
-        if (!cancelled) setStatus(null);
-      });
+    const params = new URLSearchParams(window.location.search);
+    const connected = params.get('connected');
+    const oauthError = params.get('oauth_error');
+    if (connected === 'youtube') {
+      setFeedback('YouTube channel connected. Read-only access is now active.');
+      params.delete('connected');
+      const next = params.toString();
+      window.history.replaceState({}, '', `${window.location.pathname}${next ? `?${next}` : ''}`);
+    } else if (oauthError) {
+      setFeedback(
+        oauthError === 'access_denied'
+          ? 'Google authorization was cancelled. You can continue using Public Analytics without connecting.'
+          : 'Authorization could not be completed. Please try again.'
+      );
+      params.delete('oauth_error');
+      const next = params.toString();
+      window.history.replaceState({}, '', `${window.location.pathname}${next ? `?${next}` : ''}`);
+    }
 
-    return () => {
-      cancelled = true;
+    const onMessage = (event: MessageEvent) => {
+      if (event.origin !== window.location.origin) return;
+      if (!popupRef.current || event.source !== popupRef.current) return;
+      const data = event.data as { type?: string; platform?: string; message?: string } | null;
+      if (!data || (data.type !== 'OAUTH_AUTH_SUCCESS' && data.type !== 'OAUTH_AUTH_ERROR')) {
+        return;
+      }
+
+      stopPopupPolling();
+      popupRef.current = null;
+      setBusyPlatform(null);
+
+      if (data.type === 'OAUTH_AUTH_SUCCESS') {
+        setFeedback('YouTube channel connected. Read-only access is now active.');
+        void refreshStatus();
+      } else {
+        setFeedback(
+          typeof data.message === 'string' && data.message.trim()
+            ? data.message
+            : 'Authorization could not be completed. Please try again.'
+        );
+      }
     };
-  }, []);
+
+    window.addEventListener('message', onMessage);
+    return () => {
+      window.removeEventListener('message', onMessage);
+      stopPopupPolling();
+    };
+  }, [refreshStatus, stopPopupPolling]);
 
   async function handleAuthorize(platform: 'youtube' | 'instagram') {
     setBusyPlatform(platform);
@@ -65,14 +124,43 @@ export function OptionalOAuthCard() {
         credentials: 'same-origin',
         headers: { 'X-Requested-With': 'CreatorPulse' },
       });
-      const data = (await res.json()) as { ok: boolean; error?: string };
+      const data = (await res.json()) as {
+        ok: boolean;
+        authorizationUrl?: string;
+        error?: string;
+      };
+
+      if (res.ok && data.ok && data.authorizationUrl) {
+        const popup = window.open(
+          data.authorizationUrl,
+          `creatorpulse_oauth_${platform}`,
+          'width=560,height=680,menubar=no,toolbar=no,status=no,resizable=yes,scrollbars=yes'
+        );
+        if (!popup) {
+          setFeedback('Popup window was blocked by your browser. Please allow popups for this site and try again.');
+          setBusyPlatform(null);
+          return;
+        }
+        popupRef.current = popup;
+        stopPopupPolling();
+        pollTimerRef.current = window.setInterval(() => {
+          if (!popupRef.current || popupRef.current.closed) {
+            stopPopupPolling();
+            popupRef.current = null;
+            setBusyPlatform(null);
+            void refreshStatus();
+          }
+        }, 600);
+        return;
+      }
+
       setFeedback(
         data.error ||
           'Optional OAuth is not active on this server yet. You can continue using Public Analytics without connecting.'
       );
+      setBusyPlatform(null);
     } catch {
       setFeedback('Unable to reach the authorization endpoint right now.');
-    } finally {
       setBusyPlatform(null);
     }
   }
@@ -88,6 +176,7 @@ export function OptionalOAuthCard() {
       });
       const data = (await res.json()) as { ok: boolean; note?: string; error?: string };
       setFeedback(data.note || data.error || 'Disconnected.');
+      await refreshStatus();
     } catch {
       setFeedback('Unable to revoke authorization right now.');
     } finally {
@@ -162,9 +251,13 @@ export function OptionalOAuthCard() {
                       </p>
                       <p className="text-xs text-slate-600 dark:text-slate-300">
                         {data.connected
-                          ? `Connected: ${data.activeConnection?.accountLabel}`
+                          ? key === 'youtube' && data.activeConnection?.analyticsPermissionGranted === false
+                            ? `Connected: ${data.activeConnection?.accountLabel} · Analytics permission not granted`
+                            : `Connected: ${data.activeConnection?.accountLabel}`
                           : data.configured
-                            ? 'Server credentials present · Live OAuth callback exchange not yet active'
+                            ? key === 'youtube'
+                              ? 'Ready to connect via official Google OAuth (read-only)'
+                              : 'Server credentials present · Live OAuth callback exchange not yet active'
                             : 'Not configured on this server yet · Continue using Public Analytics'}
                       </p>
                     </div>

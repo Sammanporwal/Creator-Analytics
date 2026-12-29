@@ -1,6 +1,6 @@
 // server.ts
 import "dotenv/config";
-import crypto2 from "crypto";
+import crypto4 from "crypto";
 import express from "express";
 import fs from "fs";
 import path from "path";
@@ -273,11 +273,15 @@ function getIntegrationReadiness() {
 import mongoose from "mongoose";
 
 // src/server/security/logger.ts
-var REDACTED_KEY_RE = /password|passcode|secret|token|authorization|cookie|set-cookie|api[_-]?key|tracking[_-]?id|x-tracking-id|session[_-]?id|cp_session|mongodb|redis|encryption[_-]?key|email|message/i;
+var REDACTED_KEY_RE = /password|passcode|secret|token|authorization|cookie|set-cookie|api[_-]?key|tracking[_-]?id|x-tracking-id|session[_-]?id|cp_session|cp_oauth_nonce|code[_-]?verifier|auth[_-]?code|client[_-]?secret|access[_-]?token|refresh[_-]?token|id[_-]?token|nonce|mongodb|redis|encryption[_-]?key|email|message/i;
 var SENSITIVE_VALUE_PATTERNS = [
   /cps_[A-Za-z0-9_-]{20,}/g,
   /cp_[A-Za-z0-9_-]{20,}/g,
   /Bearer\s+[A-Za-z0-9._~+/-]+=*/gi,
+  /ya29\.[A-Za-z0-9._-]+/g,
+  /1\/\/[A-Za-z0-9._-]{16,}/g,
+  /GOCSPX-[A-Za-z0-9._-]+/g,
+  /([?&]code=)[^&\s"']+/gi,
   /mongodb(\+srv)?:\/\/[^\s"']+/gi,
   /rediss?:\/\/[^\s"']+/gi,
   /AIza[0-9A-Za-z_-]{30,}/g,
@@ -540,7 +544,7 @@ function getMongoConnectionStatus() {
 
 // src/server/routes/api.ts
 import { Router as Router3 } from "express";
-import { z as z3 } from "zod";
+import { z as z5 } from "zod";
 
 // src/server/models/index.ts
 import mongoose2, { Schema } from "mongoose";
@@ -589,17 +593,22 @@ var ConnectedAccountSchema = new Schema(
     sessionOwnerId: { type: String, required: true, index: true },
     trackingOwnerHash: { type: String, index: true },
     platform: { type: String, enum: ["youtube", "instagram"], required: true },
-    externalAccountId: { type: String, required: true, trim: true },
-    accountLabel: { type: String, required: true, trim: true },
+    externalAccountId: { type: String, required: true, trim: true, maxlength: 120 },
+    accountLabel: { type: String, required: true, trim: true, maxlength: 160 },
     accountType: {
       type: String,
       enum: ["personal", "creator", "business", "channel"]
     },
     scopes: { type: [String], default: [] },
+    // Hidden by default from normal queries; opt in explicitly via .select('+accessTokenEncrypted +refreshTokenEncrypted').
     // Optional so revocation can $unset both access and refresh tokens cleanly.
-    accessTokenEncrypted: { type: EncryptedTokenSchema },
-    refreshTokenEncrypted: { type: EncryptedTokenSchema },
+    accessTokenEncrypted: { type: EncryptedTokenSchema, select: false },
+    refreshTokenEncrypted: { type: EncryptedTokenSchema, select: false },
+    tokenType: { type: String, trim: true, maxlength: 32 },
     tokenExpiresAt: { type: Date },
+    analyticsPermissionGranted: { type: Boolean, default: false },
+    lastRefreshedAt: { type: Date },
+    lastSyncedAt: { type: Date },
     status: {
       type: String,
       enum: ["active", "revoked", "expired", "error"],
@@ -614,6 +623,22 @@ ConnectedAccountSchema.index(
   { unique: true }
 );
 ConnectedAccountSchema.index({ sessionOwnerId: 1, platform: 1, status: 1 });
+var OAuthStateSchema = new Schema(
+  {
+    stateHash: { type: String, required: true, unique: true, maxlength: 64 },
+    platform: { type: String, enum: ["youtube", "instagram"], required: true },
+    sessionOwnerId: { type: String, required: true, index: true, maxlength: 120 },
+    existingSessionTokenHash: { type: String, maxlength: 64 },
+    browserNonceHash: { type: String, required: true, maxlength: 64 },
+    codeVerifierEncrypted: { type: EncryptedTokenSchema, required: true },
+    redirectUri: { type: String, required: true, trim: true, maxlength: 300 },
+    usedAt: { type: Date },
+    expiresAt: { type: Date, required: true }
+  },
+  { timestamps: { createdAt: true, updatedAt: false }, collection: "oauthStates" }
+);
+OAuthStateSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
+OAuthStateSchema.index({ stateHash: 1, platform: 1, usedAt: 1 });
 var PrivateSessionSchema = new Schema(
   {
     tokenHash: { type: String, required: true, unique: true, maxlength: 64 },
@@ -781,6 +806,10 @@ var AuditLogSchema = new Schema(
         "oauth_connected",
         "oauth_disconnected",
         "oauth_revoked",
+        "oauth_state_invalid",
+        "oauth_token_refreshed",
+        "oauth_token_refresh_failed",
+        "youtube_analytics_fetched",
         "private_access_denied",
         "private_session_revoked",
         "cross_account_access_denied",
@@ -836,6 +865,10 @@ var TrackedChannelModel = getOrCreateModel(
 var ConnectedAccountModel = getOrCreateModel(
   "ConnectedAccount",
   ConnectedAccountSchema
+);
+var OAuthStateModel = getOrCreateModel(
+  "OAuthState",
+  OAuthStateSchema
 );
 var PrivateSessionModel = getOrCreateModel(
   "PrivateSession",
@@ -1284,6 +1317,64 @@ async function disconnectRedis() {
 // src/server/security/crypto.ts
 import crypto from "crypto";
 var EPHEMERAL_DEV_KEY = crypto.randomBytes(32);
+var warnedAboutEphemeralKey = false;
+function decode32ByteKey(rawKey) {
+  if (/^[0-9a-fA-F]{64}$/.test(rawKey)) {
+    return Buffer.from(rawKey, "hex");
+  }
+  const asBase64 = Buffer.from(rawKey, "base64");
+  if (asBase64.length === 32) {
+    return asBase64;
+  }
+  throw new Error("Encryption key must be a 32-byte hex (64 chars) or base64 value.");
+}
+function resolveKeyRing(override) {
+  if (override) return override;
+  const env2 = getServerEnv();
+  const parsed = parseEncryptionKeyRing(
+    env2.tokenEncryptionKeysRaw,
+    env2.tokenEncryptionKey,
+    env2.tokenEncryptionActiveVersion
+  );
+  if (parsed.errors.length > 0) {
+    throw new Error(`Invalid encryption key configuration: ${parsed.errors[0]}`);
+  }
+  if (parsed.entries.length > 0 && parsed.activeVersion) {
+    const keys = /* @__PURE__ */ new Map();
+    for (const entry of parsed.entries) {
+      keys.set(entry.version, decode32ByteKey(entry.key));
+    }
+    return {
+      keys,
+      activeVersion: parsed.activeVersion,
+      persistent: true
+    };
+  }
+  if (env2.isProduction) {
+    throw new Error(
+      "TOKEN_ENCRYPTION_KEY (or TOKEN_ENCRYPTION_KEYS) is required in production. Refusing to use ephemeral key."
+    );
+  }
+  if (!warnedAboutEphemeralKey) {
+    warnedAboutEphemeralKey = true;
+    console.warn(
+      JSON.stringify({
+        ts: (/* @__PURE__ */ new Date()).toISOString(),
+        level: "warn",
+        category: "security",
+        event: "server_config_warning",
+        meta: {
+          message: "TOKEN_ENCRYPTION_KEY is not configured; using ephemeral in-memory dev key. Persistent OAuth token storage remains disabled."
+        }
+      })
+    );
+  }
+  return {
+    keys: /* @__PURE__ */ new Map([["ephemeral-dev", EPHEMERAL_DEV_KEY]]),
+    activeVersion: "ephemeral-dev",
+    persistent: false
+  };
+}
 function isPersistentTokenEncryptionConfigured() {
   const env2 = getServerEnv();
   const parsed = parseEncryptionKeyRing(
@@ -1295,6 +1386,9 @@ function isPersistentTokenEncryptionConfigured() {
 }
 function generateOpaqueTrackingId() {
   return `cp_${crypto.randomBytes(32).toString("base64url")}`;
+}
+function generatePrivateSessionToken() {
+  return `cps_${crypto.randomBytes(32).toString("base64url")}`;
 }
 function isValidPrivateSessionTokenFormat(value) {
   return typeof value === "string" && /^cps_[A-Za-z0-9_-]{43}$/.test(value);
@@ -1313,6 +1407,60 @@ function timingSafeEqualHex(a, b) {
   } catch {
     return false;
   }
+}
+function encryptSecret(plaintext, aad, override) {
+  if (!plaintext) {
+    throw new Error("Cannot encrypt empty secret.");
+  }
+  const ring = resolveKeyRing(override);
+  const activeKey = ring.keys.get(ring.activeVersion);
+  if (!activeKey) {
+    throw new Error("Active encryption key version is missing from key ring.");
+  }
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv("aes-256-gcm", activeKey, iv);
+  if (aad) {
+    cipher.setAAD(Buffer.from(aad, "utf8"));
+  }
+  const encrypted = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
+  const authTag = cipher.getAuthTag();
+  return {
+    ciphertext: encrypted.toString("base64"),
+    iv: iv.toString("base64"),
+    authTag: authTag.toString("base64"),
+    keyVersion: ring.activeVersion
+  };
+}
+function decryptSecret(payload, aad, override) {
+  const ring = resolveKeyRing(override);
+  const key = ring.keys.get(payload.keyVersion);
+  if (!key) {
+    throw new Error(`Encryption key version "${payload.keyVersion}" is unavailable for decryption.`);
+  }
+  const iv = Buffer.from(payload.iv, "base64");
+  const authTag = Buffer.from(payload.authTag, "base64");
+  if (iv.length !== 12 || authTag.length !== 16) {
+    throw new Error("Invalid encrypted payload metadata.");
+  }
+  const decipher = crypto.createDecipheriv("aes-256-gcm", key, iv);
+  if (aad) {
+    decipher.setAAD(Buffer.from(aad, "utf8"));
+  }
+  decipher.setAuthTag(authTag);
+  const decrypted = Buffer.concat([
+    decipher.update(Buffer.from(payload.ciphertext, "base64")),
+    decipher.final()
+  ]);
+  return decrypted.toString("utf8");
+}
+function reencryptSecret(payload, aad, override) {
+  const ring = resolveKeyRing(override);
+  if (payload.keyVersion === ring.activeVersion) {
+    return { payload, rotated: false };
+  }
+  const plaintext = decryptSecret(payload, aad, ring);
+  const nextPayload = encryptSecret(plaintext, aad, ring);
+  return { payload: nextPayload, rotated: true };
 }
 
 // src/server/security/requestGuard.ts
@@ -1606,9 +1754,10 @@ function createRateLimiter(options) {
 // src/server/routes/privateApi.ts
 import { Router } from "express";
 import mongoose3 from "mongoose";
-import { z } from "zod";
+import { z as z3 } from "zod";
 
 // src/server/security/oauth.ts
+import crypto2 from "crypto";
 var ALLOWED_READONLY_SCOPES = {
   youtube: [
     "https://www.googleapis.com/auth/youtube.readonly",
@@ -1621,14 +1770,125 @@ var OAUTH_CALLBACK_PATHS = {
   instagram: "/auth/callback/instagram"
 };
 var STATE_TTL_MS = 10 * 6e4;
+function generatePkcePair() {
+  const codeVerifier = crypto2.randomBytes(32).toString("base64url");
+  const codeChallenge = crypto2.createHash("sha256").update(codeVerifier, "ascii").digest("base64url");
+  return {
+    codeVerifier,
+    codeChallenge,
+    codeChallengeMethod: "S256"
+  };
+}
+function validateOAuthRedirectUri(platform, candidateUri) {
+  const env2 = getServerEnv();
+  if (!env2.appUrl) {
+    return { valid: false, reason: "app_url_not_configured" };
+  }
+  let expectedBase;
+  let candidate;
+  try {
+    expectedBase = new URL(env2.appUrl);
+    candidate = new URL(candidateUri);
+  } catch {
+    return { valid: false, reason: "invalid_url" };
+  }
+  if (env2.isProduction && candidate.protocol !== "https:") {
+    return { valid: false, reason: "https_required_in_production" };
+  }
+  if (candidate.protocol !== "https:" && candidate.protocol !== "http:") {
+    return { valid: false, reason: "unsupported_scheme" };
+  }
+  if (candidate.origin !== expectedBase.origin) {
+    return { valid: false, reason: "origin_mismatch" };
+  }
+  if (candidate.pathname !== OAUTH_CALLBACK_PATHS[platform]) {
+    return { valid: false, reason: "path_mismatch" };
+  }
+  if (candidate.search || candidate.hash) {
+    return { valid: false, reason: "unexpected_query_or_hash" };
+  }
+  return { valid: true, uri: `${candidate.origin}${candidate.pathname}` };
+}
+function filterAllowedReadOnlyScopes(platform, requestedScopes) {
+  const allowlist = new Set(ALLOWED_READONLY_SCOPES[platform]);
+  return Array.from(new Set(requestedScopes.filter((scope) => allowlist.has(scope))));
+}
 function isTokenExpired(expiresAt, bufferMs = 6e4) {
   if (!expiresAt) return false;
   const ts = expiresAt instanceof Date ? expiresAt.getTime() : Date.parse(expiresAt);
   if (!Number.isFinite(ts)) return true;
   return ts - bufferMs <= Date.now();
 }
+var OAUTH_STATE_TTL_MS = STATE_TTL_MS;
+var OAUTH_STATE_TTL_SECONDS = Math.floor(STATE_TTL_MS / 1e3);
+var OAUTH_NONCE_COOKIE_SECURE = "__Host-cp_oauth_nonce";
+var OAUTH_NONCE_COOKIE_LOCAL = "cp_oauth_nonce";
+function generateOpaqueOAuthValue() {
+  return crypto2.randomBytes(32).toString("base64url");
+}
+function isValidOpaqueOAuthStateFormat(value) {
+  return typeof value === "string" && /^[A-Za-z0-9_-]{32,128}$/.test(value);
+}
+function formatOAuthNonceCookieHeader(nonce, options) {
+  const name = options.secure ? OAUTH_NONCE_COOKIE_SECURE : OAUTH_NONCE_COOKIE_LOCAL;
+  const parts = [
+    `${name}=${encodeURIComponent(nonce)}`,
+    "Path=/",
+    "HttpOnly",
+    `Max-Age=${Math.max(0, Math.floor(options.maxAgeSeconds))}`
+  ];
+  if (options.secure) {
+    parts.push("Secure", "SameSite=None");
+  } else {
+    parts.push("SameSite=Lax");
+  }
+  return parts.join("; ");
+}
+function escapeCallbackText(value) {
+  return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+function renderOAuthCallbackHtml(params) {
+  const safeMessage = params.message || (params.success ? "YouTube channel connected. This window will close automatically." : "Authorization could not be completed. You can close this window and try again.");
+  const fallbackPath = params.success ? `/app/settings?connected=${params.platform}` : `/app/settings?oauth_error=${encodeURIComponent(params.errorCode || "auth_failed")}`;
+  const payload = params.success ? { type: "OAUTH_AUTH_SUCCESS", platform: params.platform } : {
+    type: "OAUTH_AUTH_ERROR",
+    platform: params.platform,
+    error: params.errorCode || "auth_failed",
+    message: safeMessage
+  };
+  const safeJson = JSON.stringify(payload).replace(/</g, "\\u003c");
+  const safeFallbackJson = JSON.stringify(fallbackPath).replace(/</g, "\\u003c");
+  const safeNonce = escapeCallbackText(params.nonce);
+  return `<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="robots" content="noindex, nofollow" />
+    <title>CreatorPulse Authorization</title>
+  </head>
+  <body>
+    <p>${escapeCallbackText(safeMessage)}</p>
+    <script nonce="${safeNonce}">
+      (function () {
+        var msg = ${safeJson};
+        var fallback = ${safeFallbackJson};
+        try {
+          if (window.opener && !window.opener.closed) {
+            window.opener.postMessage(msg, window.location.origin);
+            window.close();
+            return;
+          }
+        } catch (_e) {}
+        window.location.replace(fallback);
+      })();
+    </script>
+  </body>
+</html>`;
+}
 
 // src/server/security/privateSession.ts
+import crypto3 from "crypto";
 var PRIVATE_SESSION_COOKIE_SECURE = "__Host-cp_session";
 var PRIVATE_SESSION_COOKIE_LOCAL = "cp_session";
 var PRIVATE_SESSION_TTL_MS = 24 * 60 * 60 * 1e3;
@@ -1675,6 +1935,16 @@ function formatPrivateSessionCookieHeader(token, options) {
   }
   return parts.join("; ");
 }
+function setPrivateSessionCookie(res, token, req) {
+  const secure = shouldUseSecureCookie(req);
+  res.append(
+    "Set-Cookie",
+    formatPrivateSessionCookieHeader(token, {
+      secure,
+      maxAgeSeconds: PRIVATE_SESSION_MAX_AGE_SECONDS
+    })
+  );
+}
 function clearPrivateSessionCookie(res, req) {
   const secure = shouldUseSecureCookie(req);
   const cookieHeader = formatPrivateSessionCookieHeader("", {
@@ -1682,6 +1952,9 @@ function clearPrivateSessionCookie(res, req) {
     maxAgeSeconds: 0
   });
   res.append("Set-Cookie", cookieHeader);
+}
+function generateSessionOwnerId() {
+  return `own_${crypto3.randomBytes(24).toString("base64url")}`;
 }
 var mongoPrivateSessionStore = {
   async findSessionByTokenHash(tokenHash) {
@@ -1814,6 +2087,50 @@ async function authorizeAccountAccess(session, platform, requestedAccountId, sto
   }
   return { ok: true, account };
 }
+async function issuePrivateSession(params, store = mongoPrivateSessionStore) {
+  const rawToken = generatePrivateSessionToken();
+  const tokenHash = hashPrivateSessionToken(rawToken);
+  const now = /* @__PURE__ */ new Date();
+  const expiresAt = new Date(now.getTime() + (params.ttlMs ?? PRIVATE_SESSION_TTL_MS));
+  const session = await store.createSession({
+    tokenHash,
+    sessionOwnerId: params.sessionOwnerId,
+    connectedAccountIds: Array.from(new Set(params.connectedAccountIds)),
+    platforms: Array.from(new Set(params.platforms)),
+    status: "active",
+    rotationGeneration: 0,
+    lastRotatedAt: now,
+    expiresAt,
+    revokedAt: null
+  });
+  logSecurityEvent("info", "private_session_created", {
+    platformCount: session.platforms.length,
+    rotationGeneration: session.rotationGeneration
+  });
+  return { rawToken, session };
+}
+async function rotatePrivateSession(existingSession, store = mongoPrivateSessionStore) {
+  const now = /* @__PURE__ */ new Date();
+  await store.revokeSessionByTokenHash(existingSession.tokenHash, now);
+  const rawToken = generatePrivateSessionToken();
+  const tokenHash = hashPrivateSessionToken(rawToken);
+  const expiresAt = new Date(now.getTime() + PRIVATE_SESSION_TTL_MS);
+  const rotated = await store.createSession({
+    tokenHash,
+    sessionOwnerId: existingSession.sessionOwnerId,
+    connectedAccountIds: existingSession.connectedAccountIds,
+    platforms: existingSession.platforms,
+    status: "active",
+    rotationGeneration: existingSession.rotationGeneration + 1,
+    lastRotatedAt: now,
+    expiresAt,
+    revokedAt: null
+  });
+  logSecurityEvent("info", "private_session_rotated", {
+    rotationGeneration: rotated.rotationGeneration
+  });
+  return { rawToken, session: rotated };
+}
 function requireCsrfHeaderForCookieAuth(req, res, next) {
   const method = req.method.toUpperCase();
   if (method !== "POST" && method !== "PUT" && method !== "PATCH" && method !== "DELETE") {
@@ -1892,6 +2209,751 @@ async function requirePrivateSession(req, res, next) {
   }
 }
 
+// src/server/services/youtubeAnalyticsService.ts
+import { z } from "zod";
+var YOUTUBE_CHANNELS_ENDPOINT = "https://www.googleapis.com/youtube/v3/channels";
+var YOUTUBE_ANALYTICS_REPORTS_ENDPOINT = "https://youtubeanalytics.googleapis.com/v2/reports";
+var API_TIMEOUT_MS = 1e4;
+var DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+var MAX_DATE_RANGE_DAYS = 366;
+var YouTubeApiError = class extends Error {
+  constructor(code, safeMessage, httpStatus = 502) {
+    super(safeMessage);
+    this.name = "YouTubeApiError";
+    this.code = code;
+    this.httpStatus = httpStatus;
+  }
+};
+function parseOptionalCount(raw) {
+  if (raw === void 0 || raw === "") return null;
+  const num = Number(raw);
+  return Number.isFinite(num) && num >= 0 ? Math.trunc(num) : null;
+}
+function safeHttpsThumbnail(url) {
+  if (!url) return null;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "https:" ? parsed.toString() : null;
+  } catch {
+    return null;
+  }
+}
+var googleApiErrorSchema = z.object({
+  error: z.object({
+    code: z.number().optional(),
+    errors: z.array(
+      z.object({
+        reason: z.string().optional()
+      })
+    ).optional(),
+    status: z.string().optional()
+  }).optional()
+});
+function classifyGoogleApiError(status, body, context) {
+  const parsed = googleApiErrorSchema.safeParse(body);
+  const reasons = parsed.success ? (parsed.data.error?.errors || []).map((e) => e.reason || "").filter(Boolean) : [];
+  if (status === 401) {
+    return new YouTubeApiError(
+      "token_expired",
+      "Your YouTube authorization has expired. Please reconnect your channel.",
+      401
+    );
+  }
+  if (status === 429 || reasons.some((r) => /quotaExceeded|rateLimitExceeded|userRateLimitExceeded/i.test(r))) {
+    return new YouTubeApiError(
+      "quota_exceeded",
+      "YouTube API quota limit reached. Please try again later.",
+      429
+    );
+  }
+  if (status === 403 && reasons.some((r) => /insufficientPermissions|forbidden|accessNotConfigured/i.test(r))) {
+    return new YouTubeApiError(
+      context === "analytics" ? "missing_permission" : "permission_denied",
+      context === "analytics" ? "YouTube Analytics permission is missing. Reconnect and grant read-only analytics access." : "YouTube read permission is unavailable for this account.",
+      403
+    );
+  }
+  if (status === 403) {
+    return new YouTubeApiError(
+      context === "analytics" ? "missing_permission" : "permission_denied",
+      "Access to the requested YouTube resource was denied by Google.",
+      403
+    );
+  }
+  if (context === "analytics" && (status === 400 || status === 404)) {
+    return new YouTubeApiError(
+      "report_unavailable",
+      "YouTube Analytics report is not available for the selected date range.",
+      404
+    );
+  }
+  if (context === "channels" && status === 404) {
+    return new YouTubeApiError(
+      "channel_not_found",
+      "No YouTube channel was found for the authorized Google account.",
+      404
+    );
+  }
+  return new YouTubeApiError(
+    "api_unavailable",
+    "Unable to retrieve YouTube data right now. Please try again shortly.",
+    502
+  );
+}
+var channelResponseSchema = z.object({
+  items: z.array(
+    z.object({
+      id: z.string().min(2).max(120),
+      snippet: z.object({
+        title: z.string().min(1).max(200),
+        customUrl: z.string().max(120).optional(),
+        publishedAt: z.string().max(64).optional(),
+        thumbnails: z.object({
+          high: z.object({ url: z.string().optional() }).optional(),
+          medium: z.object({ url: z.string().optional() }).optional(),
+          default: z.object({ url: z.string().optional() }).optional()
+        }).optional()
+      }).optional(),
+      statistics: z.object({
+        viewCount: z.string().optional(),
+        subscriberCount: z.string().optional(),
+        videoCount: z.string().optional(),
+        hiddenSubscriberCount: z.boolean().optional()
+      }).optional()
+    })
+  ).optional()
+});
+async function fetchJsonWithTimeout(fetchFn, url, accessToken) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), API_TIMEOUT_MS);
+  try {
+    const resp = await fetchFn(url, {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        Accept: "application/json"
+      },
+      signal: controller.signal
+    });
+    const data = await resp.json().catch(() => null);
+    return { ok: resp.ok, status: resp.status, data };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+async function fetchAuthenticatedYouTubeChannel(accessToken, fetchFn = fetch) {
+  const url = new URL(YOUTUBE_CHANNELS_ENDPOINT);
+  url.searchParams.set("part", "snippet,statistics");
+  url.searchParams.set("mine", "true");
+  let result;
+  try {
+    result = await fetchJsonWithTimeout(fetchFn, url.toString(), accessToken);
+  } catch {
+    logSecurityEvent("warn", "youtube_api_error", {
+      endpoint: "channels",
+      category: "network_error"
+    });
+    throw new YouTubeApiError(
+      "api_unavailable",
+      "Unable to reach YouTube Data API right now.",
+      502
+    );
+  }
+  if (!result.ok) {
+    const apiErr = classifyGoogleApiError(result.status, result.data, "channels");
+    logSecurityEvent("warn", "youtube_api_error", {
+      endpoint: "channels",
+      category: apiErr.code,
+      httpStatus: result.status
+    });
+    throw apiErr;
+  }
+  const parsed = channelResponseSchema.safeParse(result.data);
+  if (!parsed.success) {
+    throw new YouTubeApiError(
+      "api_unavailable",
+      "Unexpected response format from YouTube Data API.",
+      502
+    );
+  }
+  const first = parsed.data.items?.[0];
+  if (!first) {
+    throw new YouTubeApiError(
+      "channel_not_found",
+      "No YouTube channel is associated with this Google account.",
+      404
+    );
+  }
+  const hiddenSubscriberCount = Boolean(first.statistics?.hiddenSubscriberCount);
+  const thumbRaw = first.snippet?.thumbnails?.medium?.url || first.snippet?.thumbnails?.high?.url || first.snippet?.thumbnails?.default?.url;
+  return {
+    channelId: first.id,
+    title: first.snippet?.title || "YouTube Channel",
+    customUrl: first.snippet?.customUrl || null,
+    thumbnailUrl: safeHttpsThumbnail(thumbRaw),
+    publishedAt: first.snippet?.publishedAt || null,
+    hiddenSubscriberCount,
+    statistics: {
+      viewCount: parseOptionalCount(first.statistics?.viewCount),
+      subscriberCount: hiddenSubscriberCount ? null : parseOptionalCount(first.statistics?.subscriberCount),
+      videoCount: parseOptionalCount(first.statistics?.videoCount)
+    }
+  };
+}
+function validateAnalyticsDateRange(startDateRaw, endDateRaw) {
+  const today = /* @__PURE__ */ new Date();
+  const defaultEnd = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate() - 1));
+  const defaultStart = new Date(defaultEnd.getTime() - 27 * 24 * 60 * 60 * 1e3);
+  const startDate = typeof startDateRaw === "string" && startDateRaw.trim() ? startDateRaw.trim() : defaultStart.toISOString().slice(0, 10);
+  const endDate = typeof endDateRaw === "string" && endDateRaw.trim() ? endDateRaw.trim() : defaultEnd.toISOString().slice(0, 10);
+  if (!DATE_RE.test(startDate) || !DATE_RE.test(endDate)) {
+    throw new YouTubeApiError(
+      "invalid_date_range",
+      "Dates must use YYYY-MM-DD format.",
+      400
+    );
+  }
+  const startMs = Date.parse(`${startDate}T00:00:00Z`);
+  const endMs = Date.parse(`${endDate}T00:00:00Z`);
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || startMs > endMs) {
+    throw new YouTubeApiError(
+      "invalid_date_range",
+      "startDate must be a valid date on or before endDate.",
+      400
+    );
+  }
+  const rangeDays = Math.floor((endMs - startMs) / (24 * 60 * 60 * 1e3)) + 1;
+  if (rangeDays > MAX_DATE_RANGE_DAYS) {
+    throw new YouTubeApiError(
+      "invalid_date_range",
+      "Date range cannot exceed 366 days.",
+      400
+    );
+  }
+  if (endMs > today.getTime() + 24 * 60 * 60 * 1e3) {
+    throw new YouTubeApiError(
+      "invalid_date_range",
+      "endDate cannot be in the future.",
+      400
+    );
+  }
+  return { startDate, endDate };
+}
+var analyticsResponseSchema = z.object({
+  columnHeaders: z.array(
+    z.object({
+      name: z.string()
+    })
+  ).optional(),
+  rows: z.array(z.array(z.union([z.string(), z.number()]))).optional()
+});
+function toFiniteNumber(val) {
+  const num = typeof val === "number" ? val : Number(val);
+  return Number.isFinite(num) ? num : 0;
+}
+async function fetchYouTubeChannelAnalytics(accessToken, params, fetchFn = fetch) {
+  const range = validateAnalyticsDateRange(params.startDate, params.endDate);
+  const url = new URL(YOUTUBE_ANALYTICS_REPORTS_ENDPOINT);
+  url.searchParams.set("ids", "channel==MINE");
+  url.searchParams.set("startDate", range.startDate);
+  url.searchParams.set("endDate", range.endDate);
+  url.searchParams.set("dimensions", "day");
+  url.searchParams.set(
+    "metrics",
+    "views,estimatedMinutesWatched,averageViewDuration,likes,comments,subscribersGained,subscribersLost"
+  );
+  url.searchParams.set("sort", "day");
+  let result;
+  try {
+    result = await fetchJsonWithTimeout(fetchFn, url.toString(), accessToken);
+  } catch {
+    logSecurityEvent("warn", "youtube_api_error", {
+      endpoint: "analytics_reports",
+      category: "network_error"
+    });
+    throw new YouTubeApiError(
+      "api_unavailable",
+      "Unable to reach YouTube Analytics API right now.",
+      502
+    );
+  }
+  if (!result.ok) {
+    const apiErr = classifyGoogleApiError(result.status, result.data, "analytics");
+    logSecurityEvent("warn", "youtube_api_error", {
+      endpoint: "analytics_reports",
+      category: apiErr.code,
+      httpStatus: result.status
+    });
+    throw apiErr;
+  }
+  const parsed = analyticsResponseSchema.safeParse(result.data);
+  if (!parsed.success) {
+    throw new YouTubeApiError(
+      "api_unavailable",
+      "Unexpected response format from YouTube Analytics API.",
+      502
+    );
+  }
+  const headers = (parsed.data.columnHeaders || []).map((h) => h.name);
+  const idx = (name) => headers.indexOf(name);
+  const rows = (parsed.data.rows || []).map((row) => ({
+    date: String(row[idx("day")] ?? ""),
+    views: toFiniteNumber(row[idx("views")]),
+    estimatedMinutesWatched: toFiniteNumber(row[idx("estimatedMinutesWatched")]),
+    averageViewDurationSeconds: toFiniteNumber(row[idx("averageViewDuration")]),
+    likes: toFiniteNumber(row[idx("likes")]),
+    comments: toFiniteNumber(row[idx("comments")]),
+    subscribersGained: toFiniteNumber(row[idx("subscribersGained")]),
+    subscribersLost: toFiniteNumber(row[idx("subscribersLost")])
+  })).filter((row) => DATE_RE.test(row.date));
+  return {
+    startDate: range.startDate,
+    endDate: range.endDate,
+    metricsAvailable: rows.length > 0,
+    rows
+  };
+}
+
+// src/server/services/youtubeOAuthService.ts
+import { z as z2 } from "zod";
+var GOOGLE_AUTH_ENDPOINT = "https://accounts.google.com/o/oauth2/v2/auth";
+var GOOGLE_TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token";
+var GOOGLE_REVOKE_ENDPOINT = "https://oauth2.googleapis.com/revoke";
+var OUTBOUND_TIMEOUT_MS = 1e4;
+var REVOKE_TIMEOUT_MS = 8e3;
+var googleTokenResponseSchema = z2.object({
+  access_token: z2.string().min(10).max(4096),
+  expires_in: z2.number().finite().positive().max(86400 * 30).optional(),
+  refresh_token: z2.string().min(10).max(4096).optional(),
+  scope: z2.string().max(2048).optional(),
+  token_type: z2.string().max(64).optional()
+});
+var YouTubeOAuthError = class extends Error {
+  constructor(code, safeMessage) {
+    super(safeMessage);
+    this.name = "YouTubeOAuthError";
+    this.code = code;
+  }
+};
+function stateAad(stateHash) {
+  return `oauth-state:youtube:${stateHash}`;
+}
+function accountTokenAad(sessionOwnerId) {
+  return `${sessionOwnerId}:youtube`;
+}
+function resolveYouTubeRedirectUri() {
+  const env2 = getServerEnv();
+  const candidate = `${env2.appUrl}${OAUTH_CALLBACK_PATHS.youtube}`;
+  const check = validateOAuthRedirectUri("youtube", candidate);
+  if (!check.valid || !check.uri) {
+    throw new YouTubeOAuthError(
+      "invalid_redirect_uri",
+      "OAuth redirect URI is not properly configured on this server."
+    );
+  }
+  return check.uri;
+}
+function buildGoogleYouTubeAuthUrl(params) {
+  const url = new URL(GOOGLE_AUTH_ENDPOINT);
+  url.searchParams.set("client_id", params.clientId);
+  url.searchParams.set("redirect_uri", params.redirectUri);
+  url.searchParams.set("response_type", "code");
+  url.searchParams.set("scope", ALLOWED_READONLY_SCOPES.youtube.join(" "));
+  url.searchParams.set("state", params.state);
+  url.searchParams.set("code_challenge", params.codeChallenge);
+  url.searchParams.set("code_challenge_method", "S256");
+  url.searchParams.set("access_type", "offline");
+  url.searchParams.set("prompt", "consent");
+  url.searchParams.set("include_granted_scopes", "false");
+  return url.toString();
+}
+var mongoOAuthStateStore = {
+  async create(doc) {
+    await OAuthStateModel.create(doc);
+  },
+  async consumeAtomically(stateHash, now) {
+    const consumed = await OAuthStateModel.findOneAndUpdate(
+      {
+        stateHash,
+        platform: "youtube",
+        usedAt: null,
+        expiresAt: { $gt: now }
+      },
+      { $set: { usedAt: now } },
+      { new: false }
+    ).lean();
+    if (!consumed) return null;
+    return {
+      stateHash: consumed.stateHash,
+      sessionOwnerId: consumed.sessionOwnerId,
+      existingSessionTokenHash: consumed.existingSessionTokenHash || null,
+      browserNonceHash: consumed.browserNonceHash,
+      codeVerifierEncrypted: consumed.codeVerifierEncrypted,
+      redirectUri: consumed.redirectUri
+    };
+  }
+};
+async function createYouTubeAuthorizationRequest(params, store = mongoOAuthStateStore) {
+  const state = generateOpaqueOAuthValue();
+  const browserNonce = generateOpaqueOAuthValue();
+  const stateHash = sha256Hex(state);
+  const browserNonceHash = sha256Hex(browserNonce);
+  const pkce = generatePkcePair();
+  const expiresAt = new Date(Date.now() + OAUTH_STATE_TTL_MS);
+  const codeVerifierEncrypted = encryptSecret(pkce.codeVerifier, stateAad(stateHash));
+  await store.create({
+    stateHash,
+    platform: "youtube",
+    sessionOwnerId: params.sessionOwnerId,
+    existingSessionTokenHash: params.existingSessionTokenHash,
+    browserNonceHash,
+    codeVerifierEncrypted,
+    redirectUri: params.redirectUri,
+    expiresAt
+  });
+  const authorizationUrl = buildGoogleYouTubeAuthUrl({
+    clientId: params.clientId,
+    redirectUri: params.redirectUri,
+    state,
+    codeChallenge: pkce.codeChallenge
+  });
+  return {
+    authorizationUrl,
+    browserNonce,
+    redirectUri: params.redirectUri,
+    expiresAt
+  };
+}
+async function consumeYouTubeOAuthState(params, store = mongoOAuthStateStore) {
+  if (!isValidOpaqueOAuthStateFormat(params.receivedState)) {
+    throw new YouTubeOAuthError("invalid_state", "Invalid or missing OAuth state parameter.");
+  }
+  if (!params.cookieNonce || !isValidOpaqueOAuthStateFormat(params.cookieNonce)) {
+    throw new YouTubeOAuthError("nonce_mismatch", "Missing OAuth browser binding cookie.");
+  }
+  const stateHash = sha256Hex(params.receivedState);
+  const consumed = await store.consumeAtomically(stateHash, /* @__PURE__ */ new Date());
+  if (!consumed) {
+    throw new YouTubeOAuthError(
+      "state_replayed_or_expired",
+      "OAuth authorization request has expired or was already used."
+    );
+  }
+  const presentedNonceHash = sha256Hex(params.cookieNonce);
+  if (!timingSafeEqualHex(consumed.browserNonceHash, presentedNonceHash)) {
+    throw new YouTubeOAuthError(
+      "nonce_mismatch",
+      "OAuth browser verification failed. Please restart the connection."
+    );
+  }
+  if (consumed.existingSessionTokenHash) {
+    if (!params.currentSessionTokenHash || !timingSafeEqualHex(consumed.existingSessionTokenHash, params.currentSessionTokenHash)) {
+      throw new YouTubeOAuthError(
+        "session_mismatch",
+        "OAuth session binding mismatch. Please restart from your active session."
+      );
+    }
+  }
+  const codeVerifier = decryptSecret(consumed.codeVerifierEncrypted, stateAad(consumed.stateHash));
+  return {
+    sessionOwnerId: consumed.sessionOwnerId,
+    existingSessionTokenHash: consumed.existingSessionTokenHash || null,
+    codeVerifier,
+    redirectUri: consumed.redirectUri
+  };
+}
+function parseValidatedGoogleTokenPayload(raw, fallbackScopes = []) {
+  const parsed = googleTokenResponseSchema.safeParse(raw);
+  if (!parsed.success) {
+    throw new YouTubeOAuthError(
+      "token_exchange_failed",
+      "Authorization server returned an unexpected token response."
+    );
+  }
+  const rawScopes = parsed.data.scope ? parsed.data.scope.split(/\s+/).map((s) => s.trim()).filter(Boolean) : fallbackScopes;
+  const grantedScopes = filterAllowedReadOnlyScopes("youtube", rawScopes);
+  const hasChannelScope = grantedScopes.includes(ALLOWED_READONLY_SCOPES.youtube[0]);
+  if (!hasChannelScope && rawScopes.length > 0) {
+    throw new YouTubeOAuthError(
+      "missing_required_scope",
+      "Required read-only YouTube channel permission was not granted."
+    );
+  }
+  const effectiveScopes = hasChannelScope ? grantedScopes : ALLOWED_READONLY_SCOPES.youtube.slice(0, 1);
+  const analyticsPermissionGranted = effectiveScopes.includes(ALLOWED_READONLY_SCOPES.youtube[1]);
+  const expiresInSeconds = parsed.data.expires_in ?? 3600;
+  return {
+    accessToken: parsed.data.access_token,
+    refreshToken: parsed.data.refresh_token,
+    expiresAt: new Date(Date.now() + expiresInSeconds * 1e3),
+    grantedScopes: effectiveScopes,
+    analyticsPermissionGranted,
+    tokenType: parsed.data.token_type || "Bearer"
+  };
+}
+async function fetchWithTimeout(fetchFn, url, init, timeoutMs) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetchFn(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+async function exchangeGoogleAuthCode(params, fetchFn = fetch) {
+  const body = new URLSearchParams({
+    grant_type: "authorization_code",
+    client_id: params.clientId,
+    client_secret: params.clientSecret,
+    code: params.code,
+    redirect_uri: params.redirectUri,
+    code_verifier: params.codeVerifier
+  });
+  let resp;
+  try {
+    resp = await fetchWithTimeout(
+      fetchFn,
+      GOOGLE_TOKEN_ENDPOINT,
+      {
+        method: "POST",
+        headers: {
+          Accept: "application/json",
+          "Content-Type": "application/x-www-form-urlencoded"
+        },
+        body: body.toString()
+      },
+      OUTBOUND_TIMEOUT_MS
+    );
+  } catch {
+    throw new YouTubeOAuthError(
+      "token_exchange_failed",
+      "Unable to reach Google authorization server. Please try again."
+    );
+  }
+  let data;
+  try {
+    data = await resp.json();
+  } catch {
+    throw new YouTubeOAuthError(
+      "token_exchange_failed",
+      "Invalid response received from Google authorization server."
+    );
+  }
+  if (!resp.ok) {
+    const errCode = typeof data.error === "string" ? data.error : `http_${resp.status}`;
+    logSecurityEvent("warn", "oauth_callback_failed", {
+      platform: "youtube",
+      stage: "token_exchange",
+      providerError: /^[a-z0-9_]{1,48}$/i.test(errCode) ? errCode : "provider_error",
+      httpStatus: resp.status
+    });
+    throw new YouTubeOAuthError(
+      "token_exchange_failed",
+      "Authorization code exchange failed. Please restart the connection."
+    );
+  }
+  return parseValidatedGoogleTokenPayload(data);
+}
+async function refreshGoogleAccessToken(params, fetchFn = fetch) {
+  const body = new URLSearchParams({
+    grant_type: "refresh_token",
+    client_id: params.clientId,
+    client_secret: params.clientSecret,
+    refresh_token: params.refreshToken
+  });
+  let resp;
+  try {
+    resp = await fetchWithTimeout(
+      fetchFn,
+      GOOGLE_TOKEN_ENDPOINT,
+      {
+        method: "POST",
+        headers: {
+          Accept: "application/json",
+          "Content-Type": "application/x-www-form-urlencoded"
+        },
+        body: body.toString()
+      },
+      OUTBOUND_TIMEOUT_MS
+    );
+  } catch {
+    throw new YouTubeOAuthError(
+      "token_refresh_failed",
+      "Unable to refresh YouTube authorization right now."
+    );
+  }
+  let data;
+  try {
+    data = await resp.json();
+  } catch {
+    throw new YouTubeOAuthError(
+      "token_refresh_failed",
+      "Invalid token refresh response received from Google."
+    );
+  }
+  if (!resp.ok) {
+    const providerError = typeof data.error === "string" ? data.error : `http_${resp.status}`;
+    const isRevoked = providerError === "invalid_grant" || resp.status === 400 || resp.status === 401;
+    throw new YouTubeOAuthError(
+      isRevoked ? "token_revoked" : "token_refresh_failed",
+      isRevoked ? "Your Google authorization is no longer valid. Please reconnect your YouTube channel." : "Unable to refresh YouTube authorization right now."
+    );
+  }
+  return parseValidatedGoogleTokenPayload(data, params.existingScopes);
+}
+async function revokeGoogleToken(token, fetchFn = fetch) {
+  if (!token) return false;
+  try {
+    const body = new URLSearchParams({ token });
+    const resp = await fetchWithTimeout(
+      fetchFn,
+      GOOGLE_REVOKE_ENDPOINT,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: body.toString()
+      },
+      REVOKE_TIMEOUT_MS
+    );
+    return resp.ok;
+  } catch {
+    return false;
+  }
+}
+var mongoTokenRefreshStore = {
+  async getOwnedAccountWithTokens({ accountId, sessionOwnerId }) {
+    const doc = await ConnectedAccountModel.findOne({
+      _id: accountId,
+      sessionOwnerId,
+      platform: "youtube",
+      status: "active"
+    }).select(
+      "+accessTokenEncrypted +refreshTokenEncrypted sessionOwnerId scopes status tokenExpiresAt analyticsPermissionGranted"
+    ).lean();
+    if (!doc) return null;
+    return {
+      id: String(doc._id),
+      sessionOwnerId: doc.sessionOwnerId,
+      scopes: doc.scopes || [],
+      status: doc.status,
+      tokenExpiresAt: doc.tokenExpiresAt || null,
+      analyticsPermissionGranted: Boolean(doc.analyticsPermissionGranted),
+      accessTokenEncrypted: doc.accessTokenEncrypted || null,
+      refreshTokenEncrypted: doc.refreshTokenEncrypted || null
+    };
+  },
+  async saveRefreshedTokens(params) {
+    const setFields = {
+      accessTokenEncrypted: params.accessTokenEncrypted,
+      tokenExpiresAt: params.tokenExpiresAt,
+      scopes: params.scopes,
+      analyticsPermissionGranted: params.analyticsPermissionGranted,
+      lastRefreshedAt: params.refreshedAt
+    };
+    if (params.refreshTokenEncrypted) {
+      setFields.refreshTokenEncrypted = params.refreshTokenEncrypted;
+    }
+    await ConnectedAccountModel.updateOne(
+      { _id: params.accountId, sessionOwnerId: params.sessionOwnerId, platform: "youtube" },
+      { $set: setFields }
+    );
+  },
+  async markAccountExpiredAndClearTokens({ accountId, sessionOwnerId }) {
+    await ConnectedAccountModel.updateOne(
+      { _id: accountId, sessionOwnerId, platform: "youtube" },
+      {
+        $set: { status: "expired" },
+        $unset: { accessTokenEncrypted: 1, refreshTokenEncrypted: 1 }
+      }
+    );
+  }
+};
+async function getValidYouTubeAccessToken(params, deps = {}) {
+  const store = deps.store ?? mongoTokenRefreshStore;
+  const fetchFn = deps.fetchFn ?? fetch;
+  const env2 = getServerEnv();
+  const clientId = params.clientId ?? env2.youtubeClientId;
+  const clientSecret = params.clientSecret ?? env2.youtubeClientSecret;
+  const account = await store.getOwnedAccountWithTokens({
+    accountId: params.accountId,
+    sessionOwnerId: params.sessionOwnerId
+  });
+  if (!account || account.status !== "active" || account.sessionOwnerId !== params.sessionOwnerId) {
+    throw new YouTubeOAuthError("account_not_found", "Connected YouTube account not found.");
+  }
+  const aad = accountTokenAad(account.sessionOwnerId);
+  if (account.accessTokenEncrypted && !isTokenExpired(account.tokenExpiresAt)) {
+    const accessToken = decryptSecret(account.accessTokenEncrypted, aad);
+    return {
+      accessToken,
+      scopes: account.scopes,
+      analyticsPermissionGranted: account.analyticsPermissionGranted
+    };
+  }
+  if (!account.refreshTokenEncrypted) {
+    await store.markAccountExpiredAndClearTokens({
+      accountId: account.id,
+      sessionOwnerId: account.sessionOwnerId
+    });
+    logSecurityEvent("warn", "oauth_token_refresh_failed", {
+      platform: "youtube",
+      reason: "missing_refresh_token"
+    });
+    throw new YouTubeOAuthError(
+      "token_revoked",
+      "Your YouTube authorization expired. Please reconnect your channel."
+    );
+  }
+  if (!clientId || !clientSecret) {
+    throw new YouTubeOAuthError(
+      "not_configured",
+      "Google OAuth credentials are not configured on this server."
+    );
+  }
+  const refreshToken = decryptSecret(account.refreshTokenEncrypted, aad);
+  try {
+    const refreshed = await refreshGoogleAccessToken(
+      {
+        refreshToken,
+        clientId,
+        clientSecret,
+        existingScopes: account.scopes
+      },
+      fetchFn
+    );
+    const newAccessEnc = encryptSecret(refreshed.accessToken, aad);
+    const nextRefreshEnc = refreshed.refreshToken ? encryptSecret(refreshed.refreshToken, aad) : reencryptSecret(account.refreshTokenEncrypted, aad).rotated ? reencryptSecret(account.refreshTokenEncrypted, aad).payload : void 0;
+    await store.saveRefreshedTokens({
+      accountId: account.id,
+      sessionOwnerId: account.sessionOwnerId,
+      accessTokenEncrypted: newAccessEnc,
+      refreshTokenEncrypted: nextRefreshEnc,
+      tokenExpiresAt: refreshed.expiresAt,
+      scopes: refreshed.grantedScopes,
+      analyticsPermissionGranted: refreshed.analyticsPermissionGranted,
+      refreshedAt: /* @__PURE__ */ new Date()
+    });
+    logSecurityEvent("info", "oauth_token_refreshed", { platform: "youtube" });
+    return {
+      accessToken: refreshed.accessToken,
+      scopes: refreshed.grantedScopes,
+      analyticsPermissionGranted: refreshed.analyticsPermissionGranted
+    };
+  } catch (err) {
+    if (err instanceof YouTubeOAuthError && err.code === "token_revoked") {
+      await store.markAccountExpiredAndClearTokens({
+        accountId: account.id,
+        sessionOwnerId: account.sessionOwnerId
+      });
+    }
+    logSecurityEvent("warn", "oauth_token_refresh_failed", {
+      platform: "youtube",
+      reason: err instanceof YouTubeOAuthError ? err.code : "refresh_error"
+    });
+    throw err;
+  }
+}
+
 // src/server/routes/privateApi.ts
 var privateApiRouter = Router();
 var privateApiLimiter = createRateLimiter({
@@ -1912,7 +2974,7 @@ var privateDestructiveLimiter = createRateLimiter({
   max: 10,
   failClosed: true
 });
-var platformParamSchema = z.enum(["youtube", "instagram"]);
+var platformParamSchema = z3.enum(["youtube", "instagram"]);
 var PLATFORM_OAUTH_SPECS = {
   youtube: {
     providerName: "Google OAuth for YouTube",
@@ -2010,6 +3072,114 @@ async function requireAuthorizedPlatformAccount(req, res, next) {
     res.status(500).json({ ok: false, error: "Unable to verify authorization status." });
   }
 }
+function requireOwnedPlatformAccount(fixedPlatform) {
+  return async (req, res, next) => {
+    const platformCheck = fixedPlatform ? { success: true, data: fixedPlatform } : platformParamSchema.safeParse(req.params.platform);
+    if (!platformCheck.success) {
+      res.status(400).json({ ok: false, error: "Unsupported platform." });
+      return;
+    }
+    const platform = platformCheck.data;
+    const session = req.privateSession;
+    if (!session) {
+      res.status(401).json({
+        ok: false,
+        error: "Valid private OAuth session is required.",
+        accessMode: "connected"
+      });
+      return;
+    }
+    const requestedAccountId = typeof req.params.accountId === "string" ? req.params.accountId.trim() : void 0;
+    if (requestedAccountId && !mongoose3.Types.ObjectId.isValid(requestedAccountId)) {
+      res.status(400).json({ ok: false, error: "Invalid connected account identifier." });
+      return;
+    }
+    const deny = async (status, reason) => {
+      const isCrossAccount = reason === "cross_account_denied" || reason === "platform_not_authorized";
+      await AuditLogModel.create({
+        action: isCrossAccount ? "cross_account_access_denied" : "private_access_denied",
+        platform,
+        outcome: "denied",
+        metadata: { reason }
+      }).catch(() => void 0);
+      logSecurityEvent(
+        "warn",
+        isCrossAccount ? "cross_account_access_denied" : "unauthorized_private_access",
+        { platform, reason },
+        clientLogKey(req)
+      );
+      res.status(status).json({
+        ok: false,
+        error: isCrossAccount ? "You are not authorized to access this connected account resource." : "No active OAuth authorization found for this platform.",
+        accessMode: "connected"
+      });
+    };
+    if (!session.platforms.includes(platform)) {
+      await deny(403, "platform_not_authorized");
+      return;
+    }
+    if (requestedAccountId && !session.connectedAccountIds.includes(requestedAccountId)) {
+      await deny(403, "cross_account_denied");
+      return;
+    }
+    try {
+      const account = await mongoPrivateSessionStore.findActiveAccountForOwner({
+        sessionOwnerId: session.sessionOwnerId,
+        platform,
+        accountId: requestedAccountId
+      });
+      if (!account) {
+        await deny(
+          requestedAccountId ? 403 : 401,
+          requestedAccountId ? "cross_account_denied" : "no_active_grant"
+        );
+        return;
+      }
+      if (account.sessionOwnerId !== session.sessionOwnerId || !session.connectedAccountIds.includes(account.id)) {
+        await deny(403, "cross_account_denied");
+        return;
+      }
+      req.authorizedAccount = account;
+      next();
+    } catch (err) {
+      logSecurityEvent("error", "api_error", {
+        path: req.originalUrl.split("?")[0],
+        errorName: err instanceof Error ? err.name : "UnknownError"
+      });
+      res.status(500).json({ ok: false, error: "Unable to verify authorization status." });
+    }
+  };
+}
+function handleYouTubeEndpointError(res, err, pathLabel) {
+  if (err instanceof YouTubeOAuthError) {
+    const status = err.code === "token_revoked" || err.code === "account_not_found" ? 401 : err.code === "not_configured" ? 501 : 502;
+    res.status(status).json({
+      ok: false,
+      accessMode: "connected",
+      errorCode: err.code,
+      error: err.message
+    });
+    return;
+  }
+  if (err instanceof YouTubeApiError) {
+    res.status(err.httpStatus).json({
+      ok: false,
+      accessMode: "connected",
+      errorCode: err.code,
+      error: err.message
+    });
+    return;
+  }
+  logSecurityEvent("error", "api_error", {
+    path: pathLabel,
+    errorName: err instanceof Error ? err.name : "UnknownError"
+  });
+  res.status(500).json({
+    ok: false,
+    accessMode: "connected",
+    error: "Unable to retrieve YouTube analytics right now."
+  });
+}
 privateApiRouter.all("/oauth/status", allowMethods(["GET"]), privateApiLimiter, async (req, res) => {
   res.setHeader("Cache-Control", "no-store");
   const env2 = getServerEnv();
@@ -2030,12 +3200,23 @@ privateApiRouter.all("/oauth/status", allowMethods(["GET"]), privateApiLimiter, 
           _id: { $in: verification.session.connectedAccountIds },
           sessionOwnerId: verification.session.sessionOwnerId,
           status: "active"
-        }).select({ platform: 1, accountLabel: 1, scopes: 1, status: 1 }).lean();
+        }).select({
+          platform: 1,
+          accountLabel: 1,
+          scopes: 1,
+          status: 1,
+          analyticsPermissionGranted: 1,
+          lastRefreshedAt: 1,
+          lastSyncedAt: 1
+        }).lean();
         activeConnections = docs.map((d) => ({
           platform: d.platform,
           accountLabel: d.accountLabel,
           scopes: d.scopes,
-          status: d.status
+          status: d.status,
+          analyticsPermissionGranted: Boolean(d.analyticsPermissionGranted),
+          lastRefreshedAt: d.lastRefreshedAt ? d.lastRefreshedAt.toISOString() : null,
+          lastSyncedAt: d.lastSyncedAt ? d.lastSyncedAt.toISOString() : null
         }));
       }
     }
@@ -2047,6 +3228,7 @@ privateApiRouter.all("/oauth/status", allowMethods(["GET"]), privateApiLimiter, 
   }
   const youtubeConfigured = Boolean(env2.youtubeClientId && env2.youtubeClientSecret);
   const instagramConfigured = Boolean(env2.instagramAppId && env2.instagramAppSecret);
+  const appUrlConfigured = Boolean(env2.appUrl);
   res.json({
     ok: true,
     optional: true,
@@ -2055,7 +3237,7 @@ privateApiRouter.all("/oauth/status", allowMethods(["GET"]), privateApiLimiter, 
     platforms: {
       youtube: {
         ...PLATFORM_OAUTH_SPECS.youtube,
-        configured: youtubeConfigured && encryptionConfigured,
+        configured: youtubeConfigured && encryptionConfigured && appUrlConfigured,
         credentialsPresent: youtubeConfigured,
         connected: activeConnections.some((c) => c.platform === "youtube"),
         activeConnection: activeConnections.find((c) => c.platform === "youtube") || null
@@ -2082,9 +3264,10 @@ privateApiRouter.all("/oauth/:platform/authorize", allowMethods(["POST"]), priva
   const env2 = getServerEnv();
   const credentialsPresent = platform === "youtube" ? Boolean(env2.youtubeClientId && env2.youtubeClientSecret) : Boolean(env2.instagramAppId && env2.instagramAppSecret);
   const encryptionReady = isPersistentTokenEncryptionConfigured();
+  const appUrlReady = Boolean(env2.appUrl);
   logSecurityEvent("info", "oauth_connect_requested", {
     platform,
-    configured: credentialsPresent && encryptionReady
+    configured: credentialsPresent && encryptionReady && appUrlReady
   });
   if (!credentialsPresent || !encryptionReady) {
     res.status(501).json({
@@ -2097,14 +3280,77 @@ privateApiRouter.all("/oauth/:platform/authorize", allowMethods(["POST"]), priva
     });
     return;
   }
-  res.status(501).json({
-    ok: false,
-    configured: true,
-    platform,
-    error: "Optional OAuth callback exchange is not yet activated on this deployment. No authorization session was started.",
-    callbackPath: spec.callbackPath,
-    scopes: spec.scopes
-  });
+  if (platform === "instagram") {
+    res.status(501).json({
+      ok: false,
+      configured: true,
+      platform,
+      error: "Optional Instagram OAuth callback exchange is not yet activated on this deployment. No authorization session was started.",
+      callbackPath: spec.callbackPath,
+      scopes: spec.scopes
+    });
+    return;
+  }
+  if (!appUrlReady) {
+    res.status(501).json({
+      ok: false,
+      configured: false,
+      platform,
+      error: "APP_URL must be configured on the server before starting Google OAuth.",
+      callbackPath: spec.callbackPath,
+      scopes: spec.scopes
+    });
+    return;
+  }
+  try {
+    const db = await connectMongoDB();
+    if (!db) {
+      res.status(501).json({
+        ok: false,
+        configured: false,
+        platform,
+        error: "Database persistence is currently unavailable. Please try again shortly.",
+        callbackPath: spec.callbackPath,
+        scopes: spec.scopes
+      });
+      return;
+    }
+    const redirectUri = resolveYouTubeRedirectUri();
+    let sessionOwnerId = generateSessionOwnerId();
+    let existingSessionTokenHash;
+    const rawExistingToken = readPrivateSessionTokenFromCookies(req);
+    if (rawExistingToken && isValidPrivateSessionTokenFormat(rawExistingToken)) {
+      const existing = await verifyPrivateSessionToken(rawExistingToken, mongoPrivateSessionStore);
+      if (existing.ok) {
+        sessionOwnerId = existing.session.sessionOwnerId;
+        existingSessionTokenHash = existing.session.tokenHash;
+      }
+    }
+    const auth = await createYouTubeAuthorizationRequest({
+      clientId: env2.youtubeClientId,
+      redirectUri,
+      sessionOwnerId,
+      existingSessionTokenHash
+    });
+    const secureCookie = env2.isProduction || req.secure;
+    res.append(
+      "Set-Cookie",
+      formatOAuthNonceCookieHeader(auth.browserNonce, {
+        secure: secureCookie,
+        maxAgeSeconds: OAUTH_STATE_TTL_SECONDS
+      })
+    );
+    res.json({
+      ok: true,
+      platform: "youtube",
+      authorizationUrl: auth.authorizationUrl,
+      redirectUri: auth.redirectUri,
+      scopes: spec.scopes,
+      expiresAt: auth.expiresAt.toISOString()
+    });
+  } catch (err) {
+    handleYouTubeEndpointError(res, err, "/api/private/oauth/youtube/authorize");
+  }
 });
 privateApiRouter.all(
   "/oauth/:platform/disconnect",
@@ -2121,6 +3367,43 @@ privateApiRouter.all(
     const platform = platformCheck.data;
     const session = req.privateSession;
     try {
+      let providerRevoked = false;
+      if (platform === "youtube") {
+        const ownedDocs = await ConnectedAccountModel.find({
+          _id: { $in: session.connectedAccountIds },
+          sessionOwnerId: session.sessionOwnerId,
+          platform: "youtube",
+          status: "active"
+        }).select("+accessTokenEncrypted +refreshTokenEncrypted sessionOwnerId").lean();
+        const revokeTasks = ownedDocs.map(async (doc) => {
+          const aad = accountTokenAad(doc.sessionOwnerId);
+          let tokenToRevoke = null;
+          try {
+            if (doc.refreshTokenEncrypted) {
+              tokenToRevoke = decryptSecret(doc.refreshTokenEncrypted, aad);
+            } else if (doc.accessTokenEncrypted) {
+              tokenToRevoke = decryptSecret(doc.accessTokenEncrypted, aad);
+            }
+          } catch {
+            return false;
+          }
+          if (!tokenToRevoke) return false;
+          const revoked = await revokeGoogleToken(tokenToRevoke);
+          if (!revoked && doc.refreshTokenEncrypted && doc.accessTokenEncrypted) {
+            try {
+              const accessToken = decryptSecret(doc.accessTokenEncrypted, aad);
+              return await revokeGoogleToken(accessToken);
+            } catch {
+              return false;
+            }
+          }
+          return revoked;
+        });
+        const settled = await Promise.allSettled(revokeTasks);
+        providerRevoked = settled.some(
+          (entry) => entry.status === "fulfilled" && entry.value === true
+        );
+      }
       const result = await ConnectedAccountModel.updateMany(
         {
           _id: { $in: session.connectedAccountIds },
@@ -2146,11 +3429,12 @@ privateApiRouter.all(
         action: "oauth_revoked",
         platform,
         outcome: "success",
-        metadata: { revokedCount: result.modifiedCount }
+        metadata: { revokedCount: result.modifiedCount, providerRevoked }
       }).catch(() => void 0);
       logSecurityEvent("info", "oauth_revoked", {
         platform,
         revokedCount: result.modifiedCount,
+        providerRevoked,
         sessionEnded: remainingActive === 0
       });
       res.json({
@@ -2158,7 +3442,8 @@ privateApiRouter.all(
         platform,
         status: "revoked",
         revokedCount: result.modifiedCount,
-        note: "Local access revoked and encrypted tokens cleared. To remove the grant completely on the provider side, also revoke CreatorPulse in your Google or Meta account security settings."
+        providerRevoked,
+        note: providerRevoked ? "Authorization revoked with the provider, encrypted tokens cleared, and local session ended." : "Local access revoked and encrypted tokens cleared. To remove the grant completely on the provider side, also revoke CreatorPulse in your Google or Meta account security settings."
       });
     } catch (err) {
       logSecurityEvent("error", "api_error", {
@@ -2204,20 +3489,139 @@ privateApiRouter.all("/session/logout", allowMethods(["POST"]), privateAuthLimit
   res.json({ ok: true, status: "logged_out" });
 });
 privateApiRouter.all(
+  "/analytics/youtube/channel",
+  allowMethods(["GET"]),
+  privateApiLimiter,
+  requirePrivateSession,
+  requireOwnedPlatformAccount("youtube"),
+  async (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    const account = req.authorizedAccount;
+    try {
+      const tokenResult = await getValidYouTubeAccessToken({
+        accountId: account.id,
+        sessionOwnerId: account.sessionOwnerId
+      });
+      const channel = await fetchAuthenticatedYouTubeChannel(tokenResult.accessToken);
+      await ConnectedAccountModel.updateOne(
+        { _id: account.id, sessionOwnerId: account.sessionOwnerId, platform: "youtube" },
+        {
+          $set: {
+            accountLabel: channel.title.slice(0, 160),
+            lastSyncedAt: /* @__PURE__ */ new Date()
+          }
+        }
+      ).catch(() => void 0);
+      res.json({
+        ok: true,
+        accessMode: "connected",
+        platform: "youtube",
+        accountId: account.id,
+        analyticsPermissionGranted: tokenResult.analyticsPermissionGranted,
+        channel
+      });
+    } catch (err) {
+      handleYouTubeEndpointError(res, err, "/api/private/analytics/youtube/channel");
+    }
+  }
+);
+privateApiRouter.all(
+  "/analytics/youtube/daily",
+  allowMethods(["GET"]),
+  privateApiLimiter,
+  requirePrivateSession,
+  requireOwnedPlatformAccount("youtube"),
+  async (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    const account = req.authorizedAccount;
+    try {
+      const range = validateAnalyticsDateRange(req.query.startDate, req.query.endDate);
+      const tokenResult = await getValidYouTubeAccessToken({
+        accountId: account.id,
+        sessionOwnerId: account.sessionOwnerId
+      });
+      if (!tokenResult.analyticsPermissionGranted) {
+        res.status(403).json({
+          ok: false,
+          accessMode: "connected",
+          errorCode: "missing_permission",
+          error: "YouTube Analytics read permission was not granted. Reconnect your channel and allow analytics access."
+        });
+        return;
+      }
+      const report = await fetchYouTubeChannelAnalytics(tokenResult.accessToken, range);
+      await Promise.allSettled([
+        ConnectedAccountModel.updateOne(
+          { _id: account.id, sessionOwnerId: account.sessionOwnerId, platform: "youtube" },
+          { $set: { lastSyncedAt: /* @__PURE__ */ new Date() } }
+        ),
+        AuditLogModel.create({
+          action: "youtube_analytics_fetched",
+          platform: "youtube",
+          outcome: "success",
+          metadata: { rowCount: report.rows.length }
+        })
+      ]);
+      res.json({
+        ok: true,
+        accessMode: "connected",
+        platform: "youtube",
+        accountId: account.id,
+        ...report
+      });
+    } catch (err) {
+      handleYouTubeEndpointError(res, err, "/api/private/analytics/youtube/daily");
+    }
+  }
+);
+privateApiRouter.all(
   "/analytics/:platform",
   allowMethods(["GET"]),
   privateApiLimiter,
   requirePrivateSession,
-  requireAuthorizedPlatformAccount,
-  (req, res) => {
+  (req, res, next) => {
+    if (req.params.platform === "youtube") {
+      void requireOwnedPlatformAccount("youtube")(req, res, next);
+      return;
+    }
+    void requireAuthorizedPlatformAccount(req, res, next);
+  },
+  async (req, res) => {
     res.setHeader("Cache-Control", "no-store");
+    const account = req.authorizedAccount;
+    if (account.platform === "youtube") {
+      try {
+        const tokenResult = await getValidYouTubeAccessToken({
+          accountId: account.id,
+          sessionOwnerId: account.sessionOwnerId
+        });
+        const channel = await fetchAuthenticatedYouTubeChannel(tokenResult.accessToken);
+        await ConnectedAccountModel.updateOne(
+          { _id: account.id, sessionOwnerId: account.sessionOwnerId, platform: "youtube" },
+          { $set: { accountLabel: channel.title.slice(0, 160), lastSyncedAt: /* @__PURE__ */ new Date() } }
+        ).catch(() => void 0);
+        res.json({
+          ok: true,
+          accessMode: "connected",
+          platform: "youtube",
+          accountId: account.id,
+          accountLabel: channel.title,
+          analyticsPermissionGranted: tokenResult.analyticsPermissionGranted,
+          metricsAvailable: true,
+          channel
+        });
+      } catch (err) {
+        handleYouTubeEndpointError(res, err, "/api/private/analytics/youtube");
+      }
+      return;
+    }
     res.json({
       ok: true,
       accessMode: "connected",
-      platform: req.authorizedAccount.platform,
-      accountLabel: req.authorizedAccount.accountLabel,
+      platform: account.platform,
+      accountLabel: account.accountLabel,
       metricsAvailable: false,
-      note: "Private session verified, but live platform insights syncing is not yet activated."
+      note: "Private session verified, but live Instagram insights syncing is not yet activated."
     });
   }
 );
@@ -2226,17 +3630,50 @@ privateApiRouter.all(
   allowMethods(["GET"]),
   privateApiLimiter,
   requirePrivateSession,
-  requireAuthorizedPlatformAccount,
-  (req, res) => {
+  (req, res, next) => {
+    if (req.params.platform === "youtube") {
+      void requireOwnedPlatformAccount("youtube")(req, res, next);
+      return;
+    }
+    void requireAuthorizedPlatformAccount(req, res, next);
+  },
+  async (req, res) => {
     res.setHeader("Cache-Control", "no-store");
+    const account = req.authorizedAccount;
+    if (account.platform === "youtube") {
+      try {
+        const tokenResult = await getValidYouTubeAccessToken({
+          accountId: account.id,
+          sessionOwnerId: account.sessionOwnerId
+        });
+        const channel = await fetchAuthenticatedYouTubeChannel(tokenResult.accessToken);
+        await ConnectedAccountModel.updateOne(
+          { _id: account.id, sessionOwnerId: account.sessionOwnerId, platform: "youtube" },
+          { $set: { accountLabel: channel.title.slice(0, 160), lastSyncedAt: /* @__PURE__ */ new Date() } }
+        ).catch(() => void 0);
+        res.json({
+          ok: true,
+          accessMode: "connected",
+          platform: "youtube",
+          accountId: account.id,
+          accountLabel: channel.title,
+          analyticsPermissionGranted: tokenResult.analyticsPermissionGranted,
+          metricsAvailable: true,
+          channel
+        });
+      } catch (err) {
+        handleYouTubeEndpointError(res, err, "/api/private/analytics/youtube/accounts");
+      }
+      return;
+    }
     res.json({
       ok: true,
       accessMode: "connected",
-      platform: req.authorizedAccount.platform,
-      accountId: req.authorizedAccount.id,
-      accountLabel: req.authorizedAccount.accountLabel,
+      platform: account.platform,
+      accountId: account.id,
+      accountLabel: account.accountLabel,
       metricsAvailable: false,
-      note: "Private session and account ownership verified, but live platform insights syncing is not yet activated."
+      note: "Private session and account ownership verified, but live Instagram insights syncing is not yet activated."
     });
   }
 );
@@ -2244,7 +3681,7 @@ privateApiRouter.all(
 // src/server/routes/publicApi.ts
 import { Router as Router2 } from "express";
 import mongoose5 from "mongoose";
-import { z as z2 } from "zod";
+import { z as z4 } from "zod";
 
 // src/shared/channelInput.ts
 var YOUTUBE_HOSTS = /* @__PURE__ */ new Set([
@@ -2540,9 +3977,9 @@ var sessionCreateLimiter = createRateLimiter({
   max: 10,
   failClosed: true
 });
-var trackChannelSchema = z2.strictObject({
-  platform: z2.enum(["youtube", "instagram"]),
-  input: z2.string().trim().min(1, "Enter a channel URL, handle, or username.").max(240)
+var trackChannelSchema = z4.strictObject({
+  platform: z4.enum(["youtube", "instagram"]),
+  input: z4.string().trim().min(1, "Enter a channel URL, handle, or username.").max(240)
 });
 function readTrackingIdFromHeader(req) {
   const headerVal = req.headers["x-tracking-id"];
@@ -2871,12 +4308,12 @@ var contactLimiter = createRateLimiter({
 apiRouter.use(globalApiLimiter);
 apiRouter.use(rejectUnsafeKeys);
 apiRouter.use(verifyRequestOrigin);
-var contactSchema = z3.strictObject({
-  name: z3.string().trim().min(2, "Please enter your name.").max(100),
-  email: z3.string().trim().email("Please enter a valid email address.").max(160),
-  company: z3.string().trim().max(120).optional().default(""),
-  topic: z3.enum(["early_access", "studio_plan", "technical", "general"]).default("general"),
-  message: z3.string().trim().min(10, "Message must be at least 10 characters.").max(2e3)
+var contactSchema = z5.strictObject({
+  name: z5.string().trim().min(2, "Please enter your name.").max(100),
+  email: z5.string().trim().email("Please enter a valid email address.").max(160),
+  company: z5.string().trim().max(120).optional().default(""),
+  topic: z5.enum(["early_access", "studio_plan", "technical", "general"]).default("general"),
+  message: z5.string().trim().min(10, "Message must be at least 10 characters.").max(2e3)
 });
 var previewInquiries = [];
 apiRouter.use("/public", publicApiRouter);
@@ -2961,6 +4398,296 @@ apiRouter.all("/contact", allowMethods(["POST"]), contactLimiter, async (req, re
 apiRouter.use((_req, res) => {
   res.status(404).json({ ok: false, error: "API endpoint not found." });
 });
+
+// src/server/routes/oauthCallback.ts
+import { Router as Router4 } from "express";
+var oauthCallbackRouter = Router4();
+var oauthCallbackLimiter = createRateLimiter({
+  name: "oauth_callback",
+  windowMs: 6e4,
+  max: 30,
+  failClosed: false
+});
+function clearNonceCookie(res, req) {
+  const env2 = getServerEnv();
+  const secure = env2.isProduction || req.secure;
+  res.append("Set-Cookie", formatOAuthNonceCookieHeader("", { secure, maxAgeSeconds: 0 }));
+}
+function sendCallbackHtml(res, status, params) {
+  const nonce = String(res.locals.cspNonce || "");
+  res.setHeader("Cache-Control", "no-store");
+  res.setHeader("Pragma", "no-cache");
+  res.setHeader("X-Robots-Tag", "noindex, nofollow");
+  res.setHeader("Content-Type", "text/html; charset=utf-8");
+  res.status(status).send(
+    renderOAuthCallbackHtml({
+      success: params.success,
+      platform: "youtube",
+      nonce,
+      errorCode: params.errorCode,
+      message: params.message
+    })
+  );
+}
+oauthCallbackRouter.all(
+  [OAUTH_CALLBACK_PATHS.youtube, `${OAUTH_CALLBACK_PATHS.youtube}/`],
+  allowMethods(["GET"]),
+  oauthCallbackLimiter,
+  async (req, res) => {
+    clearNonceCookie(res, req);
+    const env2 = getServerEnv();
+    const logIpKey = clientLogKey(req);
+    const providerError = typeof req.query.error === "string" ? req.query.error.trim() : "";
+    if (providerError) {
+      const denied = providerError === "access_denied";
+      await AuditLogModel.create({
+        action: "oauth_state_invalid",
+        platform: "youtube",
+        outcome: "denied",
+        metadata: { reason: denied ? "access_denied" : "provider_error" }
+      }).catch(() => void 0);
+      logSecurityEvent(
+        "info",
+        "oauth_callback_failed",
+        { platform: "youtube", stage: "provider_redirect", reason: denied ? "access_denied" : "provider_error" },
+        logIpKey
+      );
+      sendCallbackHtml(res, 400, {
+        success: false,
+        errorCode: denied ? "access_denied" : "provider_error",
+        message: denied ? "Google authorization was cancelled. You can continue using Public Analytics without connecting." : "Google could not complete authorization. Please try again."
+      });
+      return;
+    }
+    const code = typeof req.query.code === "string" ? req.query.code.trim() : "";
+    const state = typeof req.query.state === "string" ? req.query.state.trim() : "";
+    if (!code || code.length > 2048 || !state || state.length > 128) {
+      logSecurityEvent(
+        "warn",
+        "oauth_callback_failed",
+        { platform: "youtube", stage: "param_validation", reason: "missing_or_invalid_params" },
+        logIpKey
+      );
+      sendCallbackHtml(res, 400, {
+        success: false,
+        errorCode: "invalid_callback",
+        message: "Invalid authorization callback parameters. Please restart the connection."
+      });
+      return;
+    }
+    if (!env2.youtubeClientId || !env2.youtubeClientSecret || !isPersistentTokenEncryptionConfigured()) {
+      logSecurityEvent(
+        "warn",
+        "oauth_callback_failed",
+        { platform: "youtube", stage: "config_check", reason: "not_configured" },
+        logIpKey
+      );
+      sendCallbackHtml(res, 400, {
+        success: false,
+        errorCode: "not_configured",
+        message: "Google OAuth is not configured on this server yet."
+      });
+      return;
+    }
+    const cookies = parseCookieHeader(req.headers.cookie);
+    const cookieNonce = cookies[OAUTH_NONCE_COOKIE_SECURE] ?? cookies[OAUTH_NONCE_COOKIE_LOCAL] ?? null;
+    const existingSessionRaw = readPrivateSessionTokenFromCookies(req);
+    const currentSessionTokenHash = existingSessionRaw && isValidPrivateSessionTokenFormat(existingSessionRaw) ? hashPrivateSessionToken(existingSessionRaw) : null;
+    try {
+      const db = await connectMongoDB();
+      if (!db) {
+        logSecurityEvent(
+          "error",
+          "oauth_callback_failed",
+          { platform: "youtube", stage: "db_connect", reason: "store_unavailable" },
+          logIpKey
+        );
+        sendCallbackHtml(res, 500, {
+          success: false,
+          errorCode: "server_unavailable",
+          message: "Unable to store your connection securely right now. Please try again shortly."
+        });
+        return;
+      }
+      const consumed = await consumeYouTubeOAuthState({
+        receivedState: state,
+        cookieNonce,
+        currentSessionTokenHash
+      });
+      const tokens = await exchangeGoogleAuthCode({
+        code,
+        codeVerifier: consumed.codeVerifier,
+        redirectUri: consumed.redirectUri,
+        clientId: env2.youtubeClientId,
+        clientSecret: env2.youtubeClientSecret
+      });
+      let channel;
+      try {
+        channel = await fetchAuthenticatedYouTubeChannel(tokens.accessToken);
+      } catch (channelErr) {
+        if (channelErr instanceof YouTubeApiError && channelErr.code === "channel_not_found") {
+          await revokeGoogleToken(tokens.accessToken);
+          logSecurityEvent(
+            "info",
+            "oauth_callback_failed",
+            { platform: "youtube", stage: "channel_lookup", reason: "channel_not_found" },
+            logIpKey
+          );
+          sendCallbackHtml(res, 400, {
+            success: false,
+            errorCode: "channel_not_found",
+            message: "No YouTube channel was found on this Google account."
+          });
+          return;
+        }
+        throw channelErr;
+      }
+      const aad = accountTokenAad(consumed.sessionOwnerId);
+      const accessTokenEncrypted = encryptSecret(tokens.accessToken, aad);
+      const now = /* @__PURE__ */ new Date();
+      const setFields = {
+        accountLabel: channel.title.slice(0, 160),
+        accountType: "channel",
+        scopes: tokens.grantedScopes,
+        accessTokenEncrypted,
+        tokenType: tokens.tokenType,
+        tokenExpiresAt: tokens.expiresAt,
+        analyticsPermissionGranted: tokens.analyticsPermissionGranted,
+        status: "active",
+        lastRefreshedAt: now
+      };
+      if (tokens.refreshToken) {
+        setFields.refreshTokenEncrypted = encryptSecret(tokens.refreshToken, aad);
+      }
+      const accountDoc = await ConnectedAccountModel.findOneAndUpdate(
+        {
+          sessionOwnerId: consumed.sessionOwnerId,
+          platform: "youtube",
+          externalAccountId: channel.channelId
+        },
+        {
+          $set: setFields,
+          $unset: { revokedAt: 1 },
+          $setOnInsert: {
+            sessionOwnerId: consumed.sessionOwnerId,
+            platform: "youtube",
+            externalAccountId: channel.channelId
+          }
+        },
+        { new: true, upsert: true }
+      ).select({ _id: 1 }).lean();
+      const connectedAccountId = String(accountDoc._id);
+      let issued;
+      if (consumed.existingSessionTokenHash) {
+        const existingSession = await mongoPrivateSessionStore.findSessionByTokenHash(
+          consumed.existingSessionTokenHash
+        );
+        if (existingSession && existingSession.status === "active" && !existingSession.revokedAt && existingSession.sessionOwnerId === consumed.sessionOwnerId) {
+          issued = await rotatePrivateSession(
+            {
+              ...existingSession,
+              connectedAccountIds: Array.from(
+                /* @__PURE__ */ new Set([...existingSession.connectedAccountIds, connectedAccountId])
+              ),
+              platforms: Array.from(/* @__PURE__ */ new Set([...existingSession.platforms, "youtube"]))
+            },
+            mongoPrivateSessionStore
+          );
+        } else {
+          issued = await issuePrivateSession(
+            {
+              sessionOwnerId: consumed.sessionOwnerId,
+              connectedAccountIds: [connectedAccountId],
+              platforms: ["youtube"]
+            },
+            mongoPrivateSessionStore
+          );
+        }
+      } else {
+        issued = await issuePrivateSession(
+          {
+            sessionOwnerId: consumed.sessionOwnerId,
+            connectedAccountIds: [connectedAccountId],
+            platforms: ["youtube"]
+          },
+          mongoPrivateSessionStore
+        );
+      }
+      setPrivateSessionCookie(res, issued.rawToken, req);
+      await AuditLogModel.create({
+        action: "oauth_connected",
+        platform: "youtube",
+        outcome: "success",
+        metadata: {
+          analyticsPermissionGranted: tokens.analyticsPermissionGranted
+        }
+      }).catch(() => void 0);
+      logSecurityEvent(
+        "info",
+        "oauth_callback_succeeded",
+        {
+          platform: "youtube",
+          analyticsPermissionGranted: tokens.analyticsPermissionGranted
+        },
+        logIpKey
+      );
+      sendCallbackHtml(res, 200, { success: true });
+    } catch (err) {
+      if (err instanceof YouTubeOAuthError) {
+        const isStateRejection = err.code === "invalid_state" || err.code === "state_replayed_or_expired" || err.code === "nonce_mismatch" || err.code === "session_mismatch";
+        if (isStateRejection) {
+          await AuditLogModel.create({
+            action: "oauth_state_invalid",
+            platform: "youtube",
+            outcome: "denied",
+            metadata: { reason: err.code }
+          }).catch(() => void 0);
+        }
+        logSecurityEvent(
+          "warn",
+          "oauth_callback_failed",
+          { platform: "youtube", reason: err.code },
+          logIpKey
+        );
+        sendCallbackHtml(res, 400, {
+          success: false,
+          errorCode: err.code,
+          message: err.message
+        });
+        return;
+      }
+      if (err instanceof YouTubeApiError) {
+        logSecurityEvent(
+          "warn",
+          "oauth_callback_failed",
+          { platform: "youtube", stage: "channel_lookup", reason: err.code },
+          logIpKey
+        );
+        sendCallbackHtml(res, err.httpStatus >= 500 ? 500 : 400, {
+          success: false,
+          errorCode: err.code,
+          message: err.message
+        });
+        return;
+      }
+      logSecurityEvent(
+        "error",
+        "oauth_callback_failed",
+        {
+          platform: "youtube",
+          stage: "unexpected",
+          errorName: err instanceof Error ? err.name : "UnknownError"
+        },
+        logIpKey
+      );
+      sendCallbackHtml(res, 500, {
+        success: false,
+        errorCode: "auth_failed",
+        message: "Unable to complete YouTube authorization right now. Please try again."
+      });
+    }
+  }
+);
 
 // src/shared/seo.ts
 var SITE_NAME = "CreatorPulse";
@@ -3283,7 +5010,7 @@ async function createServer() {
     next(err);
   });
   app.use((req, res, next) => {
-    const nonce = crypto2.randomBytes(16).toString("base64");
+    const nonce = crypto4.randomBytes(16).toString("base64");
     res.locals.cspNonce = nonce;
     res.setHeader("Content-Security-Policy", buildCspHeader(nonce));
     res.setHeader("X-Content-Type-Options", "nosniff");
@@ -3345,6 +5072,7 @@ async function createServer() {
     res.type("application/xml").send(xml);
   });
   app.use("/api", apiRouter);
+  app.use(oauthCallbackRouter);
   if (!env.isProduction) {
     const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
