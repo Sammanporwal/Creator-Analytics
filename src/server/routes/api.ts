@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { z } from 'zod';
-import { connectMongoDB } from '../db/mongoose.js';
+import { connectMongoDB, getMongoConnectionStatus } from '../db/mongoose.js';
 import { AuditLogModel, ContactInquiryModel } from '../models/index.js';
 import { logSecurityEvent } from '../security/logger.js';
 import { createRateLimiter } from '../security/rateLimit.js';
@@ -55,12 +55,15 @@ const previewInquiries: Array<{ id: string; receivedAt: string; topic: string }>
 apiRouter.use('/public', publicApiRouter);
 apiRouter.use('/private', privateApiRouter);
 
-// Minimal health endpoint — never exposes internal configuration, URIs, or stack details.
+// Minimal read-only health endpoint — never exposes URIs, credentials, internal errors, or config details.
 apiRouter.all('/health', allowMethods(['GET', 'HEAD']), (_req, res) => {
   res.json({
     ok: true,
     status: 'healthy',
     timestamp: new Date().toISOString(),
+    database: {
+      status: getMongoConnectionStatus(),
+    },
   });
 });
 

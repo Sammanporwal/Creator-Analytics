@@ -75,6 +75,34 @@ export async function disconnectMongoDB(): Promise<void> {
   }
 }
 
+export type MongoConnectionStatus =
+  | 'disconnected'
+  | 'connected'
+  | 'connecting'
+  | 'disconnecting';
+
+export function mapMongoReadyState(readyState: number): MongoConnectionStatus {
+  switch (readyState) {
+    case 1:
+      return 'connected';
+    case 2:
+      return 'connecting';
+    case 3:
+      return 'disconnecting';
+    case 0:
+    default:
+      return 'disconnected';
+  }
+}
+
+export function getMongoConnectionStatus(): MongoConnectionStatus {
+  try {
+    return mapMongoReadyState(mongoose.connection.readyState);
+  } catch {
+    return 'disconnected';
+  }
+}
+
 export function isMongoConnected(): boolean {
   return mongoose.connection.readyState === 1;
 }

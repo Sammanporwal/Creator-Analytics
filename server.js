@@ -319,6 +319,26 @@ async function disconnectMongoDB() {
     cached.promise = null;
   }
 }
+function mapMongoReadyState(readyState) {
+  switch (readyState) {
+    case 1:
+      return "connected";
+    case 2:
+      return "connecting";
+    case 3:
+      return "disconnecting";
+    case 0:
+    default:
+      return "disconnected";
+  }
+}
+function getMongoConnectionStatus() {
+  try {
+    return mapMongoReadyState(mongoose.connection.readyState);
+  } catch {
+    return "disconnected";
+  }
+}
 
 // src/server/routes/api.ts
 import { Router as Router3 } from "express";
@@ -2415,7 +2435,10 @@ apiRouter.all("/health", allowMethods(["GET", "HEAD"]), (_req, res) => {
   res.json({
     ok: true,
     status: "healthy",
-    timestamp: (/* @__PURE__ */ new Date()).toISOString()
+    timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+    database: {
+      status: getMongoConnectionStatus()
+    }
   });
 });
 apiRouter.all("/contact", allowMethods(["POST"]), contactLimiter, async (req, res) => {
