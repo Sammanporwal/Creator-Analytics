@@ -2218,8 +2218,15 @@ async function requirePrivateSession(req, res, next) {
 // src/server/services/youtubeAnalyticsService.ts
 import { z } from "zod";
 var YOUTUBE_CHANNELS_ENDPOINT = "https://www.googleapis.com/youtube/v3/channels";
+var YOUTUBE_PLAYLIST_ITEMS_ENDPOINT = "https://www.googleapis.com/youtube/v3/playlistItems";
+var YOUTUBE_VIDEOS_ENDPOINT = "https://www.googleapis.com/youtube/v3/videos";
 var YOUTUBE_ANALYTICS_REPORTS_ENDPOINT = "https://youtubeanalytics.googleapis.com/v2/reports";
 var API_TIMEOUT_MS = 1e4;
+var YOUTUBE_VIDEO_BATCH_SIZE = 50;
+var MAX_PLAYLIST_PAGES = 2;
+var MAX_PLAYLIST_PAGE_SIZE = 50;
+var VIDEO_ID_RE = /^[A-Za-z0-9_-]{6,32}$/;
+var PLAYLIST_ID_RE = /^[A-Za-z0-9_-]{6,64}$/;
 var DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 var MAX_DATE_RANGE_DAYS = 366;
 var YouTubeApiError = class extends Error {
@@ -2230,6 +2237,7 @@ var YouTubeApiError = class extends Error {
     this.httpStatus = httpStatus;
   }
 };
+var YOUTUBE_REALTIME_LIMITATION_NOTE = "YouTube Studio's 60-minute and 48-hour realtime reports are not available via official public APIs. Data API v3 counters below represent latest cumulative lifetime totals, and any delta shown is strictly an observed change between two fetched snapshots.";
 var YOUTUBE_REPORTING_TIMEZONE = "America/Los_Angeles";
 var YOUTUBE_REPORTING_DELAY_NOTE = "YouTube Analytics reports daily metrics in Pacific Time (PT). Recent dates are commonly delayed 24\u201372 hours, and days with no finalized activity may be omitted by Google.";
 function buildUtcDateRange(days, referenceDate = /* @__PURE__ */ new Date()) {
@@ -2333,6 +2341,11 @@ var channelResponseSchema = z.object({
           default: z.object({ url: z.string().optional() }).optional()
         }).optional()
       }).optional(),
+      contentDetails: z.object({
+        relatedPlaylists: z.object({
+          uploads: z.string().max(64).optional()
+        }).optional()
+      }).optional(),
       statistics: z.object({
         viewCount: z.string().optional(),
         subscriberCount: z.string().optional(),
@@ -2362,7 +2375,7 @@ async function fetchJsonWithTimeout(fetchFn, url, accessToken) {
 }
 async function fetchAuthenticatedYouTubeChannel(accessToken, fetchFn = fetch) {
   const url = new URL(YOUTUBE_CHANNELS_ENDPOINT);
-  url.searchParams.set("part", "snippet,statistics");
+  url.searchParams.set("part", "snippet,statistics,contentDetails");
   url.searchParams.set("mine", "true");
   let result;
   try {
@@ -2405,6 +2418,8 @@ async function fetchAuthenticatedYouTubeChannel(accessToken, fetchFn = fetch) {
   }
   const hiddenSubscriberCount = Boolean(first.statistics?.hiddenSubscriberCount);
   const thumbRaw = first.snippet?.thumbnails?.medium?.url || first.snippet?.thumbnails?.high?.url || first.snippet?.thumbnails?.default?.url;
+  const rawUploadsId = first.contentDetails?.relatedPlaylists?.uploads;
+  const uploadsPlaylistId = typeof rawUploadsId === "string" && PLAYLIST_ID_RE.test(rawUploadsId) ? rawUploadsId : null;
   return {
     channelId: first.id,
     title: first.snippet?.title || "YouTube Channel",
@@ -2412,11 +2427,250 @@ async function fetchAuthenticatedYouTubeChannel(accessToken, fetchFn = fetch) {
     thumbnailUrl: safeHttpsThumbnail(thumbRaw),
     publishedAt: first.snippet?.publishedAt || null,
     hiddenSubscriberCount,
+    uploadsPlaylistId,
     statistics: {
       viewCount: parseOptionalCount(first.statistics?.viewCount),
       subscriberCount: hiddenSubscriberCount ? null : parseOptionalCount(first.statistics?.subscriberCount),
       videoCount: parseOptionalCount(first.statistics?.videoCount)
     }
+  };
+}
+function parseIso8601DurationSeconds(raw) {
+  if (!raw || typeof raw !== "string") return null;
+  const match = raw.trim().match(/^P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$/);
+  if (!match) return null;
+  const days = match[1] ? Number(match[1]) : 0;
+  const hours = match[2] ? Number(match[2]) : 0;
+  const mins = match[3] ? Number(match[3]) : 0;
+  const secs = match[4] ? Number(match[4]) : 0;
+  if (!match[1] && !match[2] && !match[3] && !match[4]) return null;
+  const total = days * 86400 + hours * 3600 + mins * 60 + secs;
+  return Number.isFinite(total) && total >= 0 ? Math.trunc(total) : null;
+}
+var playlistItemsResponseSchema = z.object({
+  nextPageToken: z.string().max(256).optional(),
+  items: z.array(
+    z.object({
+      contentDetails: z.object({
+        videoId: z.string().optional(),
+        videoPublishedAt: z.string().max(64).optional()
+      }).optional(),
+      snippet: z.object({
+        publishedAt: z.string().max(64).optional(),
+        resourceId: z.object({
+          kind: z.string().optional(),
+          videoId: z.string().optional()
+        }).optional()
+      }).optional()
+    })
+  ).optional()
+});
+async function fetchUploadsPlaylistVideoIds(accessToken, uploadsPlaylistId, options = {}, fetchFn = fetch) {
+  if (!PLAYLIST_ID_RE.test(uploadsPlaylistId)) {
+    throw new YouTubeApiError("api_unavailable", "Invalid uploads playlist identifier.", 400);
+  }
+  const maxVideos = Math.max(1, Math.min(100, Math.trunc(options.maxVideos ?? 25)));
+  const maxPages = Math.max(1, Math.min(MAX_PLAYLIST_PAGES, Math.trunc(options.maxPages ?? MAX_PLAYLIST_PAGES)));
+  const discovered = /* @__PURE__ */ new Set();
+  const seenPageTokens = /* @__PURE__ */ new Set();
+  let pageToken;
+  let pagesFetched = 0;
+  let hasMore = false;
+  while (pagesFetched < maxPages && discovered.size < maxVideos) {
+    const remaining = maxVideos - discovered.size;
+    const pageSize = Math.max(1, Math.min(MAX_PLAYLIST_PAGE_SIZE, remaining));
+    const url = new URL(YOUTUBE_PLAYLIST_ITEMS_ENDPOINT);
+    url.searchParams.set("part", "snippet,contentDetails");
+    url.searchParams.set("playlistId", uploadsPlaylistId);
+    url.searchParams.set("maxResults", String(pageSize));
+    if (pageToken) {
+      url.searchParams.set("pageToken", pageToken);
+    }
+    let result;
+    try {
+      result = await fetchJsonWithTimeout(fetchFn, url.toString(), accessToken);
+    } catch {
+      logSecurityEvent("warn", "youtube_api_error", {
+        endpoint: "playlist_items",
+        category: "network_error"
+      });
+      throw new YouTubeApiError(
+        "api_unavailable",
+        "Unable to reach YouTube Data API playlist endpoint right now.",
+        502
+      );
+    }
+    if (!result.ok) {
+      const apiErr = classifyGoogleApiError(result.status, result.data, "channels");
+      logSecurityEvent("warn", "youtube_api_error", {
+        endpoint: "playlist_items",
+        category: apiErr.code,
+        httpStatus: result.status
+      });
+      throw apiErr;
+    }
+    const parsed = playlistItemsResponseSchema.safeParse(result.data);
+    if (!parsed.success) {
+      throw new YouTubeApiError(
+        "api_unavailable",
+        "Unexpected response format from YouTube playlistItems API.",
+        502
+      );
+    }
+    pagesFetched += 1;
+    for (const item of parsed.data.items || []) {
+      const rawId = item.contentDetails?.videoId || item.snippet?.resourceId?.videoId;
+      if (typeof rawId === "string" && VIDEO_ID_RE.test(rawId)) {
+        discovered.add(rawId);
+        if (discovered.size >= maxVideos) break;
+      }
+    }
+    const nextToken = parsed.data.nextPageToken?.trim();
+    if (!nextToken) {
+      hasMore = false;
+      break;
+    }
+    if (seenPageTokens.has(nextToken)) {
+      hasMore = false;
+      break;
+    }
+    seenPageTokens.add(nextToken);
+    pageToken = nextToken;
+    hasMore = true;
+  }
+  return {
+    videoIds: Array.from(discovered),
+    pagesFetched,
+    hasMore
+  };
+}
+var videosListResponseSchema = z.object({
+  items: z.array(
+    z.object({
+      id: z.string().min(2).max(64),
+      snippet: z.object({
+        title: z.string().max(300).optional(),
+        publishedAt: z.string().max(64).optional(),
+        thumbnails: z.object({
+          maxres: z.object({ url: z.string().optional() }).optional(),
+          high: z.object({ url: z.string().optional() }).optional(),
+          medium: z.object({ url: z.string().optional() }).optional(),
+          default: z.object({ url: z.string().optional() }).optional()
+        }).optional()
+      }).optional(),
+      contentDetails: z.object({
+        duration: z.string().max(64).optional()
+      }).optional(),
+      status: z.object({
+        privacyStatus: z.string().max(32).optional()
+      }).optional(),
+      statistics: z.object({
+        viewCount: z.string().optional(),
+        likeCount: z.string().optional(),
+        commentCount: z.string().optional()
+      }).optional()
+    })
+  ).optional()
+});
+async function fetchYouTubeVideosBatch(accessToken, videoIds, fetchFn = fetch) {
+  const uniqueIds = Array.from(
+    new Set(videoIds.map((id) => id.trim()).filter((id) => VIDEO_ID_RE.test(id)))
+  );
+  if (uniqueIds.length === 0) return [];
+  const collected = [];
+  for (let offset = 0; offset < uniqueIds.length; offset += YOUTUBE_VIDEO_BATCH_SIZE) {
+    const chunk = uniqueIds.slice(offset, offset + YOUTUBE_VIDEO_BATCH_SIZE);
+    const url = new URL(YOUTUBE_VIDEOS_ENDPOINT);
+    url.searchParams.set("part", "statistics,snippet,contentDetails");
+    url.searchParams.set("id", chunk.join(","));
+    let result;
+    try {
+      result = await fetchJsonWithTimeout(fetchFn, url.toString(), accessToken);
+    } catch {
+      logSecurityEvent("warn", "youtube_api_error", {
+        endpoint: "videos",
+        category: "network_error"
+      });
+      throw new YouTubeApiError(
+        "api_unavailable",
+        "Unable to reach YouTube Data API videos endpoint right now.",
+        502
+      );
+    }
+    if (!result.ok) {
+      const apiErr = classifyGoogleApiError(result.status, result.data, "channels");
+      logSecurityEvent("warn", "youtube_api_error", {
+        endpoint: "videos",
+        category: apiErr.code,
+        httpStatus: result.status
+      });
+      throw apiErr;
+    }
+    const parsed = videosListResponseSchema.safeParse(result.data);
+    if (!parsed.success) {
+      throw new YouTubeApiError(
+        "api_unavailable",
+        "Unexpected response format from YouTube videos API.",
+        502
+      );
+    }
+    for (const item of parsed.data.items || []) {
+      const thumbRaw = item.snippet?.thumbnails?.medium?.url || item.snippet?.thumbnails?.high?.url || item.snippet?.thumbnails?.default?.url;
+      const durationIso = item.contentDetails?.duration || null;
+      collected.push({
+        videoId: item.id,
+        title: item.snippet?.title || "Untitled video",
+        publishedAt: item.snippet?.publishedAt || null,
+        thumbnailUrl: safeHttpsThumbnail(thumbRaw),
+        durationIso,
+        durationSeconds: parseIso8601DurationSeconds(durationIso || void 0),
+        privacyStatus: item.status?.privacyStatus || null,
+        viewCount: parseOptionalCount(item.statistics?.viewCount),
+        likeCount: parseOptionalCount(item.statistics?.likeCount),
+        commentCount: parseOptionalCount(item.statistics?.commentCount),
+        observedChanges: null
+      });
+    }
+  }
+  return collected.sort((a, b) => {
+    const aTime = a.publishedAt || "";
+    const bTime = b.publishedAt || "";
+    return bTime.localeCompare(aTime);
+  });
+}
+async function fetchLatestYouTubeChannelSnapshot(accessToken, options = {}, fetchFn = fetch) {
+  const requestedLimit = Math.max(1, Math.min(50, Math.trunc(options.maxVideos ?? 25)));
+  const channel = await fetchAuthenticatedYouTubeChannel(accessToken, fetchFn);
+  let videoIds = [];
+  let pagesFetched = 0;
+  let hasMore = false;
+  let videos = [];
+  if (channel.uploadsPlaylistId) {
+    const discovered = await fetchUploadsPlaylistVideoIds(
+      accessToken,
+      channel.uploadsPlaylistId,
+      { maxVideos: requestedLimit },
+      fetchFn
+    );
+    videoIds = discovered.videoIds;
+    pagesFetched = discovered.pagesFetched;
+    hasMore = discovered.hasMore;
+    if (videoIds.length > 0) {
+      videos = await fetchYouTubeVideosBatch(accessToken, videoIds, fetchFn);
+    }
+  }
+  return {
+    fetchedAt: (/* @__PURE__ */ new Date()).toISOString(),
+    channel,
+    videos,
+    pagination: {
+      requestedLimit,
+      discoveredCount: videoIds.length,
+      returnedCount: videos.length,
+      pagesFetched,
+      hasMore
+    },
+    realtimeLimitationNote: YOUTUBE_REALTIME_LIMITATION_NOTE
   };
 }
 function validateAnalyticsDateRange(startDateRaw, endDateRaw) {
@@ -2548,6 +2802,281 @@ async function fetchYouTubeChannelAnalytics(accessToken, params, fetchFn = fetch
     rows
   };
 }
+
+// src/server/services/youtubeSnapshotCache.ts
+var LATEST_SNAPSHOT_TTL_MS = 10 * 60 * 1e3;
+var MANUAL_REFRESH_COOLDOWN_MS = 60 * 1e3;
+var DAILY_REPORT_TTL_MS = 30 * 60 * 1e3;
+var MAX_LATEST_ENTRIES = 200;
+var MAX_DAILY_ENTRIES = 600;
+function isQuotaOrTransientError(err) {
+  return err instanceof YouTubeApiError && (err.code === "quota_exceeded" || err.code === "api_unavailable");
+}
+function computeDelta(curr, prev) {
+  if (typeof curr !== "number" || typeof prev !== "number") return null;
+  if (!Number.isFinite(curr) || !Number.isFinite(prev)) return null;
+  return curr - prev;
+}
+function extractBaseline(snapshot) {
+  const videos = /* @__PURE__ */ new Map();
+  for (const v of snapshot.videos) {
+    videos.set(v.videoId, {
+      viewCount: v.viewCount,
+      likeCount: v.likeCount,
+      commentCount: v.commentCount
+    });
+  }
+  return {
+    fetchedAt: snapshot.fetchedAt,
+    channel: {
+      viewCount: snapshot.channel.statistics.viewCount,
+      subscriberCount: snapshot.channel.statistics.subscriberCount,
+      videoCount: snapshot.channel.statistics.videoCount
+    },
+    videos
+  };
+}
+function applyObservedChanges(fresh, baseline) {
+  if (!baseline) {
+    return {
+      snapshot: {
+        ...fresh,
+        videos: fresh.videos.map((v) => ({ ...v, observedChanges: null }))
+      },
+      channelObservedChanges: null
+    };
+  }
+  const videosWithChanges = fresh.videos.map((v) => {
+    const prev = baseline.videos.get(v.videoId);
+    if (!prev) {
+      return { ...v, observedChanges: null };
+    }
+    return {
+      ...v,
+      observedChanges: {
+        previousFetchedAt: baseline.fetchedAt,
+        viewDelta: computeDelta(v.viewCount, prev.viewCount),
+        likeDelta: computeDelta(v.likeCount, prev.likeCount),
+        commentDelta: computeDelta(v.commentCount, prev.commentCount)
+      }
+    };
+  });
+  const channelObservedChanges = {
+    previousFetchedAt: baseline.fetchedAt,
+    viewDelta: computeDelta(fresh.channel.statistics.viewCount, baseline.channel.viewCount),
+    likeDelta: null,
+    commentDelta: null
+  };
+  return {
+    snapshot: {
+      ...fresh,
+      videos: videosWithChanges
+    },
+    channelObservedChanges
+  };
+}
+function enforceBound(map, maxEntries) {
+  if (map.size < maxEntries) return;
+  const oldestKey = map.keys().next().value;
+  if (oldestKey !== void 0) {
+    map.delete(oldestKey);
+  }
+}
+var YouTubeSnapshotCache = class {
+  constructor(options = {}) {
+    this.latestEntries = /* @__PURE__ */ new Map();
+    this.dailyEntries = /* @__PURE__ */ new Map();
+    this.latestTtlMs = options.latestTtlMs ?? LATEST_SNAPSHOT_TTL_MS;
+    this.refreshCooldownMs = options.refreshCooldownMs ?? MANUAL_REFRESH_COOLDOWN_MS;
+    this.dailyTtlMs = options.dailyTtlMs ?? DAILY_REPORT_TTL_MS;
+    this.nowFn = options.nowFn ?? Date.now;
+  }
+  latestKey(sessionOwnerId, accountId, maxVideos) {
+    return `${sessionOwnerId}:${accountId}:v:${maxVideos}`;
+  }
+  dailyKey(sessionOwnerId, accountId, startDate, endDate) {
+    return `${sessionOwnerId}:${accountId}:d:${startDate}:${endDate}`;
+  }
+  async getOrFetchLatest(params, fetcher) {
+    const key = this.latestKey(params.sessionOwnerId, params.accountId, params.maxVideos);
+    const now = this.nowFn();
+    const existing = this.latestEntries.get(key);
+    if (existing) {
+      const elapsedMs = now - existing.fetchedAtMs;
+      if (!params.forceRefresh && existing.expiresAtMs > now) {
+        return {
+          snapshot: existing.snapshot,
+          cacheStatus: "cache_hit",
+          stale: false,
+          throttled: false,
+          retryAfterSeconds: 0,
+          expiresAt: new Date(existing.expiresAtMs).toISOString(),
+          previousFetchedAt: existing.baselineForDeltas?.fetchedAt || null,
+          channelObservedChanges: existing.channelObservedChanges,
+          refreshError: null
+        };
+      }
+      if (params.forceRefresh && elapsedMs < this.refreshCooldownMs) {
+        const retryAfterSeconds = Math.max(
+          1,
+          Math.ceil((this.refreshCooldownMs - elapsedMs) / 1e3)
+        );
+        return {
+          snapshot: existing.snapshot,
+          cacheStatus: "throttled",
+          stale: existing.expiresAtMs <= now,
+          throttled: true,
+          retryAfterSeconds,
+          expiresAt: new Date(existing.expiresAtMs).toISOString(),
+          previousFetchedAt: existing.baselineForDeltas?.fetchedAt || null,
+          channelObservedChanges: existing.channelObservedChanges,
+          refreshError: null
+        };
+      }
+    }
+    try {
+      const rawFresh = await fetcher();
+      const fetchedAtMs = this.nowFn();
+      const normalizedFresh = {
+        ...rawFresh,
+        fetchedAt: rawFresh.fetchedAt || new Date(fetchedAtMs).toISOString()
+      };
+      const previousBaseline = existing ? extractBaseline(existing.snapshot) : null;
+      const { snapshot, channelObservedChanges } = applyObservedChanges(
+        normalizedFresh,
+        previousBaseline
+      );
+      const expiresAtMs = fetchedAtMs + this.latestTtlMs;
+      this.latestEntries.delete(key);
+      enforceBound(this.latestEntries, MAX_LATEST_ENTRIES);
+      this.latestEntries.set(key, {
+        snapshot,
+        fetchedAtMs,
+        expiresAtMs,
+        baselineForDeltas: previousBaseline,
+        channelObservedChanges
+      });
+      return {
+        snapshot,
+        cacheStatus: "fresh",
+        stale: false,
+        throttled: false,
+        retryAfterSeconds: 0,
+        expiresAt: new Date(expiresAtMs).toISOString(),
+        previousFetchedAt: previousBaseline?.fetchedAt || null,
+        channelObservedChanges,
+        refreshError: null
+      };
+    } catch (err) {
+      if (existing && isQuotaOrTransientError(err)) {
+        return {
+          snapshot: existing.snapshot,
+          cacheStatus: "stale_fallback",
+          stale: true,
+          throttled: false,
+          retryAfterSeconds: 0,
+          expiresAt: new Date(existing.expiresAtMs).toISOString(),
+          previousFetchedAt: existing.baselineForDeltas?.fetchedAt || null,
+          channelObservedChanges: existing.channelObservedChanges,
+          refreshError: {
+            code: err.code,
+            message: err.message
+          }
+        };
+      }
+      throw err;
+    }
+  }
+  async getOrFetchDaily(params, fetcher) {
+    const key = this.dailyKey(
+      params.sessionOwnerId,
+      params.accountId,
+      params.startDate,
+      params.endDate
+    );
+    const now = this.nowFn();
+    const existing = this.dailyEntries.get(key);
+    if (existing) {
+      const elapsedMs = now - existing.fetchedAtMs;
+      if (!params.forceRefresh && existing.expiresAtMs > now) {
+        return {
+          report: existing.report,
+          cacheStatus: "cache_hit",
+          stale: false,
+          throttled: false,
+          retryAfterSeconds: 0,
+          expiresAt: new Date(existing.expiresAtMs).toISOString(),
+          refreshError: null
+        };
+      }
+      if (params.forceRefresh && elapsedMs < this.refreshCooldownMs) {
+        const retryAfterSeconds = Math.max(
+          1,
+          Math.ceil((this.refreshCooldownMs - elapsedMs) / 1e3)
+        );
+        return {
+          report: existing.report,
+          cacheStatus: "throttled",
+          stale: existing.expiresAtMs <= now,
+          throttled: true,
+          retryAfterSeconds,
+          expiresAt: new Date(existing.expiresAtMs).toISOString(),
+          refreshError: null
+        };
+      }
+    }
+    try {
+      const report = await fetcher();
+      const fetchedAtMs = this.nowFn();
+      const expiresAtMs = fetchedAtMs + this.dailyTtlMs;
+      this.dailyEntries.delete(key);
+      enforceBound(this.dailyEntries, MAX_DAILY_ENTRIES);
+      this.dailyEntries.set(key, {
+        report,
+        fetchedAtMs,
+        expiresAtMs
+      });
+      return {
+        report,
+        cacheStatus: "fresh",
+        stale: false,
+        throttled: false,
+        retryAfterSeconds: 0,
+        expiresAt: new Date(expiresAtMs).toISOString(),
+        refreshError: null
+      };
+    } catch (err) {
+      if (existing && isQuotaOrTransientError(err)) {
+        return {
+          report: existing.report,
+          cacheStatus: "stale_fallback",
+          stale: true,
+          throttled: false,
+          retryAfterSeconds: 0,
+          expiresAt: new Date(existing.expiresAtMs).toISOString(),
+          refreshError: {
+            code: err.code,
+            message: err.message
+          }
+        };
+      }
+      throw err;
+    }
+  }
+  /**
+   * Clears cached entries belonging strictly to a disconnected account.
+   */
+  invalidateAccount(sessionOwnerId, accountId) {
+    const prefix = accountId ? `${sessionOwnerId}:${accountId}:` : `${sessionOwnerId}:`;
+    for (const k of Array.from(this.latestEntries.keys())) {
+      if (k.startsWith(prefix)) this.latestEntries.delete(k);
+    }
+    for (const k of Array.from(this.dailyEntries.keys())) {
+      if (k.startsWith(prefix)) this.dailyEntries.delete(k);
+    }
+  }
+};
+var youtubeSnapshotCache = new YouTubeSnapshotCache();
 
 // src/server/services/youtubeOAuthService.ts
 import mongoose3 from "mongoose";
@@ -4147,6 +4676,12 @@ var privateDestructiveLimiter = createRateLimiter({
   max: 10,
   failClosed: true
 });
+var youtubeRefreshLimiter = createRateLimiter({
+  name: "youtube_manual_refresh",
+  windowMs: 6e4,
+  max: 12,
+  failClosed: true
+});
 var platformParamSchema = z5.enum(["youtube", "instagram"]);
 var PLATFORM_OAUTH_SPECS = {
   youtube: {
@@ -4726,6 +5261,9 @@ privateApiRouter.all(
           (entry) => entry.status === "fulfilled" && entry.value === true
         );
       }
+      if (platform === "youtube") {
+        youtubeSnapshotCache.invalidateAccount(session.sessionOwnerId);
+      }
       const result = await ConnectedAccountModel.updateMany(
         {
           _id: mongoose5.trusted({ $in: session.connectedAccountIds }),
@@ -4850,6 +5388,67 @@ privateApiRouter.all(
   }
 );
 privateApiRouter.all(
+  "/analytics/youtube/latest",
+  allowMethods(["GET"]),
+  privateApiLimiter,
+  youtubeRefreshLimiter,
+  requirePrivateSession,
+  requireOwnedPlatformAccount("youtube"),
+  async (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    const account = req.authorizedAccount;
+    const rawLimit = Number(req.query.maxVideos ?? 25);
+    const maxVideos = Number.isFinite(rawLimit) ? Math.max(1, Math.min(50, Math.trunc(rawLimit))) : 25;
+    const forceRefresh = req.query.refresh === "true" || req.query.refresh === "1";
+    try {
+      const tokenResult = await getValidYouTubeAccessToken({
+        accountId: account.id,
+        sessionOwnerId: account.sessionOwnerId
+      });
+      const cached2 = await youtubeSnapshotCache.getOrFetchLatest(
+        {
+          sessionOwnerId: account.sessionOwnerId,
+          accountId: account.id,
+          maxVideos,
+          forceRefresh
+        },
+        () => fetchLatestYouTubeChannelSnapshot(tokenResult.accessToken, {
+          maxVideos
+        })
+      );
+      if (cached2.cacheStatus === "fresh") {
+        await ConnectedAccountModel.updateOne(
+          { _id: account.id, sessionOwnerId: account.sessionOwnerId, platform: "youtube" },
+          {
+            $set: {
+              accountLabel: cached2.snapshot.channel.title.slice(0, 160),
+              lastSyncedAt: new Date(cached2.snapshot.fetchedAt)
+            }
+          }
+        ).catch(() => void 0);
+      }
+      res.json({
+        ok: true,
+        accessMode: "connected",
+        platform: "youtube",
+        accountId: account.id,
+        analyticsPermissionGranted: tokenResult.analyticsPermissionGranted,
+        cacheStatus: cached2.cacheStatus,
+        stale: cached2.stale,
+        throttled: cached2.throttled,
+        retryAfterSeconds: cached2.retryAfterSeconds,
+        expiresAt: cached2.expiresAt,
+        previousFetchedAt: cached2.previousFetchedAt,
+        channelObservedChanges: cached2.channelObservedChanges,
+        refreshError: cached2.refreshError,
+        ...cached2.snapshot
+      });
+    } catch (err) {
+      handleYouTubeEndpointError(res, err, "/api/private/analytics/youtube/latest");
+    }
+  }
+);
+privateApiRouter.all(
   "/analytics/youtube/daily",
   allowMethods(["GET"]),
   privateApiLimiter,
@@ -4858,6 +5457,7 @@ privateApiRouter.all(
   async (req, res) => {
     res.setHeader("Cache-Control", "no-store");
     const account = req.authorizedAccount;
+    const forceRefresh = req.query.refresh === "true" || req.query.refresh === "1";
     try {
       const range = validateAnalyticsDateRange(req.query.startDate, req.query.endDate);
       const tokenResult = await getValidYouTubeAccessToken({
@@ -4873,25 +5473,42 @@ privateApiRouter.all(
         });
         return;
       }
-      const report = await fetchYouTubeChannelAnalytics(tokenResult.accessToken, range);
-      await Promise.allSettled([
-        ConnectedAccountModel.updateOne(
-          { _id: account.id, sessionOwnerId: account.sessionOwnerId, platform: "youtube" },
-          { $set: { lastSyncedAt: /* @__PURE__ */ new Date() } }
-        ),
-        AuditLogModel.create({
-          action: "youtube_analytics_fetched",
-          platform: "youtube",
-          outcome: "success",
-          metadata: { rowCount: report.rows.length }
-        })
-      ]);
+      const cached2 = await youtubeSnapshotCache.getOrFetchDaily(
+        {
+          sessionOwnerId: account.sessionOwnerId,
+          accountId: account.id,
+          startDate: range.startDate,
+          endDate: range.endDate,
+          forceRefresh
+        },
+        () => fetchYouTubeChannelAnalytics(tokenResult.accessToken, range)
+      );
+      if (cached2.cacheStatus === "fresh") {
+        await Promise.allSettled([
+          ConnectedAccountModel.updateOne(
+            { _id: account.id, sessionOwnerId: account.sessionOwnerId, platform: "youtube" },
+            { $set: { lastSyncedAt: new Date(cached2.report.fetchedAt) } }
+          ),
+          AuditLogModel.create({
+            action: "youtube_analytics_fetched",
+            platform: "youtube",
+            outcome: "success",
+            metadata: { rowCount: cached2.report.rows.length }
+          })
+        ]);
+      }
       res.json({
         ok: true,
         accessMode: "connected",
         platform: "youtube",
         accountId: account.id,
-        ...report
+        cacheStatus: cached2.cacheStatus,
+        stale: cached2.stale,
+        throttled: cached2.throttled,
+        retryAfterSeconds: cached2.retryAfterSeconds,
+        expiresAt: cached2.expiresAt,
+        refreshError: cached2.refreshError,
+        ...cached2.report
       });
     } catch (err) {
       handleYouTubeEndpointError(res, err, "/api/private/analytics/youtube/daily");

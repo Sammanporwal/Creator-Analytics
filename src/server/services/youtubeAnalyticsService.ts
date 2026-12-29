@@ -13,8 +13,15 @@ import type { FetchLike } from './youtubeOAuthService.js';
  */
 
 const YOUTUBE_CHANNELS_ENDPOINT = 'https://www.googleapis.com/youtube/v3/channels';
+const YOUTUBE_PLAYLIST_ITEMS_ENDPOINT = 'https://www.googleapis.com/youtube/v3/playlistItems';
+const YOUTUBE_VIDEOS_ENDPOINT = 'https://www.googleapis.com/youtube/v3/videos';
 const YOUTUBE_ANALYTICS_REPORTS_ENDPOINT = 'https://youtubeanalytics.googleapis.com/v2/reports';
 const API_TIMEOUT_MS = 10_000;
+const YOUTUBE_VIDEO_BATCH_SIZE = 50; // Official Data API v3 max IDs per videos.list request
+const MAX_PLAYLIST_PAGES = 2; // Cap at 100 items max per snapshot to protect API quota
+const MAX_PLAYLIST_PAGE_SIZE = 50;
+const VIDEO_ID_RE = /^[A-Za-z0-9_-]{6,32}$/;
+const PLAYLIST_ID_RE = /^[A-Za-z0-9_-]{6,64}$/;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const MAX_DATE_RANGE_DAYS = 366;
 
@@ -47,12 +54,51 @@ export interface AuthenticatedYouTubeChannel {
   thumbnailUrl: string | null;
   publishedAt: string | null;
   hiddenSubscriberCount: boolean;
+  uploadsPlaylistId: string | null;
   statistics: {
     viewCount: number | null;
     subscriberCount: number | null;
     videoCount: number | null;
   };
 }
+
+export interface ObservedCounterChanges {
+  previousFetchedAt: string;
+  viewDelta: number | null;
+  likeDelta: number | null;
+  commentDelta: number | null;
+}
+
+export interface YouTubeVideoStatistics {
+  videoId: string;
+  title: string;
+  publishedAt: string | null;
+  thumbnailUrl: string | null;
+  durationIso: string | null;
+  durationSeconds: number | null;
+  privacyStatus: string | null;
+  viewCount: number | null;
+  likeCount: number | null;
+  commentCount: number | null;
+  observedChanges: ObservedCounterChanges | null;
+}
+
+export interface LatestYouTubeChannelSnapshot {
+  fetchedAt: string;
+  channel: AuthenticatedYouTubeChannel;
+  videos: YouTubeVideoStatistics[];
+  pagination: {
+    requestedLimit: number;
+    discoveredCount: number;
+    returnedCount: number;
+    pagesFetched: number;
+    hasMore: boolean;
+  };
+  realtimeLimitationNote: string;
+}
+
+export const YOUTUBE_REALTIME_LIMITATION_NOTE =
+  "YouTube Studio's 60-minute and 48-hour realtime reports are not available via official public APIs. Data API v3 counters below represent latest cumulative lifetime totals, and any delta shown is strictly an observed change between two fetched snapshots.";
 
 export interface YouTubeDailyAnalyticsRow {
   date: string;
@@ -215,6 +261,15 @@ const channelResponseSchema = z.object({
               .optional(),
           })
           .optional(),
+        contentDetails: z
+          .object({
+            relatedPlaylists: z
+              .object({
+                uploads: z.string().max(64).optional(),
+              })
+              .optional(),
+          })
+          .optional(),
         statistics: z
           .object({
             viewCount: z.string().optional(),
@@ -256,7 +311,7 @@ export async function fetchAuthenticatedYouTubeChannel(
   fetchFn: FetchLike = fetch
 ): Promise<AuthenticatedYouTubeChannel> {
   const url = new URL(YOUTUBE_CHANNELS_ENDPOINT);
-  url.searchParams.set('part', 'snippet,statistics');
+  url.searchParams.set('part', 'snippet,statistics,contentDetails');
   url.searchParams.set('mine', 'true');
 
   let result: { ok: boolean; status: number; data: unknown };
@@ -308,6 +363,12 @@ export async function fetchAuthenticatedYouTubeChannel(
     first.snippet?.thumbnails?.high?.url ||
     first.snippet?.thumbnails?.default?.url;
 
+  const rawUploadsId = first.contentDetails?.relatedPlaylists?.uploads;
+  const uploadsPlaylistId =
+    typeof rawUploadsId === 'string' && PLAYLIST_ID_RE.test(rawUploadsId)
+      ? rawUploadsId
+      : null;
+
   return {
     channelId: first.id,
     title: first.snippet?.title || 'YouTube Channel',
@@ -315,6 +376,7 @@ export async function fetchAuthenticatedYouTubeChannel(
     thumbnailUrl: safeHttpsThumbnail(thumbRaw),
     publishedAt: first.snippet?.publishedAt || null,
     hiddenSubscriberCount,
+    uploadsPlaylistId,
     statistics: {
       viewCount: parseOptionalCount(first.statistics?.viewCount),
       subscriberCount: hiddenSubscriberCount
@@ -322,6 +384,332 @@ export async function fetchAuthenticatedYouTubeChannel(
         : parseOptionalCount(first.statistics?.subscriberCount),
       videoCount: parseOptionalCount(first.statistics?.videoCount),
     },
+  };
+}
+
+/**
+ * Parses an ISO 8601 YouTube duration string (e.g. `PT1H2M3S`, `PT15M`, `PT42S`, `P1DT2H`)
+ * into whole seconds. Returns `null` when missing or unrecognized.
+ */
+export function parseIso8601DurationSeconds(raw: string | undefined): number | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const match = raw.trim().match(/^P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$/);
+  if (!match) return null;
+  const days = match[1] ? Number(match[1]) : 0;
+  const hours = match[2] ? Number(match[2]) : 0;
+  const mins = match[3] ? Number(match[3]) : 0;
+  const secs = match[4] ? Number(match[4]) : 0;
+  if (!match[1] && !match[2] && !match[3] && !match[4]) return null;
+  const total = days * 86_400 + hours * 3600 + mins * 60 + secs;
+  return Number.isFinite(total) && total >= 0 ? Math.trunc(total) : null;
+}
+
+const playlistItemsResponseSchema = z.object({
+  nextPageToken: z.string().max(256).optional(),
+  items: z
+    .array(
+      z.object({
+        contentDetails: z
+          .object({
+            videoId: z.string().optional(),
+            videoPublishedAt: z.string().max(64).optional(),
+          })
+          .optional(),
+        snippet: z
+          .object({
+            publishedAt: z.string().max(64).optional(),
+            resourceId: z
+              .object({
+                kind: z.string().optional(),
+                videoId: z.string().optional(),
+              })
+              .optional(),
+          })
+          .optional(),
+      })
+    )
+    .optional(),
+});
+
+/**
+ * Discovers recent uploaded video IDs from a channel's uploads playlist using
+ * `playlistItems.list` with bounded pagination to protect YouTube API quota.
+ */
+export async function fetchUploadsPlaylistVideoIds(
+  accessToken: string,
+  uploadsPlaylistId: string,
+  options: { maxVideos?: number; maxPages?: number } = {},
+  fetchFn: FetchLike = fetch
+): Promise<{
+  videoIds: string[];
+  pagesFetched: number;
+  hasMore: boolean;
+}> {
+  if (!PLAYLIST_ID_RE.test(uploadsPlaylistId)) {
+    throw new YouTubeApiError('api_unavailable', 'Invalid uploads playlist identifier.', 400);
+  }
+
+  const maxVideos = Math.max(1, Math.min(100, Math.trunc(options.maxVideos ?? 25)));
+  const maxPages = Math.max(1, Math.min(MAX_PLAYLIST_PAGES, Math.trunc(options.maxPages ?? MAX_PLAYLIST_PAGES)));
+
+  const discovered = new Set<string>();
+  const seenPageTokens = new Set<string>();
+  let pageToken: string | undefined;
+  let pagesFetched = 0;
+  let hasMore = false;
+
+  while (pagesFetched < maxPages && discovered.size < maxVideos) {
+    const remaining = maxVideos - discovered.size;
+    const pageSize = Math.max(1, Math.min(MAX_PLAYLIST_PAGE_SIZE, remaining));
+
+    const url = new URL(YOUTUBE_PLAYLIST_ITEMS_ENDPOINT);
+    url.searchParams.set('part', 'snippet,contentDetails');
+    url.searchParams.set('playlistId', uploadsPlaylistId);
+    url.searchParams.set('maxResults', String(pageSize));
+    if (pageToken) {
+      url.searchParams.set('pageToken', pageToken);
+    }
+
+    let result: { ok: boolean; status: number; data: unknown };
+    try {
+      result = await fetchJsonWithTimeout(fetchFn, url.toString(), accessToken);
+    } catch {
+      logSecurityEvent('warn', 'youtube_api_error', {
+        endpoint: 'playlist_items',
+        category: 'network_error',
+      });
+      throw new YouTubeApiError(
+        'api_unavailable',
+        'Unable to reach YouTube Data API playlist endpoint right now.',
+        502
+      );
+    }
+
+    if (!result.ok) {
+      const apiErr = classifyGoogleApiError(result.status, result.data, 'channels');
+      logSecurityEvent('warn', 'youtube_api_error', {
+        endpoint: 'playlist_items',
+        category: apiErr.code,
+        httpStatus: result.status,
+      });
+      throw apiErr;
+    }
+
+    const parsed = playlistItemsResponseSchema.safeParse(result.data);
+    if (!parsed.success) {
+      throw new YouTubeApiError(
+        'api_unavailable',
+        'Unexpected response format from YouTube playlistItems API.',
+        502
+      );
+    }
+
+    pagesFetched += 1;
+    for (const item of parsed.data.items || []) {
+      const rawId = item.contentDetails?.videoId || item.snippet?.resourceId?.videoId;
+      if (typeof rawId === 'string' && VIDEO_ID_RE.test(rawId)) {
+        discovered.add(rawId);
+        if (discovered.size >= maxVideos) break;
+      }
+    }
+
+    const nextToken = parsed.data.nextPageToken?.trim();
+    if (!nextToken) {
+      hasMore = false;
+      break;
+    }
+
+    // Guard against malformed or looping pagination tokens.
+    if (seenPageTokens.has(nextToken)) {
+      hasMore = false;
+      break;
+    }
+    seenPageTokens.add(nextToken);
+    pageToken = nextToken;
+    hasMore = true;
+  }
+
+  return {
+    videoIds: Array.from(discovered),
+    pagesFetched,
+    hasMore,
+  };
+}
+
+const videosListResponseSchema = z.object({
+  items: z
+    .array(
+      z.object({
+        id: z.string().min(2).max(64),
+        snippet: z
+          .object({
+            title: z.string().max(300).optional(),
+            publishedAt: z.string().max(64).optional(),
+            thumbnails: z
+              .object({
+                maxres: z.object({ url: z.string().optional() }).optional(),
+                high: z.object({ url: z.string().optional() }).optional(),
+                medium: z.object({ url: z.string().optional() }).optional(),
+                default: z.object({ url: z.string().optional() }).optional(),
+              })
+              .optional(),
+          })
+          .optional(),
+        contentDetails: z
+          .object({
+            duration: z.string().max(64).optional(),
+          })
+          .optional(),
+        status: z
+          .object({
+            privacyStatus: z.string().max(32).optional(),
+          })
+          .optional(),
+        statistics: z
+          .object({
+            viewCount: z.string().optional(),
+            likeCount: z.string().optional(),
+            commentCount: z.string().optional(),
+          })
+          .optional(),
+      })
+    )
+    .optional(),
+});
+
+/**
+ * Retrieves current cumulative lifetime statistics for videos via `videos.list`
+ * (`part=statistics,snippet,contentDetails`), automatically batched in chunks of <=50 IDs.
+ */
+export async function fetchYouTubeVideosBatch(
+  accessToken: string,
+  videoIds: string[],
+  fetchFn: FetchLike = fetch
+): Promise<YouTubeVideoStatistics[]> {
+  const uniqueIds = Array.from(
+    new Set(videoIds.map((id) => id.trim()).filter((id) => VIDEO_ID_RE.test(id)))
+  );
+  if (uniqueIds.length === 0) return [];
+
+  const collected: YouTubeVideoStatistics[] = [];
+
+  for (let offset = 0; offset < uniqueIds.length; offset += YOUTUBE_VIDEO_BATCH_SIZE) {
+    const chunk = uniqueIds.slice(offset, offset + YOUTUBE_VIDEO_BATCH_SIZE);
+    const url = new URL(YOUTUBE_VIDEOS_ENDPOINT);
+    url.searchParams.set('part', 'statistics,snippet,contentDetails');
+    url.searchParams.set('id', chunk.join(','));
+
+    let result: { ok: boolean; status: number; data: unknown };
+    try {
+      result = await fetchJsonWithTimeout(fetchFn, url.toString(), accessToken);
+    } catch {
+      logSecurityEvent('warn', 'youtube_api_error', {
+        endpoint: 'videos',
+        category: 'network_error',
+      });
+      throw new YouTubeApiError(
+        'api_unavailable',
+        'Unable to reach YouTube Data API videos endpoint right now.',
+        502
+      );
+    }
+
+    if (!result.ok) {
+      const apiErr = classifyGoogleApiError(result.status, result.data, 'channels');
+      logSecurityEvent('warn', 'youtube_api_error', {
+        endpoint: 'videos',
+        category: apiErr.code,
+        httpStatus: result.status,
+      });
+      throw apiErr;
+    }
+
+    const parsed = videosListResponseSchema.safeParse(result.data);
+    if (!parsed.success) {
+      throw new YouTubeApiError(
+        'api_unavailable',
+        'Unexpected response format from YouTube videos API.',
+        502
+      );
+    }
+
+    for (const item of parsed.data.items || []) {
+      const thumbRaw =
+        item.snippet?.thumbnails?.medium?.url ||
+        item.snippet?.thumbnails?.high?.url ||
+        item.snippet?.thumbnails?.default?.url;
+      const durationIso = item.contentDetails?.duration || null;
+
+      collected.push({
+        videoId: item.id,
+        title: item.snippet?.title || 'Untitled video',
+        publishedAt: item.snippet?.publishedAt || null,
+        thumbnailUrl: safeHttpsThumbnail(thumbRaw),
+        durationIso,
+        durationSeconds: parseIso8601DurationSeconds(durationIso || undefined),
+        privacyStatus: item.status?.privacyStatus || null,
+        viewCount: parseOptionalCount(item.statistics?.viewCount),
+        likeCount: parseOptionalCount(item.statistics?.likeCount),
+        commentCount: parseOptionalCount(item.statistics?.commentCount),
+        observedChanges: null,
+      });
+    }
+  }
+
+  return collected.sort((a, b) => {
+    const aTime = a.publishedAt || '';
+    const bTime = b.publishedAt || '';
+    return bTime.localeCompare(aTime);
+  });
+}
+
+/**
+ * Fetches latest cumulative channel statistics + recent videos via official YouTube Data API v3:
+ * 1) `channels.list` (`snippet,statistics,contentDetails`)
+ * 2) `playlistItems.list` (uploads playlist discovery)
+ * 3) Batched `videos.list` (`statistics,snippet,contentDetails`, <=50 IDs per request)
+ */
+export async function fetchLatestYouTubeChannelSnapshot(
+  accessToken: string,
+  options: { maxVideos?: number } = {},
+  fetchFn: FetchLike = fetch
+): Promise<LatestYouTubeChannelSnapshot> {
+  const requestedLimit = Math.max(1, Math.min(50, Math.trunc(options.maxVideos ?? 25)));
+  const channel = await fetchAuthenticatedYouTubeChannel(accessToken, fetchFn);
+
+  let videoIds: string[] = [];
+  let pagesFetched = 0;
+  let hasMore = false;
+  let videos: YouTubeVideoStatistics[] = [];
+
+  if (channel.uploadsPlaylistId) {
+    const discovered = await fetchUploadsPlaylistVideoIds(
+      accessToken,
+      channel.uploadsPlaylistId,
+      { maxVideos: requestedLimit },
+      fetchFn
+    );
+    videoIds = discovered.videoIds;
+    pagesFetched = discovered.pagesFetched;
+    hasMore = discovered.hasMore;
+
+    if (videoIds.length > 0) {
+      videos = await fetchYouTubeVideosBatch(accessToken, videoIds, fetchFn);
+    }
+  }
+
+  return {
+    fetchedAt: new Date().toISOString(),
+    channel,
+    videos,
+    pagination: {
+      requestedLimit,
+      discoveredCount: videoIds.length,
+      returnedCount: videos.length,
+      pagesFetched,
+      hasMore,
+    },
+    realtimeLimitationNote: YOUTUBE_REALTIME_LIMITATION_NOTE,
   };
 }
 

@@ -34,9 +34,11 @@ import {
   YouTubeApiError,
   buildUtcDateRange,
   fetchAuthenticatedYouTubeChannel,
+  fetchLatestYouTubeChannelSnapshot,
   fetchYouTubeChannelAnalytics,
   validateAnalyticsDateRange,
 } from '../services/youtubeAnalyticsService.js';
+import { youtubeSnapshotCache } from '../services/youtubeSnapshotCache.js';
 import {
   YouTubeOAuthError,
   accountTokenAad,
@@ -84,6 +86,13 @@ const privateDestructiveLimiter = createRateLimiter({
   name: 'private_destructive_ops',
   windowMs: 60_000,
   max: 10,
+  failClosed: true,
+});
+
+const youtubeRefreshLimiter = createRateLimiter({
+  name: 'youtube_manual_refresh',
+  windowMs: 60_000,
+  max: 12,
   failClosed: true,
 });
 
@@ -841,6 +850,10 @@ privateApiRouter.all(
         );
       }
 
+      if (platform === 'youtube') {
+        youtubeSnapshotCache.invalidateAccount(session.sessionOwnerId);
+      }
+
       const result = await ConnectedAccountModel.updateMany(
         {
           _id: mongoose.trusted({ $in: session.connectedAccountIds }),
@@ -987,8 +1000,85 @@ privateApiRouter.all(
 );
 
 /**
+ * Hybrid YouTube Data API v3 latest snapshot:
+ * - `channels.list` (`snippet,statistics,contentDetails`) for latest cumulative channel totals
+ * - `playlistItems.list` for recent uploads discovery
+ * - Batched `videos.list` (`statistics,snippet,contentDetails`, <=50 IDs) for cumulative video counters
+ * Cached server-side (10 min TTL) with a 60s manual refresh cooldown and stale-on-quota fallback.
+ */
+privateApiRouter.all(
+  '/analytics/youtube/latest',
+  allowMethods(['GET']),
+  privateApiLimiter,
+  youtubeRefreshLimiter,
+  requirePrivateSession,
+  requireOwnedPlatformAccount('youtube'),
+  async (req: AuthenticatedPrivateRequest, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const account = req.authorizedAccount!;
+    const rawLimit = Number(req.query.maxVideos ?? 25);
+    const maxVideos = Number.isFinite(rawLimit)
+      ? Math.max(1, Math.min(50, Math.trunc(rawLimit)))
+      : 25;
+    const forceRefresh = req.query.refresh === 'true' || req.query.refresh === '1';
+
+    try {
+      const tokenResult = await getValidYouTubeAccessToken({
+        accountId: account.id,
+        sessionOwnerId: account.sessionOwnerId,
+      });
+
+      const cached = await youtubeSnapshotCache.getOrFetchLatest(
+        {
+          sessionOwnerId: account.sessionOwnerId,
+          accountId: account.id,
+          maxVideos,
+          forceRefresh,
+        },
+        () =>
+          fetchLatestYouTubeChannelSnapshot(tokenResult.accessToken, {
+            maxVideos,
+          })
+      );
+
+      if (cached.cacheStatus === 'fresh') {
+        await ConnectedAccountModel.updateOne(
+          { _id: account.id, sessionOwnerId: account.sessionOwnerId, platform: 'youtube' },
+          {
+            $set: {
+              accountLabel: cached.snapshot.channel.title.slice(0, 160),
+              lastSyncedAt: new Date(cached.snapshot.fetchedAt),
+            },
+          }
+        ).catch(() => undefined);
+      }
+
+      res.json({
+        ok: true,
+        accessMode: 'connected',
+        platform: 'youtube',
+        accountId: account.id,
+        analyticsPermissionGranted: tokenResult.analyticsPermissionGranted,
+        cacheStatus: cached.cacheStatus,
+        stale: cached.stale,
+        throttled: cached.throttled,
+        retryAfterSeconds: cached.retryAfterSeconds,
+        expiresAt: cached.expiresAt,
+        previousFetchedAt: cached.previousFetchedAt,
+        channelObservedChanges: cached.channelObservedChanges,
+        refreshError: cached.refreshError,
+        ...cached.snapshot,
+      });
+    } catch (err) {
+      handleYouTubeEndpointError(res, err, '/api/private/analytics/youtube/latest');
+    }
+  }
+);
+
+/**
  * Live YouTube Analytics daily report strictly scoped to `ids=channel==MINE`.
  * Supports optional `startDate` & `endDate` (YYYY-MM-DD, max 366 days, not in future).
+ * Cached server-side (30 min TTL) with stale-on-quota fallback.
  */
 privateApiRouter.all(
   '/analytics/youtube/daily',
@@ -999,6 +1089,7 @@ privateApiRouter.all(
   async (req: AuthenticatedPrivateRequest, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const account = req.authorizedAccount!;
+    const forceRefresh = req.query.refresh === 'true' || req.query.refresh === '1';
 
     try {
       const range = validateAnalyticsDateRange(req.query.startDate, req.query.endDate);
@@ -1018,27 +1109,44 @@ privateApiRouter.all(
         return;
       }
 
-      const report = await fetchYouTubeChannelAnalytics(tokenResult.accessToken, range);
+      const cached = await youtubeSnapshotCache.getOrFetchDaily(
+        {
+          sessionOwnerId: account.sessionOwnerId,
+          accountId: account.id,
+          startDate: range.startDate,
+          endDate: range.endDate,
+          forceRefresh,
+        },
+        () => fetchYouTubeChannelAnalytics(tokenResult.accessToken, range)
+      );
 
-      await Promise.allSettled([
-        ConnectedAccountModel.updateOne(
-          { _id: account.id, sessionOwnerId: account.sessionOwnerId, platform: 'youtube' },
-          { $set: { lastSyncedAt: new Date() } }
-        ),
-        AuditLogModel.create({
-          action: 'youtube_analytics_fetched',
-          platform: 'youtube',
-          outcome: 'success',
-          metadata: { rowCount: report.rows.length },
-        }),
-      ]);
+      if (cached.cacheStatus === 'fresh') {
+        await Promise.allSettled([
+          ConnectedAccountModel.updateOne(
+            { _id: account.id, sessionOwnerId: account.sessionOwnerId, platform: 'youtube' },
+            { $set: { lastSyncedAt: new Date(cached.report.fetchedAt) } }
+          ),
+          AuditLogModel.create({
+            action: 'youtube_analytics_fetched',
+            platform: 'youtube',
+            outcome: 'success',
+            metadata: { rowCount: cached.report.rows.length },
+          }),
+        ]);
+      }
 
       res.json({
         ok: true,
         accessMode: 'connected',
         platform: 'youtube',
         accountId: account.id,
-        ...report,
+        cacheStatus: cached.cacheStatus,
+        stale: cached.stale,
+        throttled: cached.throttled,
+        retryAfterSeconds: cached.retryAfterSeconds,
+        expiresAt: cached.expiresAt,
+        refreshError: cached.refreshError,
+        ...cached.report,
       });
     } catch (err) {
       handleYouTubeEndpointError(res, err, '/api/private/analytics/youtube/daily');
