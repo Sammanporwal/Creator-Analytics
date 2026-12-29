@@ -388,7 +388,7 @@ privateApiRouter.all('/oauth/status', allowMethods(['GET']), privateApiLimiter, 
       if (verification.ok) {
         authenticated = true;
         const docs = await ConnectedAccountModel.find({
-          _id: { $in: verification.session.connectedAccountIds },
+          _id: mongoose.trusted({ $in: verification.session.connectedAccountIds }),
           sessionOwnerId: verification.session.sessionOwnerId,
           status: 'active',
         })
@@ -599,7 +599,7 @@ privateApiRouter.all(
 
       if (platform === 'youtube') {
         const ownedDocs = await ConnectedAccountModel.find({
-          _id: { $in: session.connectedAccountIds },
+          _id: mongoose.trusted({ $in: session.connectedAccountIds }),
           sessionOwnerId: session.sessionOwnerId,
           platform: 'youtube',
           status: 'active',
@@ -640,7 +640,7 @@ privateApiRouter.all(
 
       const result = await ConnectedAccountModel.updateMany(
         {
-          _id: { $in: session.connectedAccountIds },
+          _id: mongoose.trusted({ $in: session.connectedAccountIds }),
           sessionOwnerId: session.sessionOwnerId,
           platform,
           status: 'active',
@@ -653,7 +653,7 @@ privateApiRouter.all(
 
       // Revoke the current session when disconnecting if no active connected accounts remain.
       const remainingActive = await ConnectedAccountModel.countDocuments({
-        _id: { $in: session.connectedAccountIds },
+        _id: mongoose.trusted({ $in: session.connectedAccountIds }),
         sessionOwnerId: session.sessionOwnerId,
         status: 'active',
       });

@@ -1,3 +1,4 @@
+import mongoose from 'mongoose';
 import { z } from 'zod';
 import { getServerEnv } from '../config/env.js';
 import {
@@ -161,7 +162,7 @@ export const mongoOAuthStateStore: OAuthStateStore = {
         stateHash,
         platform: 'youtube',
         usedAt: null,
-        expiresAt: { $gt: now },
+        expiresAt: mongoose.trusted({ $gt: now }),
       },
       { $set: { usedAt: now } },
       { new: false }

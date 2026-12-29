@@ -344,7 +344,13 @@ oauthCallbackRouter.all(
         logSecurityEvent(
           'warn',
           'oauth_callback_failed',
-          { platform: 'youtube', reason: err.code },
+          {
+            platform: 'youtube',
+            stage: isStateRejection ? 'state_validation' : 'token_exchange',
+            reason: err.code,
+            hasBrowserBinding: Boolean(cookieNonce),
+            hasExistingSession: Boolean(currentSessionTokenHash),
+          },
           logIpKey
         );
         sendCallbackHtml(res, 400, {
@@ -377,6 +383,8 @@ oauthCallbackRouter.all(
           platform: 'youtube',
           stage: 'unexpected',
           errorName: err instanceof Error ? err.name : 'UnknownError',
+          hasBrowserBinding: Boolean(cookieNonce),
+          hasExistingSession: Boolean(currentSessionTokenHash),
         },
         logIpKey
       );

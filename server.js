@@ -1753,7 +1753,7 @@ function createRateLimiter(options) {
 
 // src/server/routes/privateApi.ts
 import { Router } from "express";
-import mongoose3 from "mongoose";
+import mongoose4 from "mongoose";
 import { z as z3 } from "zod";
 
 // src/server/security/oauth.ts
@@ -2515,6 +2515,7 @@ async function fetchYouTubeChannelAnalytics(accessToken, params, fetchFn = fetch
 }
 
 // src/server/services/youtubeOAuthService.ts
+import mongoose3 from "mongoose";
 import { z as z2 } from "zod";
 var GOOGLE_AUTH_ENDPOINT = "https://accounts.google.com/o/oauth2/v2/auth";
 var GOOGLE_TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token";
@@ -2577,7 +2578,7 @@ var mongoOAuthStateStore = {
         stateHash,
         platform: "youtube",
         usedAt: null,
-        expiresAt: { $gt: now }
+        expiresAt: mongoose3.trusted({ $gt: now })
       },
       { $set: { usedAt: now } },
       { new: false }
@@ -3030,7 +3031,7 @@ async function requireAuthorizedPlatformAccount(req, res, next) {
     return;
   }
   const requestedAccountId = typeof req.params.accountId === "string" ? req.params.accountId.trim() : void 0;
-  if (requestedAccountId && !mongoose3.Types.ObjectId.isValid(requestedAccountId)) {
+  if (requestedAccountId && !mongoose4.Types.ObjectId.isValid(requestedAccountId)) {
     res.status(400).json({ ok: false, error: "Invalid connected account identifier." });
     return;
   }
@@ -3090,7 +3091,7 @@ function requireOwnedPlatformAccount(fixedPlatform) {
       return;
     }
     const requestedAccountId = typeof req.params.accountId === "string" ? req.params.accountId.trim() : void 0;
-    if (requestedAccountId && !mongoose3.Types.ObjectId.isValid(requestedAccountId)) {
+    if (requestedAccountId && !mongoose4.Types.ObjectId.isValid(requestedAccountId)) {
       res.status(400).json({ ok: false, error: "Invalid connected account identifier." });
       return;
     }
@@ -3197,7 +3198,7 @@ privateApiRouter.all("/oauth/status", allowMethods(["GET"]), privateApiLimiter, 
       if (verification.ok) {
         authenticated = true;
         const docs = await ConnectedAccountModel.find({
-          _id: { $in: verification.session.connectedAccountIds },
+          _id: mongoose4.trusted({ $in: verification.session.connectedAccountIds }),
           sessionOwnerId: verification.session.sessionOwnerId,
           status: "active"
         }).select({
@@ -3370,7 +3371,7 @@ privateApiRouter.all(
       let providerRevoked = false;
       if (platform === "youtube") {
         const ownedDocs = await ConnectedAccountModel.find({
-          _id: { $in: session.connectedAccountIds },
+          _id: mongoose4.trusted({ $in: session.connectedAccountIds }),
           sessionOwnerId: session.sessionOwnerId,
           platform: "youtube",
           status: "active"
@@ -3406,7 +3407,7 @@ privateApiRouter.all(
       }
       const result = await ConnectedAccountModel.updateMany(
         {
-          _id: { $in: session.connectedAccountIds },
+          _id: mongoose4.trusted({ $in: session.connectedAccountIds }),
           sessionOwnerId: session.sessionOwnerId,
           platform,
           status: "active"
@@ -3417,7 +3418,7 @@ privateApiRouter.all(
         }
       );
       const remainingActive = await ConnectedAccountModel.countDocuments({
-        _id: { $in: session.connectedAccountIds },
+        _id: mongoose4.trusted({ $in: session.connectedAccountIds }),
         sessionOwnerId: session.sessionOwnerId,
         status: "active"
       });
@@ -3680,7 +3681,7 @@ privateApiRouter.all(
 
 // src/server/routes/publicApi.ts
 import { Router as Router2 } from "express";
-import mongoose5 from "mongoose";
+import mongoose6 from "mongoose";
 import { z as z4 } from "zod";
 
 // src/shared/channelInput.ts
@@ -3878,9 +3879,9 @@ function isValidTrackingIdFormat(value) {
 }
 
 // src/server/db/transactions.ts
-import mongoose4 from "mongoose";
+import mongoose5 from "mongoose";
 var defaultMongooseDeps = {
-  startSession: async () => mongoose4.startSession(),
+  startSession: async () => mongoose5.startSession(),
   async deleteChannel(channelId, ownerHash, session) {
     const removed = await TrackedChannelModel.findOneAndDelete(
       { _id: channelId, trackingOwnerHash: ownerHash },
@@ -4262,7 +4263,7 @@ publicApiRouter.all("/channels/:channelId", allowMethods(["DELETE"]), destructiv
       res.json({ ok: true, removedFrom: "browser_only", channelId });
       return;
     }
-    if (!mongoose5.Types.ObjectId.isValid(channelId)) {
+    if (!mongoose6.Types.ObjectId.isValid(channelId)) {
       res.status(400).json({ ok: false, error: "Invalid channel identifier format." });
       return;
     }
@@ -4646,7 +4647,13 @@ oauthCallbackRouter.all(
         logSecurityEvent(
           "warn",
           "oauth_callback_failed",
-          { platform: "youtube", reason: err.code },
+          {
+            platform: "youtube",
+            stage: isStateRejection ? "state_validation" : "token_exchange",
+            reason: err.code,
+            hasBrowserBinding: Boolean(cookieNonce),
+            hasExistingSession: Boolean(currentSessionTokenHash)
+          },
           logIpKey
         );
         sendCallbackHtml(res, 400, {
@@ -4676,7 +4683,9 @@ oauthCallbackRouter.all(
         {
           platform: "youtube",
           stage: "unexpected",
-          errorName: err instanceof Error ? err.name : "UnknownError"
+          errorName: err instanceof Error ? err.name : "UnknownError",
+          hasBrowserBinding: Boolean(cookieNonce),
+          hasExistingSession: Boolean(currentSessionTokenHash)
         },
         logIpKey
       );

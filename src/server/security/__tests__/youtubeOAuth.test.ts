@@ -1,5 +1,6 @@
 import assert from 'assert';
 import crypto from 'crypto';
+import mongoose from 'mongoose';
 import {
   decryptSecret,
   encryptSecret,
@@ -31,7 +32,12 @@ import {
   getValidYouTubeAccessToken,
   revokeGoogleToken,
 } from '../../services/youtubeOAuthService.js';
-import type { IEncryptedToken } from '../../models/index.js';
+import {
+  ConnectedAccountModel,
+  OAuthStateModel,
+  type IEncryptedToken,
+} from '../../models/index.js';
+import { mapOAuthErrorCodeToMessage } from '../../../hooks/useYouTubeOAuth.js';
 
 function ensureTestEncryptionKeys() {
   if (!process.env.TOKEN_ENCRYPTION_KEY) {
@@ -582,8 +588,150 @@ async function runTests() {
   });
   assert.ok(localNonceCookie.startsWith('cp_oauth_nonce='));
   assert.ok(localNonceCookie.includes('HttpOnly'));
-  assert.ok(localNonceCookie.includes('SameSite=Lax'));
+  assert.strictEqual(localNonceCookie.includes('SameSite=Lax'), true);
   assert.strictEqual(localNonceCookie.includes('Secure'), false);
+  passed++;
+
+  // 10. Regression: global Mongoose sanitizeFilter=true must not break server-side $gt / $in operators
+  const prevSanitize = mongoose.get('sanitizeFilter');
+  mongoose.set('sanitizeFilter', true);
+  try {
+    const now = new Date();
+    const unsafeStateQuery = OAuthStateModel.findOneAndUpdate(
+      {
+        stateHash: 'a'.repeat(64),
+        platform: 'youtube',
+        usedAt: null,
+        expiresAt: { $gt: now },
+      },
+      { $set: { usedAt: now } },
+      { new: false }
+    ) as unknown as { _castConditions(): void; error(): Error | null };
+    unsafeStateQuery._castConditions();
+    assert.strictEqual(
+      unsafeStateQuery.error()?.name,
+      'CastError',
+      'Unwrapped $gt under sanitizeFilter=true should reproduce CastError'
+    );
+
+    const trustedStateQuery = OAuthStateModel.findOneAndUpdate(
+      {
+        stateHash: 'a'.repeat(64),
+        platform: 'youtube',
+        usedAt: null,
+        expiresAt: mongoose.trusted({ $gt: now }),
+      },
+      { $set: { usedAt: now } },
+      { new: false }
+    ) as unknown as { _castConditions(): void; error(): Error | null };
+    trustedStateQuery._castConditions();
+    assert.strictEqual(
+      trustedStateQuery.error(),
+      undefined,
+      'mongoose.trusted($gt) must pass Mongoose sanitizeFilter casting'
+    );
+
+    const trustedAccountQueries = [
+      ConnectedAccountModel.find({
+        _id: mongoose.trusted({ $in: ['507f1f77bcf86cd799439011'] }),
+        sessionOwnerId: 'own_123',
+        status: 'active',
+      }),
+      ConnectedAccountModel.updateMany(
+        {
+          _id: mongoose.trusted({ $in: ['507f1f77bcf86cd799439011'] }),
+          sessionOwnerId: 'own_123',
+          platform: 'youtube',
+          status: 'active',
+        },
+        { $set: { status: 'revoked' } }
+      ),
+      ConnectedAccountModel.countDocuments({
+        _id: mongoose.trusted({ $in: ['507f1f77bcf86cd799439011'] }),
+        sessionOwnerId: 'own_123',
+        status: 'active',
+      }),
+    ] as unknown as Array<{ _castConditions(): void; error(): Error | null }>;
+
+    for (const q of trustedAccountQueries) {
+      q._castConditions();
+      assert.strictEqual(q.error(), undefined);
+    }
+
+    // Verify mongoOAuthStateStore.consumeAtomically itself uses trusted($gt) without CastError
+    const origFindOneAndUpdate = OAuthStateModel.findOneAndUpdate;
+    try {
+      let capturedQuery: { _castConditions(): void; error(): Error | null } | null = null;
+      (OAuthStateModel as unknown as Record<string, unknown>).findOneAndUpdate = (
+        filter: Record<string, unknown>,
+        update: Record<string, unknown>,
+        opts: Record<string, unknown>
+      ) => {
+        const q = (
+          origFindOneAndUpdate as unknown as (
+            f: Record<string, unknown>,
+            u: Record<string, unknown>,
+            o: Record<string, unknown>
+          ) => { _castConditions(): void; error(): Error | null; lean(): Promise<null> }
+        ).call(OAuthStateModel, filter, update, opts);
+        capturedQuery = q;
+        return { lean: async () => null };
+      };
+      const { mongoOAuthStateStore } = await import('../../services/youtubeOAuthService.js');
+      const consumed = await mongoOAuthStateStore.consumeAtomically('b'.repeat(64), now);
+      assert.strictEqual(consumed, null);
+      assert.ok(capturedQuery);
+      (capturedQuery as { _castConditions(): void; error(): Error | null })._castConditions();
+      assert.strictEqual(
+        (capturedQuery as { _castConditions(): void; error(): Error | null }).error(),
+        undefined
+      );
+    } finally {
+      OAuthStateModel.findOneAndUpdate = origFindOneAndUpdate;
+    }
+  } finally {
+    mongoose.set('sanitizeFilter', prevSanitize);
+  }
+  passed++;
+
+  // 11. Safe diagnostic metadata keys stay readable while secrets remain redacted
+  const diag = sanitizeLogMeta({
+    platform: 'youtube',
+    stage: 'state_validation',
+    reason: 'nonce_mismatch',
+    hasBrowserBinding: false,
+    hasExistingSession: true,
+    errorName: 'CastError',
+    providerError: 'invalid_grant',
+    httpStatus: 400,
+    cookie: 'secret_cookie',
+    nonce: 'secret_nonce',
+  });
+  assert.strictEqual(diag?.hasBrowserBinding, false);
+  assert.strictEqual(diag?.hasExistingSession, true);
+  assert.strictEqual(diag?.errorName, 'CastError');
+  assert.strictEqual(diag?.providerError, 'invalid_grant');
+  assert.strictEqual(diag?.httpStatus, 400);
+  assert.strictEqual(diag?.cookie, '[REDACTED]');
+  assert.strictEqual(diag?.nonce, '[REDACTED]');
+  passed++;
+
+  // 12. Allowlisted OAuth error message mapper handles known codes, unknown codes, and prototype keys
+  assert.ok(mapOAuthErrorCodeToMessage('access_denied').includes('cancelled'));
+  assert.ok(mapOAuthErrorCodeToMessage('nonce_mismatch').includes('binding cookie'));
+  assert.ok(mapOAuthErrorCodeToMessage('token_exchange_failed').includes('redirect URI'));
+  assert.strictEqual(
+    mapOAuthErrorCodeToMessage('untrusted_raw_error<script>'),
+    'Google authorization could not be completed safely. Please try again.'
+  );
+  assert.strictEqual(
+    mapOAuthErrorCodeToMessage('toString'),
+    'Google authorization could not be completed safely. Please try again.'
+  );
+  assert.strictEqual(
+    mapOAuthErrorCodeToMessage('constructor'),
+    'Google authorization could not be completed safely. Please try again.'
+  );
   passed++;
 
   console.log(`PASS | YOUTUBE_OAUTH_UNIT_SUITE | ${passed}/${passed} checks passed`);

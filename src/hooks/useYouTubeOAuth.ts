@@ -38,6 +38,45 @@ export interface OAuthStatusPayload {
 export type OAuthPlatformKey = 'youtube' | 'instagram';
 export type OAuthFeedbackTone = 'info' | 'success' | 'error';
 
+const OAUTH_ERROR_MESSAGES: Record<string, string> = {
+  access_denied:
+    'Google authorization was cancelled. You can continue using Public Analytics without connecting.',
+  state_replayed_or_expired:
+    'This authorization request expired or was already used. Please click Connect YouTube to try again.',
+  invalid_state:
+    'Authorization state check failed. Please restart the connection from the dashboard.',
+  nonce_mismatch:
+    'Your browser did not return the authorization binding cookie. Ensure cookies are enabled for this site and try again.',
+  session_mismatch:
+    'Your active session changed during authorization. Please restart the connection from this tab.',
+  token_exchange_failed:
+    'Google rejected the authorization code exchange. Please try again, and if this persists verify your Google OAuth credentials and redirect URI.',
+  missing_required_scope:
+    'Required read-only YouTube channel permission was not granted. Please try again and allow read-only YouTube access.',
+  channel_not_found:
+    'No YouTube channel was found on the selected Google account.',
+  permission_denied:
+    'Google denied read-only access to the YouTube API for this account or project.',
+  quota_exceeded:
+    'YouTube API quota limit was reached. Please wait and try again later.',
+  not_configured:
+    'Google OAuth is not configured on this server yet.',
+  server_unavailable:
+    'Unable to store your connection securely right now. Please try again shortly.',
+  invalid_callback:
+    'Invalid authorization callback parameters. Please restart the connection.',
+  provider_error:
+    'Google could not complete authorization. Please try again.',
+  auth_failed:
+    'Unable to complete YouTube authorization right now. Please try again.',
+};
+
+export function mapOAuthErrorCodeToMessage(errorCode: string): string {
+  return Object.prototype.hasOwnProperty.call(OAUTH_ERROR_MESSAGES, errorCode)
+    ? OAUTH_ERROR_MESSAGES[errorCode]
+    : 'Google authorization could not be completed safely. Please try again.';
+}
+
 export function useYouTubeOAuth() {
   const [status, setStatus] = useState<OAuthStatusPayload | null>(null);
   const [loading, setLoading] = useState(true);
@@ -100,11 +139,7 @@ export function useYouTubeOAuth() {
       window.history.replaceState({}, '', `${window.location.pathname}${next ? `?${next}` : ''}`);
     } else if (oauthError) {
       setFeedbackTone('error');
-      setFeedback(
-        oauthError === 'access_denied'
-          ? 'Google authorization was cancelled. You can continue using Public Analytics without connecting.'
-          : 'Google authorization could not be completed safely. Please try again.'
-      );
+      setFeedback(mapOAuthErrorCodeToMessage(oauthError));
       params.delete('oauth_error');
       const next = params.toString();
       window.history.replaceState({}, '', `${window.location.pathname}${next ? `?${next}` : ''}`);
