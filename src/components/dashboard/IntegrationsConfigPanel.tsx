@@ -10,6 +10,7 @@ import {
   Youtube,
 } from 'lucide-react';
 import type { OAuthStatusPayload } from '../../hooks/useYouTubeOAuth';
+import { InstagramSetupGuide } from './InstagramSetupGuide';
 
 type DiagnosticStatus =
   | 'configured'
@@ -304,6 +305,11 @@ export function IntegrationsConfigPanel({ oauthStatus }: IntegrationsConfigPanel
               ))
             )}
           </div>
+
+          <InstagramSetupGuide
+            configured={Boolean(publicCaps?.integrations.instagramOAuth.configured || oauthStatus?.platforms.instagram.configured)}
+            connected={Boolean(oauthStatus?.platforms.instagram.connected)}
+          />
         </div>
       ) : loading && !diag ? (
         <p className="p-6 text-xs text-slate-500 dark:text-slate-400">
@@ -343,6 +349,13 @@ export function IntegrationsConfigPanel({ oauthStatus }: IntegrationsConfigPanel
               overallStatus={diag.instagram.overallStatus}
               items={diag.instagram.items}
             />
+
+            {!diag.instagram.connected && (
+              <InstagramSetupGuide
+                configured={diag.instagram.overallStatus !== 'missing' && diag.instagram.overallStatus !== 'error'}
+                connected={diag.instagram.connected}
+              />
+            )}
 
             <DiagnosticSectionCard
               icon={<Server className="w-4 h-4 text-blue-700 dark:text-blue-400" aria-hidden="true" />}

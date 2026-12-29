@@ -1,0 +1,228 @@
+import { useMemo, useState } from 'react';
+import { Check, Copy, ExternalLink, Instagram } from 'lucide-react';
+
+interface InstagramSetupGuideProps {
+  configured: boolean;
+  connected: boolean;
+  compact?: boolean;
+}
+
+const REQUIRED_ENV_VARS = [
+  { name: 'META_APP_ID', required: true, purpose: 'Meta App ID from developers.facebook.com' },
+  { name: 'META_APP_SECRET', required: true, purpose: 'Meta App Secret (server-side only)' },
+  {
+    name: 'META_REDIRECT_URI',
+    required: false,
+    purpose: 'Optional override (defaults to APP_URL + /auth/callback/instagram)',
+  },
+];
+
+const REQUIRED_PERMISSIONS = [
+  { scope: 'instagram_basic', description: 'Read basic profile metadata and media list' },
+  {
+    scope: 'instagram_manage_insights',
+    description: 'Read daily reach, views, saves, and media insights',
+  },
+  {
+    scope: 'pages_show_list',
+    description: 'Locate the Facebook Page linked to your Instagram Professional account',
+  },
+];
+
+const PRODUCTION_REDIRECT_URI = 'https://creatorpulse-nywf.onrender.com/auth/callback/instagram';
+
+export function InstagramSetupGuide({
+  configured,
+  connected,
+  compact = false,
+}: InstagramSetupGuideProps) {
+  const [copied, setCopied] = useState(false);
+
+  const redirectUri = useMemo(() => {
+    if (typeof window === 'undefined' || !window.location?.origin) {
+      return PRODUCTION_REDIRECT_URI;
+    }
+    return `${window.location.origin}/auth/callback/instagram`;
+  }, []);
+
+  const isLocalOrigin =
+    redirectUri !== PRODUCTION_REDIRECT_URI && /^http:\/\/(localhost|127\.0\.0\.1)/i.test(redirectUri);
+
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard.writeText(PRODUCTION_REDIRECT_URI);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 2000);
+    } catch {
+      // Clipboard API may be blocked in restricted iframes; text remains selectable.
+    }
+  };
+
+  return (
+    <section
+      aria-label="Instagram Integration Setup Guide"
+      className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#080D1A] overflow-hidden"
+    >
+      <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <Instagram className="w-4 h-4 text-fuchsia-700 dark:text-fuchsia-400 shrink-0" aria-hidden="true" />
+          <div className="min-w-0">
+            <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+              Instagram Integration Setup Guide
+            </h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Official Meta Graph API v21.0 · read-only · names only (no secret values displayed)
+            </p>
+          </div>
+        </div>
+        <div className="flex items-center gap-3 text-xs font-medium whitespace-nowrap">
+          <span
+            className={
+              configured
+                ? 'text-emerald-700 dark:text-emerald-400'
+                : 'text-amber-700 dark:text-amber-400'
+            }
+          >
+            {configured ? 'Configured' : 'Missing'}
+          </span>
+          <span className="text-slate-300 dark:text-slate-700" aria-hidden="true">
+            ·
+          </span>
+          <span
+            className={
+              connected
+                ? 'text-emerald-700 dark:text-emerald-400'
+                : 'text-slate-600 dark:text-slate-400'
+            }
+          >
+            {connected ? 'Connected' : 'Disconnected'}
+          </span>
+        </div>
+      </div>
+
+      <div className="p-5 space-y-5 text-xs">
+        {/* Step 1: Required environment variables */}
+        <div className="space-y-2">
+          <p className="font-semibold text-slate-900 dark:text-slate-100">
+            1. Add Render environment variables
+          </p>
+          <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0B1120] divide-y divide-slate-200/80 dark:divide-slate-800/80">
+            {REQUIRED_ENV_VARS.map((envVar) => (
+              <div
+                key={envVar.name}
+                className="px-4 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-1.5"
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  <code className="font-mono text-[11px] font-semibold text-slate-900 dark:text-slate-100">
+                    {envVar.name}
+                  </code>
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                    {envVar.required ? 'Required' : 'Optional'}
+                  </span>
+                </div>
+                <span className="text-slate-600 dark:text-slate-400 sm:text-right">
+                  {envVar.purpose}
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        {/* Step 2: Redirect URI */}
+        <div className="space-y-2">
+          <p className="font-semibold text-slate-900 dark:text-slate-100">
+            2. Register exact OAuth Redirect URI in Meta Developer Console
+          </p>
+          <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+            <code className="flex-1 px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B1120] font-mono text-[11px] text-slate-900 dark:text-slate-100 break-all select-all">
+              {isLocalOrigin ? PRODUCTION_REDIRECT_URI : redirectUri}
+            </code>
+            <button
+              type="button"
+              onClick={() => void handleCopy()}
+              className="inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0B1120] text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
+            >
+              {copied ? (
+                <>
+                  <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+                  Copied
+                </>
+              ) : (
+                <>
+                  <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                  Copy URI
+                </>
+              )}
+            </button>
+          </div>
+          {isLocalOrigin && (
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+              For local testing, also add <code className="font-mono">{redirectUri}</code> to Valid
+              OAuth Redirect URIs.
+            </p>
+          )}
+        </div>
+
+        {/* Step 3: Required read-only permissions */}
+        <div className="space-y-2">
+          <p className="font-semibold text-slate-900 dark:text-slate-100">
+            3. Request read-only Meta permissions
+          </p>
+          <ul className="space-y-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0B1120] px-4 py-3">
+            {REQUIRED_PERMISSIONS.map((perm) => (
+              <li
+                key={perm.scope}
+                className="flex flex-col sm:flex-row sm:items-baseline gap-1 sm:gap-2.5"
+              >
+                <code className="font-mono text-[11px] font-semibold text-fuchsia-700 dark:text-fuchsia-400 shrink-0">
+                  {perm.scope}
+                </code>
+                <span className="text-slate-600 dark:text-slate-400">{perm.description}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+
+        {!compact && (
+          <div className="space-y-2">
+            <p className="font-semibold text-slate-900 dark:text-slate-100">
+              4. Account eligibility &amp; activation steps
+            </p>
+            <ol className="list-decimal list-inside space-y-1 text-slate-600 dark:text-slate-400 leading-relaxed">
+              <li>
+                Create a Meta App in{' '}
+                <a
+                  href="https://developers.facebook.com/apps/"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-0.5 text-blue-700 dark:text-blue-400 hover:underline font-medium"
+                >
+                  Meta for Developers
+                  <ExternalLink className="w-3 h-3" aria-hidden="true" />
+                </a>{' '}
+                and add Facebook Login / Instagram Graph API.
+              </li>
+              <li>
+                Convert your Instagram profile to a <strong className="text-slate-800 dark:text-slate-200">Creator or Business</strong>{' '}
+                (Professional) account and link it to a Facebook Page you manage.
+              </li>
+              <li>
+                While the app is in Development Mode, add your account under App Roles → Testers;
+                request Meta App Review before enabling public multi-creator access.
+              </li>
+              <li>
+                Save <code className="font-mono">META_APP_ID</code> and{' '}
+                <code className="font-mono">META_APP_SECRET</code> in Render, redeploy, then click{' '}
+                <strong className="text-slate-800 dark:text-slate-200">Connect Instagram</strong>.
+              </li>
+            </ol>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400 pt-1">
+              CreatorPulse uses official Meta Graph APIs only — personal Instagram accounts are not
+              supported by Meta for insights, and no scraping or mock live data is used.
+            </p>
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}

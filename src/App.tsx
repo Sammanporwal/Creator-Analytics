@@ -17,6 +17,7 @@ import { DashboardReportsPage } from './pages/dashboard/DashboardReportsPage';
 import { DashboardSettingsPage } from './pages/dashboard/DashboardSettingsPage';
 import { DashboardVideoDetailPage } from './pages/dashboard/DashboardVideoDetailPage';
 import { DashboardVideosPage } from './pages/dashboard/DashboardVideosPage';
+import { DashboardYouTubeDailyPage } from './pages/dashboard/DashboardYouTubeDailyPage';
 import { DashboardYouTubePage } from './pages/dashboard/DashboardYouTubePage';
 import { AboutPage } from './pages/public/AboutPage';
 import { BlogPage } from './pages/public/BlogPage';
@@ -127,6 +128,14 @@ export default function App() {
             element={
               <DashboardLayout>
                 <DashboardYouTubePage />
+              </DashboardLayout>
+            }
+          />
+          <Route
+            path="/app/youtube/daily"
+            element={
+              <DashboardLayout>
+                <DashboardYouTubeDailyPage />
               </DashboardLayout>
             }
           />

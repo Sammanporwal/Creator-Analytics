@@ -2,9 +2,11 @@ import assert from 'assert';
 import {
   YOUTUBE_REALTIME_LIMITATION_NOTE,
   YouTubeApiError,
+  buildPreviousUtcDateRange,
   fetchAuthenticatedYouTubeChannel,
   fetchLatestYouTubeChannelSnapshot,
   fetchUploadsPlaylistVideoIds,
+  fetchYouTubeChannelAnalytics,
   fetchYouTubeVideosBatch,
   parseIso8601DurationSeconds,
   type LatestYouTubeChannelSnapshot,
@@ -77,6 +79,8 @@ function makeDailyReport(fetchedAt: string, views: number): YouTubeDailyAnalytic
   return {
     startDate: '2025-05-01',
     endDate: '2025-05-07',
+    earliestReturnedDate: '2025-05-01',
+    latestReturnedDate: '2025-05-01',
     requestedDays: 7,
     returnedDays: 1,
     missingDays: 6,
@@ -205,7 +209,7 @@ async function runTests() {
   const batchSizes: number[] = [];
   const videos = await fetchYouTubeVideosBatch('ya29.tok', sixtyIds, async (url) => {
     const u = new URL(String(url));
-    assert.strictEqual(u.searchParams.get('part'), 'statistics,snippet,contentDetails');
+    assert.strictEqual(u.searchParams.get('part'), 'statistics,snippet,contentDetails,status');
     const ids = (u.searchParams.get('id') || '').split(',').filter(Boolean);
     batchSizes.push(ids.length);
     return jsonResponse({
@@ -221,6 +225,7 @@ async function runTests() {
           },
         },
         contentDetails: { duration: 'PT4M30S' },
+        status: { privacyStatus: 'public' },
         statistics: {
           viewCount: '1234',
           likeCount: '56',
@@ -235,6 +240,7 @@ async function runTests() {
   assert.strictEqual(videos[0].publishedAt, '2025-05-10T00:00:00Z');
   assert.strictEqual(videos[0].commentCount, null, 'Missing commentCount must remain null');
   assert.strictEqual(videos[0].durationSeconds, 270);
+  assert.strictEqual(videos[0].privacyStatus, 'public');
   const insecureThumbVideo = videos.find((v) => v.publishedAt === '2025-05-01T00:00:00Z')!;
   assert.strictEqual(insecureThumbVideo.thumbnailUrl, null, 'Non-HTTPS thumbnails must be rejected');
   passed++;
@@ -450,6 +456,40 @@ async function runTests() {
   assert.strictEqual(dStale.cacheStatus, 'stale_fallback');
   assert.strictEqual(dStale.stale, true);
   assert.strictEqual(dStale.report.fetchedAt, d1.report.fetchedAt);
+  passed++;
+
+  // 10. buildPreviousUtcDateRange and earliest/latestReturnedDate from finalized daily report
+  const prev7 = buildPreviousUtcDateRange('2025-05-08', '2025-05-14');
+  assert.deepStrictEqual(prev7, { startDate: '2025-05-01', endDate: '2025-05-07' });
+
+  const prev28 = buildPreviousUtcDateRange('2025-05-01', '2025-05-28');
+  assert.deepStrictEqual(prev28, { startDate: '2025-04-03', endDate: '2025-04-30' });
+
+  const parsedDaily = await fetchYouTubeChannelAnalytics(
+    'ya29.tok',
+    { startDate: '2025-05-01', endDate: '2025-05-07' },
+    async () =>
+      jsonResponse({
+        columnHeaders: [
+          { name: 'day' },
+          { name: 'views' },
+          { name: 'estimatedMinutesWatched' },
+          { name: 'averageViewDuration' },
+          { name: 'likes' },
+          { name: 'comments' },
+          { name: 'subscribersGained' },
+          { name: 'subscribersLost' },
+        ],
+        rows: [
+          ['2025-05-04', 200, 300, 90, 15, 2, 5, 1],
+          ['2025-05-02', 120, 180, 90, 8, 1, 2, 0],
+        ],
+      })
+  );
+  assert.strictEqual(parsedDaily.earliestReturnedDate, '2025-05-02');
+  assert.strictEqual(parsedDaily.latestReturnedDate, '2025-05-04');
+  assert.strictEqual(parsedDaily.returnedDays, 2);
+  assert.strictEqual(parsedDaily.missingDays, 5);
   passed++;
 
   console.log(`PASS | YOUTUBE_HYBRID_UNIT_SUITE | ${passed}/${passed} checks passed`);

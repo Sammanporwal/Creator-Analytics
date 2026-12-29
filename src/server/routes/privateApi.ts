@@ -32,13 +32,14 @@ import { createRateLimiter } from '../security/rateLimit.js';
 import { allowMethods, clientLogKey } from '../security/requestGuard.js';
 import {
   YouTubeApiError,
+  buildPreviousUtcDateRange,
   buildUtcDateRange,
   fetchAuthenticatedYouTubeChannel,
   fetchLatestYouTubeChannelSnapshot,
   fetchYouTubeChannelAnalytics,
   validateAnalyticsDateRange,
 } from '../services/youtubeAnalyticsService.js';
-import { youtubeSnapshotCache } from '../services/youtubeSnapshotCache.js';
+import { LATEST_SNAPSHOT_TTL_MS, youtubeSnapshotCache } from '../services/youtubeSnapshotCache.js';
 import {
   YouTubeOAuthError,
   accountTokenAad,
@@ -1053,6 +1054,15 @@ privateApiRouter.all(
         ).catch(() => undefined);
       }
 
+      const retrievedAtMs = Date.parse(cached.snapshot.fetchedAt);
+      const cacheAgeSeconds = Number.isFinite(retrievedAtMs)
+        ? Math.max(0, Math.floor((Date.now() - retrievedAtMs) / 1000))
+        : 0;
+      const latestPublishedVideoAt = cached.snapshot.videos
+        .map((v) => v.publishedAt)
+        .filter((d): d is string => Boolean(d))
+        .sort((a, b) => b.localeCompare(a))[0] || null;
+
       res.json({
         ok: true,
         accessMode: 'connected',
@@ -1067,6 +1077,13 @@ privateApiRouter.all(
         previousFetchedAt: cached.previousFetchedAt,
         channelObservedChanges: cached.channelObservedChanges,
         refreshError: cached.refreshError,
+        latestPublishedVideoAt,
+        freshness: {
+          retrievedAt: cached.snapshot.fetchedAt,
+          cacheAgeSeconds,
+          isFresh: cached.cacheStatus === 'fresh' || (!cached.stale && cacheAgeSeconds < Math.floor(LATEST_SNAPSHOT_TTL_MS / 1000)),
+          ttlSeconds: Math.floor(LATEST_SNAPSHOT_TTL_MS / 1000),
+        },
         ...cached.snapshot,
       });
     } catch (err) {
@@ -1135,6 +1152,77 @@ privateApiRouter.all(
         ]);
       }
 
+      const includeComparison = req.query.compare === 'true' || req.query.compare === '1';
+      let previousPeriod: {
+        startDate: string;
+        endDate: string;
+        requestedDays: number;
+        returnedDays: number;
+        earliestReturnedDate: string | null;
+        latestReturnedDate: string | null;
+        stale: boolean;
+        fetchedAt: string;
+        totals: {
+          views: number;
+          estimatedMinutesWatched: number;
+          likes: number;
+          comments: number;
+          subscribersGained: number;
+          subscribersLost: number;
+        };
+      } | null = null;
+
+      if (includeComparison) {
+        const prevRange = buildPreviousUtcDateRange(range.startDate, range.endDate);
+        try {
+          const prevCached = await youtubeSnapshotCache.getOrFetchDaily(
+            {
+              sessionOwnerId: account.sessionOwnerId,
+              accountId: account.id,
+              startDate: prevRange.startDate,
+              endDate: prevRange.endDate,
+              forceRefresh: false,
+            },
+            () => fetchYouTubeChannelAnalytics(tokenResult.accessToken, prevRange)
+          );
+          const totals = prevCached.report.rows.reduce(
+            (acc, r) => ({
+              views: acc.views + r.views,
+              estimatedMinutesWatched: acc.estimatedMinutesWatched + r.estimatedMinutesWatched,
+              likes: acc.likes + r.likes,
+              comments: acc.comments + r.comments,
+              subscribersGained: acc.subscribersGained + r.subscribersGained,
+              subscribersLost: acc.subscribersLost + r.subscribersLost,
+            }),
+            {
+              views: 0,
+              estimatedMinutesWatched: 0,
+              likes: 0,
+              comments: 0,
+              subscribersGained: 0,
+              subscribersLost: 0,
+            }
+          );
+          previousPeriod = {
+            startDate: prevCached.report.startDate,
+            endDate: prevCached.report.endDate,
+            requestedDays: prevCached.report.requestedDays,
+            returnedDays: prevCached.report.returnedDays,
+            earliestReturnedDate: prevCached.report.earliestReturnedDate,
+            latestReturnedDate: prevCached.report.latestReturnedDate,
+            stale: prevCached.stale,
+            fetchedAt: prevCached.report.fetchedAt,
+            totals,
+          };
+        } catch (compareErr) {
+          logSecurityEvent('warn', 'youtube_api_error', {
+            endpoint: 'analytics_previous_period',
+            category: compareErr instanceof YouTubeApiError ? compareErr.code : 'comparison_unavailable',
+          });
+          previousPeriod = null;
+        }
+      }
+
       res.json({
         ok: true,
         accessMode: 'connected',
@@ -1146,6 +1234,7 @@ privateApiRouter.all(
         retryAfterSeconds: cached.retryAfterSeconds,
         expiresAt: cached.expiresAt,
         refreshError: cached.refreshError,
+        previousPeriod,
         ...cached.report,
       });
     } catch (err) {

@@ -118,6 +118,8 @@ export const YOUTUBE_REPORTING_DELAY_NOTE =
 export interface YouTubeDailyAnalyticsReport {
   startDate: string;
   endDate: string;
+  earliestReturnedDate: string | null;
+  latestReturnedDate: string | null;
   requestedDays: number;
   returnedDays: number;
   missingDays: number;
@@ -126,6 +128,26 @@ export interface YouTubeDailyAnalyticsReport {
   fetchedAt: string;
   metricsAvailable: boolean;
   rows: YouTubeDailyAnalyticsRow[];
+}
+
+/**
+ * Returns the equal-length UTC date window immediately preceding `[startDate, endDate]`.
+ * Example: `2026-04-08..2026-04-14` (7 days) -> `2026-04-01..2026-04-07` (7 days).
+ */
+export function buildPreviousUtcDateRange(
+  startDate: string,
+  endDate: string
+): { startDate: string; endDate: string } {
+  const dayMs = 24 * 60 * 60 * 1000;
+  const startMs = Date.parse(`${startDate}T00:00:00Z`);
+  const endMs = Date.parse(`${endDate}T00:00:00Z`);
+  const lengthDays = Math.max(1, Math.floor((endMs - startMs) / dayMs) + 1);
+  const prevEndMs = startMs - dayMs;
+  const prevStartMs = prevEndMs - (lengthDays - 1) * dayMs;
+  return {
+    startDate: new Date(prevStartMs).toISOString().slice(0, 10),
+    endDate: new Date(prevEndMs).toISOString().slice(0, 10),
+  };
 }
 
 export function buildUtcDateRange(
@@ -596,7 +618,7 @@ export async function fetchYouTubeVideosBatch(
   for (let offset = 0; offset < uniqueIds.length; offset += YOUTUBE_VIDEO_BATCH_SIZE) {
     const chunk = uniqueIds.slice(offset, offset + YOUTUBE_VIDEO_BATCH_SIZE);
     const url = new URL(YOUTUBE_VIDEOS_ENDPOINT);
-    url.searchParams.set('part', 'statistics,snippet,contentDetails');
+    url.searchParams.set('part', 'statistics,snippet,contentDetails,status');
     url.searchParams.set('id', chunk.join(','));
 
     let result: { ok: boolean; status: number; data: unknown };
@@ -867,9 +889,14 @@ export async function fetchYouTubeChannelAnalytics(
   const returnedDays = rows.length;
   const missingDays = Math.max(0, requestedDays - returnedDays);
 
+  const earliestReturnedDate = rows.length > 0 ? rows[0].date : null;
+  const latestReturnedDate = rows.length > 0 ? rows[rows.length - 1].date : null;
+
   return {
     startDate: range.startDate,
     endDate: range.endDate,
+    earliestReturnedDate,
+    latestReturnedDate,
     requestedDays,
     returnedDays,
     missingDays,

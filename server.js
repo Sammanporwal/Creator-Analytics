@@ -2240,6 +2240,18 @@ var YouTubeApiError = class extends Error {
 var YOUTUBE_REALTIME_LIMITATION_NOTE = "YouTube Studio's 60-minute and 48-hour realtime reports are not available via official public APIs. Data API v3 counters below represent latest cumulative lifetime totals, and any delta shown is strictly an observed change between two fetched snapshots.";
 var YOUTUBE_REPORTING_TIMEZONE = "America/Los_Angeles";
 var YOUTUBE_REPORTING_DELAY_NOTE = "YouTube Analytics reports daily metrics in Pacific Time (PT). Recent dates are commonly delayed 24\u201372 hours, and days with no finalized activity may be omitted by Google.";
+function buildPreviousUtcDateRange(startDate, endDate) {
+  const dayMs = 24 * 60 * 60 * 1e3;
+  const startMs = Date.parse(`${startDate}T00:00:00Z`);
+  const endMs = Date.parse(`${endDate}T00:00:00Z`);
+  const lengthDays = Math.max(1, Math.floor((endMs - startMs) / dayMs) + 1);
+  const prevEndMs = startMs - dayMs;
+  const prevStartMs = prevEndMs - (lengthDays - 1) * dayMs;
+  return {
+    startDate: new Date(prevStartMs).toISOString().slice(0, 10),
+    endDate: new Date(prevEndMs).toISOString().slice(0, 10)
+  };
+}
 function buildUtcDateRange(days, referenceDate = /* @__PURE__ */ new Date()) {
   const clampedDays = Math.max(1, Math.min(MAX_DATE_RANGE_DAYS, Math.trunc(days)));
   const end = new Date(
@@ -2581,7 +2593,7 @@ async function fetchYouTubeVideosBatch(accessToken, videoIds, fetchFn = fetch) {
   for (let offset = 0; offset < uniqueIds.length; offset += YOUTUBE_VIDEO_BATCH_SIZE) {
     const chunk = uniqueIds.slice(offset, offset + YOUTUBE_VIDEO_BATCH_SIZE);
     const url = new URL(YOUTUBE_VIDEOS_ENDPOINT);
-    url.searchParams.set("part", "statistics,snippet,contentDetails");
+    url.searchParams.set("part", "statistics,snippet,contentDetails,status");
     url.searchParams.set("id", chunk.join(","));
     let result;
     try {
@@ -2789,9 +2801,13 @@ async function fetchYouTubeChannelAnalytics(accessToken, params, fetchFn = fetch
   const requestedDays = Math.max(1, Math.floor((endMs - startMs) / (24 * 60 * 60 * 1e3)) + 1);
   const returnedDays = rows.length;
   const missingDays = Math.max(0, requestedDays - returnedDays);
+  const earliestReturnedDate = rows.length > 0 ? rows[0].date : null;
+  const latestReturnedDate = rows.length > 0 ? rows[rows.length - 1].date : null;
   return {
     startDate: range.startDate,
     endDate: range.endDate,
+    earliestReturnedDate,
+    latestReturnedDate,
     requestedDays,
     returnedDays,
     missingDays,
@@ -5427,6 +5443,9 @@ privateApiRouter.all(
           }
         ).catch(() => void 0);
       }
+      const retrievedAtMs = Date.parse(cached2.snapshot.fetchedAt);
+      const cacheAgeSeconds = Number.isFinite(retrievedAtMs) ? Math.max(0, Math.floor((Date.now() - retrievedAtMs) / 1e3)) : 0;
+      const latestPublishedVideoAt = cached2.snapshot.videos.map((v) => v.publishedAt).filter((d) => Boolean(d)).sort((a, b) => b.localeCompare(a))[0] || null;
       res.json({
         ok: true,
         accessMode: "connected",
@@ -5441,6 +5460,13 @@ privateApiRouter.all(
         previousFetchedAt: cached2.previousFetchedAt,
         channelObservedChanges: cached2.channelObservedChanges,
         refreshError: cached2.refreshError,
+        latestPublishedVideoAt,
+        freshness: {
+          retrievedAt: cached2.snapshot.fetchedAt,
+          cacheAgeSeconds,
+          isFresh: cached2.cacheStatus === "fresh" || !cached2.stale && cacheAgeSeconds < Math.floor(LATEST_SNAPSHOT_TTL_MS / 1e3),
+          ttlSeconds: Math.floor(LATEST_SNAPSHOT_TTL_MS / 1e3)
+        },
         ...cached2.snapshot
       });
     } catch (err) {
@@ -5497,6 +5523,58 @@ privateApiRouter.all(
           })
         ]);
       }
+      const includeComparison = req.query.compare === "true" || req.query.compare === "1";
+      let previousPeriod = null;
+      if (includeComparison) {
+        const prevRange = buildPreviousUtcDateRange(range.startDate, range.endDate);
+        try {
+          const prevCached = await youtubeSnapshotCache.getOrFetchDaily(
+            {
+              sessionOwnerId: account.sessionOwnerId,
+              accountId: account.id,
+              startDate: prevRange.startDate,
+              endDate: prevRange.endDate,
+              forceRefresh: false
+            },
+            () => fetchYouTubeChannelAnalytics(tokenResult.accessToken, prevRange)
+          );
+          const totals = prevCached.report.rows.reduce(
+            (acc, r) => ({
+              views: acc.views + r.views,
+              estimatedMinutesWatched: acc.estimatedMinutesWatched + r.estimatedMinutesWatched,
+              likes: acc.likes + r.likes,
+              comments: acc.comments + r.comments,
+              subscribersGained: acc.subscribersGained + r.subscribersGained,
+              subscribersLost: acc.subscribersLost + r.subscribersLost
+            }),
+            {
+              views: 0,
+              estimatedMinutesWatched: 0,
+              likes: 0,
+              comments: 0,
+              subscribersGained: 0,
+              subscribersLost: 0
+            }
+          );
+          previousPeriod = {
+            startDate: prevCached.report.startDate,
+            endDate: prevCached.report.endDate,
+            requestedDays: prevCached.report.requestedDays,
+            returnedDays: prevCached.report.returnedDays,
+            earliestReturnedDate: prevCached.report.earliestReturnedDate,
+            latestReturnedDate: prevCached.report.latestReturnedDate,
+            stale: prevCached.stale,
+            fetchedAt: prevCached.report.fetchedAt,
+            totals
+          };
+        } catch (compareErr) {
+          logSecurityEvent("warn", "youtube_api_error", {
+            endpoint: "analytics_previous_period",
+            category: compareErr instanceof YouTubeApiError ? compareErr.code : "comparison_unavailable"
+          });
+          previousPeriod = null;
+        }
+      }
       res.json({
         ok: true,
         accessMode: "connected",
@@ -5508,6 +5586,7 @@ privateApiRouter.all(
         retryAfterSeconds: cached2.retryAfterSeconds,
         expiresAt: cached2.expiresAt,
         refreshError: cached2.refreshError,
+        previousPeriod,
         ...cached2.report
       });
     } catch (err) {

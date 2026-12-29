@@ -1,15 +1,35 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
 import {
   AlertCircle,
+  ArrowRight,
   Clock,
   ExternalLink,
+  Eye,
   Info,
   RefreshCw,
   Unplug,
+  Users,
+  Video,
   Youtube,
 } from 'lucide-react';
 import { MultiSeriesAreaChart, MultiSeriesBarChart } from '../charts/AnalyticsCharts';
+import {
+  ChartCardSkeleton,
+  KpiGridSkeleton,
+  TableCardSkeleton,
+} from './DashboardSkeletons';
 import { KpiCard } from './KpiCard';
+import {
+  type DailyPeriodTotals,
+  computeLikeCommentRatio,
+  computePeriodComparison,
+  computeTopVideos,
+  formatPctDelta,
+  shortenVideoLabel,
+  sliceLatestDailyPreview,
+  sumDailyTotals,
+} from '../../utils/youtubeAnalyticsHelpers';
 
 type CacheStatus = 'fresh' | 'cache_hit' | 'stale_fallback' | 'throttled';
 
@@ -53,6 +73,8 @@ interface LatestMeta {
   fetchedAt: string | null;
   expiresAt: string | null;
   previousFetchedAt: string | null;
+  latestPublishedVideoAt: string | null;
+  cacheAgeSeconds: number | null;
   cacheStatus: CacheStatus;
   stale: boolean;
   throttled: boolean;
@@ -80,7 +102,21 @@ interface DailyAnalyticsRow {
   subscribersLost: number;
 }
 
+interface PreviousPeriodSummary {
+  startDate: string;
+  endDate: string;
+  requestedDays: number;
+  returnedDays: number;
+  earliestReturnedDate: string | null;
+  latestReturnedDate: string | null;
+  stale: boolean;
+  fetchedAt: string;
+  totals: DailyPeriodTotals;
+}
+
 interface DailyReportMeta {
+  earliestReturnedDate: string | null;
+  latestReturnedDate: string | null;
   requestedDays: number;
   returnedDays: number;
   missingDays: number;
@@ -90,6 +126,7 @@ interface DailyReportMeta {
   cacheStatus: CacheStatus;
   stale: boolean;
   refreshError: { code: string; message: string } | null;
+  previousPeriod: PreviousPeriodSummary | null;
 }
 
 interface LiveYouTubeAnalyticsPanelProps {
@@ -147,32 +184,37 @@ function formatSignedDelta(delta: number | null | undefined): string | null {
   return `${delta >= 0 ? '+' : ''}${delta.toLocaleString()}`;
 }
 
-function cacheBadge(status: CacheStatus, stale: boolean): { label: string; className: string } {
+function formatCacheAge(seconds: number | null | undefined): string {
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds < 0) return 'just now';
+  if (seconds < 60) return `${seconds}s ago`;
+  const mins = Math.floor(seconds / 60);
+  if (mins < 60) return `${mins}m ago`;
+  const hrs = Math.floor(mins / 60);
+  return `${hrs}h ago`;
+}
+
+function cacheStatusLabel(status: CacheStatus, stale: boolean): { label: string; className: string } {
   if (stale || status === 'stale_fallback') {
     return {
-      label: 'Stale (cached fallback)',
-      className:
-        'border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/30 text-amber-900 dark:text-amber-200',
+      label: 'Stale fallback',
+      className: 'text-amber-700 dark:text-amber-400',
     };
   }
   if (status === 'throttled') {
     return {
-      label: 'Cached (cooldown active)',
-      className:
-        'border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800/70 text-slate-700 dark:text-slate-300',
+      label: 'Cooldown active',
+      className: 'text-slate-600 dark:text-slate-400',
     };
   }
   if (status === 'cache_hit') {
     return {
       label: 'Cached',
-      className:
-        'border-blue-200 dark:border-blue-900/60 bg-blue-50 dark:bg-blue-950/30 text-blue-800 dark:text-blue-200',
+      className: 'text-blue-700 dark:text-blue-400',
     };
   }
   return {
     label: 'Fresh',
-    className:
-      'border-emerald-200 dark:border-emerald-900/60 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-300',
+    className: 'text-emerald-700 dark:text-emerald-400',
   };
 }
 
@@ -230,6 +272,13 @@ export function LiveYouTubeAnalyticsPanel({
         fetchedAt?: string;
         expiresAt?: string;
         previousFetchedAt?: string | null;
+        latestPublishedVideoAt?: string | null;
+        freshness?: {
+          retrievedAt: string;
+          cacheAgeSeconds: number;
+          isFresh: boolean;
+          ttlSeconds: number;
+        };
         cacheStatus?: CacheStatus;
         stale?: boolean;
         throttled?: boolean;
@@ -257,13 +306,26 @@ export function LiveYouTubeAnalyticsPanel({
 
       hasLoadedLatestRef.current = true;
       setChannel(data.channel);
-      setVideos(Array.isArray(data.videos) ? data.videos : []);
+      const videoList = Array.isArray(data.videos) ? data.videos : [];
+      setVideos(videoList);
       const hasAnalyticsScope = data.analyticsPermissionGranted !== false;
       setAnalyticsPermissionGranted(hasAnalyticsScope);
+      const newestPublished =
+        data.latestPublishedVideoAt ??
+        videoList
+          .map((v) => v.publishedAt)
+          .filter((d): d is string => Boolean(d))
+          .sort((a, b) => b.localeCompare(a))[0] ??
+        null;
       setLatestMeta({
         fetchedAt: data.fetchedAt || null,
         expiresAt: data.expiresAt || null,
         previousFetchedAt: data.previousFetchedAt || null,
+        latestPublishedVideoAt: newestPublished,
+        cacheAgeSeconds:
+          typeof data.freshness?.cacheAgeSeconds === 'number'
+            ? data.freshness.cacheAgeSeconds
+            : null,
         cacheStatus: data.cacheStatus || 'fresh',
         stale: Boolean(data.stale),
         throttled: Boolean(data.throttled),
@@ -272,8 +334,8 @@ export function LiveYouTubeAnalyticsPanel({
         channelObservedChanges: data.channelObservedChanges || null,
         pagination: data.pagination || {
           requestedLimit: 25,
-          discoveredCount: Array.isArray(data.videos) ? data.videos.length : 0,
-          returnedCount: Array.isArray(data.videos) ? data.videos.length : 0,
+          discoveredCount: videoList.length,
+          returnedCount: videoList.length,
           pagesFetched: 1,
           hasMore: false,
         },
@@ -322,6 +384,7 @@ export function LiveYouTubeAnalyticsPanel({
       const query = new URLSearchParams({
         startDate: range.startDate,
         endDate: range.endDate,
+        compare: 'true',
       });
       if (forceRefresh) query.set('refresh', 'true');
 
@@ -335,6 +398,8 @@ export function LiveYouTubeAnalyticsPanel({
         ok: boolean;
         metricsAvailable?: boolean;
         rows?: DailyAnalyticsRow[];
+        earliestReturnedDate?: string | null;
+        latestReturnedDate?: string | null;
         requestedDays?: number;
         returnedDays?: number;
         missingDays?: number;
@@ -344,6 +409,7 @@ export function LiveYouTubeAnalyticsPanel({
         cacheStatus?: CacheStatus;
         stale?: boolean;
         refreshError?: { code: string; message: string } | null;
+        previousPeriod?: PreviousPeriodSummary | null;
         error?: string;
         errorCode?: string;
       };
@@ -367,6 +433,11 @@ export function LiveYouTubeAnalyticsPanel({
       setRows(validRows);
       setMetricsAvailable(Boolean(repData.metricsAvailable) && validRows.length > 0);
       setReportMeta({
+        earliestReturnedDate:
+          repData.earliestReturnedDate ?? (validRows.length > 0 ? validRows[0].date : null),
+        latestReturnedDate:
+          repData.latestReturnedDate ??
+          (validRows.length > 0 ? validRows[validRows.length - 1].date : null),
         requestedDays: typeof repData.requestedDays === 'number' ? repData.requestedDays : days,
         returnedDays:
           typeof repData.returnedDays === 'number' ? repData.returnedDays : validRows.length,
@@ -382,6 +453,7 @@ export function LiveYouTubeAnalyticsPanel({
         cacheStatus: repData.cacheStatus || 'fresh',
         stale: Boolean(repData.stale),
         refreshError: repData.refreshError || null,
+        previousPeriod: repData.previousPeriod ?? null,
       });
     } catch {
       if (reqId !== dailyReqIdRef.current) return;
@@ -435,18 +507,35 @@ export function LiveYouTubeAnalyticsPanel({
   }, [fetchLatestSnapshot, fetchDailyReport, rangeDays]);
 
   const totals = useMemo(() => {
-    return rows.reduce(
-      (acc, r) => ({
-        views: acc.views + r.views,
-        watchMinutes: acc.watchMinutes + r.estimatedMinutesWatched,
-        likes: acc.likes + r.likes,
-        comments: acc.comments + r.comments,
-        subsGained: acc.subsGained + r.subscribersGained,
-        subsLost: acc.subsLost + r.subscribersLost,
-      }),
-      { views: 0, watchMinutes: 0, likes: 0, comments: 0, subsGained: 0, subsLost: 0 }
-    );
+    const summed = sumDailyTotals(rows);
+    return {
+      views: summed.views,
+      watchMinutes: summed.estimatedMinutesWatched,
+      likes: summed.likes,
+      comments: summed.comments,
+      subsGained: summed.subscribersGained,
+      subsLost: summed.subscribersLost,
+      raw: summed,
+    };
   }, [rows]);
+
+  const periodComparison = useMemo(() => {
+    if (!reportMeta?.previousPeriod || reportMeta.previousPeriod.returnedDays === 0) {
+      return null;
+    }
+    return computePeriodComparison(totals.raw, reportMeta.previousPeriod.totals);
+  }, [totals.raw, reportMeta?.previousPeriod]);
+
+  const topVideos = useMemo(() => computeTopVideos(videos, 5), [videos]);
+  const topVideosChartData = useMemo(
+    () =>
+      topVideos.map((v) => ({
+        label: shortenVideoLabel(v.title, 20),
+        views: v.viewCount ?? 0,
+        likes: v.likeCount ?? 0,
+      })),
+    [topVideos]
+  );
 
   const chartData = useMemo(
     () =>
@@ -460,10 +549,7 @@ export function LiveYouTubeAnalyticsPanel({
     [rows]
   );
 
-  const tableRows = useMemo(
-    () => [...rows].sort((a, b) => b.date.localeCompare(a.date)),
-    [rows]
-  );
+  const previewRows = useMemo(() => sliceLatestDailyPreview(rows, 5), [rows]);
 
   const busy = latestLoading || refreshing;
   const needsReconnect =
@@ -474,14 +560,25 @@ export function LiveYouTubeAnalyticsPanel({
 
   const latestFetchedLabel = formatTimestamp(latestMeta?.fetchedAt);
   const previousFetchedLabel = formatTimestamp(latestMeta?.previousFetchedAt);
+  const latestPublishedLabel = latestMeta?.latestPublishedVideoAt
+    ? latestMeta.latestPublishedVideoAt.slice(0, 10)
+    : null;
   const dailyFetchedLabel = formatTimestamp(reportMeta?.fetchedAt);
   const channelViewDeltaLabel = formatSignedDelta(latestMeta?.channelObservedChanges?.viewDelta);
   const hasObservedChanges = Boolean(
     latestMeta?.previousFetchedAt &&
       (channelViewDeltaLabel !== null || videos.some((v) => v.observedChanges !== null))
   );
-  const latestBadge = latestMeta ? cacheBadge(latestMeta.cacheStatus, latestMeta.stale) : null;
-  const dailyBadge = reportMeta ? cacheBadge(reportMeta.cacheStatus, reportMeta.stale) : null;
+  const latestStatus = latestMeta ? cacheStatusLabel(latestMeta.cacheStatus, latestMeta.stale) : null;
+  const dailyStatus = reportMeta ? cacheStatusLabel(reportMeta.cacheStatus, reportMeta.stale) : null;
+  const topVideoLeader = topVideos[0] ?? null;
+  const topVideoDerivedRatio = topVideoLeader
+    ? computeLikeCommentRatio(
+        topVideoLeader.likeCount,
+        topVideoLeader.commentCount,
+        topVideoLeader.viewCount
+      )
+    : null;
 
   return (
     <section
@@ -545,9 +642,10 @@ export function LiveYouTubeAnalyticsPanel({
 
       <div className="p-6 space-y-8">
         {latestLoading && !channel ? (
-          <p className="text-sm text-slate-500 dark:text-slate-400">
-            Loading latest channel statistics and recent videos from YouTube Data API v3...
-          </p>
+          <div className="space-y-6">
+            <KpiGridSkeleton count={4} />
+            <TableCardSkeleton rows={5} columns={5} />
+          </div>
         ) : channelError ? (
           <div
             role="alert"
@@ -579,79 +677,89 @@ export function LiveYouTubeAnalyticsPanel({
               </div>
             )}
 
-            {/* SECTION 1: Data Freshness Information */}
+            {/* SECTION 1: Data Freshness Information (3 distinct timestamps) */}
             <section
               aria-label="Data Freshness Information"
               className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#080D1A] p-4 sm:p-5 space-y-3"
             >
-              <div className="flex items-center gap-2">
-                <Clock className="w-4 h-4 text-blue-700 dark:text-blue-400" aria-hidden="true" />
-                <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
-                  Data Freshness Information
-                </h3>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Clock className="w-4 h-4 text-blue-600 dark:text-blue-400" aria-hidden="true" />
+                  <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+                    Data Freshness &amp; Sources
+                  </h3>
+                </div>
+                <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Live totals and finalized daily reports update on different schedules
+                </span>
               </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
-                <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0B1120] p-3.5 space-y-1.5">
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+                <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0B1120] p-3.5 space-y-1">
                   <div className="flex items-center justify-between gap-2">
                     <span className="font-semibold text-slate-900 dark:text-slate-100">
-                      Latest cumulative counters
+                      Data API v3 retrieval
                     </span>
-                    {latestBadge && (
-                      <span
-                        className={`px-2 py-0.5 rounded border text-[11px] font-medium whitespace-nowrap ${latestBadge.className}`}
-                      >
-                        {latestBadge.label}
+                    {latestStatus && (
+                      <span className={`text-[11px] font-medium ${latestStatus.className}`}>
+                        {latestStatus.label}
                       </span>
                     )}
                   </div>
-                  <p className="text-slate-600 dark:text-slate-400">
-                    Source: YouTube Data API v3 (`channels.list`, `playlistItems.list`, batched `videos.list`)
-                  </p>
-                  <p className="text-slate-700 dark:text-slate-300">
-                    Last fetched:{' '}
-                    <span className="font-mono font-medium">
-                      {latestFetchedLabel || 'Unavailable'}
-                    </span>
-                  </p>
-                  {previousFetchedLabel && (
-                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                      Observed deltas compare against previous snapshot at {previousFetchedLabel}.
-                    </p>
-                  )}
-                </div>
-
-                <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0B1120] p-3.5 space-y-1.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-semibold text-slate-900 dark:text-slate-100">
-                      Finalized historical analytics
-                    </span>
-                    {dailyBadge && (
-                      <span
-                        className={`px-2 py-0.5 rounded border text-[11px] font-medium whitespace-nowrap ${dailyBadge.className}`}
-                      >
-                        {dailyBadge.label}
-                      </span>
-                    )}
-                  </div>
-                  <p className="text-slate-600 dark:text-slate-400">
-                    Source: YouTube Analytics API (`dimensions=day`, {reportMeta?.reportingTimezone || 'America/Los_Angeles'})
-                  </p>
-                  <p className="text-slate-700 dark:text-slate-300">
-                    Last fetched:{' '}
-                    <span className="font-mono font-medium">
-                      {dailyLoading ? 'Loading...' : dailyFetchedLabel || 'Unavailable'}
-                    </span>
+                  <p className="font-mono tabular-nums text-slate-800 dark:text-slate-200">
+                    {latestFetchedLabel || 'Unavailable'}
                   </p>
                   <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                    Typically delayed 24–72 hours; days with no finalized data are omitted by Google.
+                    Cumulative lifetime totals · fetched{' '}
+                    {formatCacheAge(latestMeta?.cacheAgeSeconds)}
+                  </p>
+                </div>
+
+                <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0B1120] p-3.5 space-y-1">
+                  <span className="font-semibold text-slate-900 dark:text-slate-100 block">
+                    Newest uploaded video
+                  </span>
+                  <p className="font-mono tabular-nums text-slate-800 dark:text-slate-200">
+                    {latestPublishedLabel || 'No videos returned'}
+                  </p>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Publication date · uploads playlist
+                  </p>
+                </div>
+
+                <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0B1120] p-3.5 space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-slate-900 dark:text-slate-100">
+                      Latest finalized daily row
+                    </span>
+                    {dailyStatus && (
+                      <span className={`text-[11px] font-medium ${dailyStatus.className}`}>
+                        {dailyStatus.label}
+                      </span>
+                    )}
+                  </div>
+                  <p className="font-mono tabular-nums text-slate-800 dark:text-slate-200">
+                    {dailyLoading
+                      ? 'Loading...'
+                      : reportMeta?.latestReturnedDate || 'No finalized rows'}
+                  </p>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Analytics API ({reportMeta?.reportingTimezone || 'PT'}) · lags 24–72h
                   </p>
                 </div>
               </div>
 
-              <div className="flex items-start gap-2 pt-1 text-[11px] text-slate-600 dark:text-slate-400 leading-relaxed">
+              <div className="flex items-start gap-2 pt-0.5 text-[11px] text-slate-600 dark:text-slate-400 leading-relaxed">
                 <Info className="w-3.5 h-3.5 shrink-0 mt-0.5 text-slate-500" aria-hidden="true" />
-                <span>{latestMeta?.realtimeLimitationNote || DEFAULT_REALTIME_NOTE}</span>
+                <span>
+                  {latestMeta?.realtimeLimitationNote || DEFAULT_REALTIME_NOTE}
+                  {previousFetchedLabel
+                    ? ` Observed changes compare against snapshot from ${previousFetchedLabel}.`
+                    : ''}
+                  {dailyFetchedLabel
+                    ? ` Daily report last retrieved ${dailyFetchedLabel}.`
+                    : ''}
+                </span>
               </div>
             </section>
 
@@ -672,11 +780,14 @@ export function LiveYouTubeAnalyticsPanel({
                 <KpiCard
                   label="Lifetime channel views"
                   value={formatOptionalCount(channel.statistics.viewCount)}
-                  meta={
-                    channelViewDeltaLabel !== null
-                      ? `Observed counter change: ${channelViewDeltaLabel}`
-                      : 'Cumulative · Data API v3'
+                  delta={channelViewDeltaLabel ? `${channelViewDeltaLabel} obs.` : null}
+                  deltaTone={
+                    (latestMeta?.channelObservedChanges?.viewDelta ?? 0) > 0
+                      ? 'positive'
+                      : 'neutral'
                   }
+                  icon={<Eye className="w-4 h-4" aria-hidden="true" />}
+                  meta="Cumulative · Data API v3"
                 />
                 <KpiCard
                   label="Subscribers"
@@ -685,6 +796,7 @@ export function LiveYouTubeAnalyticsPanel({
                       ? 'Hidden'
                       : formatOptionalCount(channel.statistics.subscriberCount)
                   }
+                  icon={<Users className="w-4 h-4" aria-hidden="true" />}
                   meta={
                     channel.hiddenSubscriberCount
                       ? 'Hidden by channel owner'
@@ -694,11 +806,13 @@ export function LiveYouTubeAnalyticsPanel({
                 <KpiCard
                   label="Videos published"
                   value={formatOptionalCount(channel.statistics.videoCount)}
+                  icon={<Video className="w-4 h-4" aria-hidden="true" />}
                   meta="Cumulative · Data API v3"
                 />
                 <KpiCard
                   label="Recent videos loaded"
                   value={String(latestMeta?.pagination.returnedCount ?? videos.length)}
+                  icon={<Youtube className="w-4 h-4" aria-hidden="true" />}
                   meta={
                     latestMeta?.pagination.hasMore
                       ? `Latest ${latestMeta.pagination.requestedLimit} (more on channel)`
@@ -707,6 +821,103 @@ export function LiveYouTubeAnalyticsPanel({
                 />
               </div>
             </section>
+
+            {/* SECTION 2B: Top Performing Videos & Video-by-Video Comparison */}
+            {topVideos.length >= 2 && (
+              <section
+                aria-label="Top Performing Videos"
+                className="grid grid-cols-1 xl:grid-cols-3 gap-5"
+              >
+                <div className="xl:col-span-2 p-5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-[#080D1A] space-y-3">
+                  <div>
+                    <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+                      Top recent videos comparison
+                    </h3>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      Cumulative lifetime views across your top {topVideos.length} loaded uploads (Data API v3).
+                    </p>
+                  </div>
+                  <MultiSeriesBarChart
+                    data={topVideosChartData as unknown as Array<Record<string, unknown>>}
+                    xKey="label"
+                    series={[{ dataKey: 'views', label: 'Lifetime Views', color: '#dc2626' }]}
+                    height={230}
+                    ariaLabel="Top recent videos lifetime views comparison"
+                    tooltipSuffix=""
+                  />
+                </div>
+
+                {topVideoLeader && (
+                  <div className="p-5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0B1120] flex flex-col justify-between gap-4">
+                    <div className="space-y-3">
+                      <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                        Top upload in loaded batch
+                      </p>
+                      <div className="flex items-start gap-3">
+                        {topVideoLeader.thumbnailUrl ? (
+                          <img
+                            src={topVideoLeader.thumbnailUrl}
+                            alt={topVideoLeader.title}
+                            referrerPolicy="no-referrer"
+                            className="w-20 h-12 rounded-md object-cover border border-slate-200 dark:border-slate-700 shrink-0"
+                          />
+                        ) : (
+                          <div className="w-20 h-12 rounded-md bg-slate-100 dark:bg-slate-800 shrink-0" />
+                        )}
+                        <div className="min-w-0 space-y-1">
+                          <h4 className="text-sm font-semibold text-slate-900 dark:text-white line-clamp-2 leading-snug">
+                            {topVideoLeader.title}
+                          </h4>
+                          <p className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                            {topVideoLeader.publishedAt ? topVideoLeader.publishedAt.slice(0, 10) : '—'}
+                          </p>
+                        </div>
+                      </div>
+                      <div className="grid grid-cols-3 gap-2 pt-2 border-t border-slate-100 dark:border-slate-800 text-xs">
+                        <div>
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400">Views</p>
+                          <p className="font-mono font-semibold tabular-nums text-slate-900 dark:text-white">
+                            {formatOptionalCount(topVideoLeader.viewCount)}
+                          </p>
+                        </div>
+                        <div>
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400">Likes</p>
+                          <p className="font-mono font-semibold tabular-nums text-slate-900 dark:text-white">
+                            {formatOptionalCount(topVideoLeader.likeCount)}
+                          </p>
+                        </div>
+                        <div>
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400">Comments</p>
+                          <p className="font-mono font-semibold tabular-nums text-slate-900 dark:text-white">
+                            {formatOptionalCount(topVideoLeader.commentCount)}
+                          </p>
+                        </div>
+                      </div>
+                    </div>
+
+                    {topVideoDerivedRatio ? (
+                      <div className="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-0.5">
+                        <div className="flex items-baseline justify-between gap-2">
+                          <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                            Derived engagement ratio
+                          </span>
+                          <span className="font-mono text-sm font-semibold tabular-nums text-blue-700 dark:text-blue-400">
+                            {topVideoDerivedRatio.ratioPct.toFixed(2)}%
+                          </span>
+                        </div>
+                        <p className="text-[10px] leading-snug text-slate-500 dark:text-slate-400">
+                          {topVideoDerivedRatio.basisLabel} · {topVideoDerivedRatio.formula}
+                        </p>
+                      </div>
+                    ) : (
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400 pt-2 border-t border-slate-100 dark:border-slate-800">
+                        Derived engagement ratio unavailable because likes, comments, or views are missing.
+                      </p>
+                    )}
+                  </div>
+                )}
+              </section>
+            )}
 
             {/* SECTION 3: Latest Video Performance (Cumulative Data API v3) */}
             <section
@@ -849,8 +1060,12 @@ export function LiveYouTubeAnalyticsPanel({
               </div>
 
               {dailyLoading ? (
-                <div className="p-4 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#080D1A] text-xs text-slate-600 dark:text-slate-400">
-                  Fetching finalized {rangeDays}-day breakdown from YouTube Analytics API...
+                <div className="space-y-5">
+                  <KpiGridSkeleton count={4} />
+                  <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
+                    <ChartCardSkeleton heightClass="h-56" />
+                    <ChartCardSkeleton heightClass="h-56" />
+                  </div>
                 </div>
               ) : dailyError ? (
                 <div
@@ -915,21 +1130,73 @@ export function LiveYouTubeAnalyticsPanel({
                     <KpiCard
                       label={`Daily views total (${rangeDays}d)`}
                       value={totals.views.toLocaleString()}
+                      delta={
+                        periodComparison?.views.pctChange !== null &&
+                        periodComparison?.views.pctChange !== undefined
+                          ? `${formatPctDelta(periodComparison.views.pctChange)} vs prior`
+                          : null
+                      }
+                      deltaTone={
+                        (periodComparison?.views.pctChange ?? 0) > 0
+                          ? 'positive'
+                          : (periodComparison?.views.pctChange ?? 0) < 0
+                            ? 'negative'
+                            : 'neutral'
+                      }
                       meta="Finalized · Analytics API"
                     />
                     <KpiCard
                       label={`Watch time (${rangeDays}d)`}
                       value={`${Math.round(totals.watchMinutes / 60).toLocaleString()} hrs`}
+                      delta={
+                        periodComparison?.estimatedMinutesWatched.pctChange !== null &&
+                        periodComparison?.estimatedMinutesWatched.pctChange !== undefined
+                          ? `${formatPctDelta(periodComparison.estimatedMinutesWatched.pctChange)} vs prior`
+                          : null
+                      }
+                      deltaTone={
+                        (periodComparison?.estimatedMinutesWatched.pctChange ?? 0) > 0
+                          ? 'positive'
+                          : (periodComparison?.estimatedMinutesWatched.pctChange ?? 0) < 0
+                            ? 'negative'
+                            : 'neutral'
+                      }
                       meta="Finalized · Analytics API"
                     />
                     <KpiCard
-                      label={`Likes & comments (${rangeDays}d)`}
-                      value={`${totals.likes.toLocaleString()} / ${totals.comments.toLocaleString()}`}
-                      meta="Finalized · Analytics API"
+                      label={`Likes (${rangeDays}d)`}
+                      value={totals.likes.toLocaleString()}
+                      delta={
+                        periodComparison?.likes.pctChange !== null &&
+                        periodComparison?.likes.pctChange !== undefined
+                          ? `${formatPctDelta(periodComparison.likes.pctChange)} vs prior`
+                          : null
+                      }
+                      deltaTone={
+                        (periodComparison?.likes.pctChange ?? 0) > 0
+                          ? 'positive'
+                          : (periodComparison?.likes.pctChange ?? 0) < 0
+                            ? 'negative'
+                            : 'neutral'
+                      }
+                      meta={`${totals.comments.toLocaleString()} comments · Analytics API`}
                     />
                     <KpiCard
                       label={`Net subscribers (${rangeDays}d)`}
                       value={`${totals.subsGained - totals.subsLost >= 0 ? '+' : ''}${(totals.subsGained - totals.subsLost).toLocaleString()}`}
+                      delta={
+                        periodComparison?.netSubscribers.delta !== null &&
+                        periodComparison?.netSubscribers.delta !== undefined
+                          ? `${periodComparison.netSubscribers.delta >= 0 ? '+' : ''}${periodComparison.netSubscribers.delta.toLocaleString()} vs prior`
+                          : null
+                      }
+                      deltaTone={
+                        (periodComparison?.netSubscribers.delta ?? 0) > 0
+                          ? 'positive'
+                          : (periodComparison?.netSubscribers.delta ?? 0) < 0
+                            ? 'negative'
+                            : 'neutral'
+                      }
                       meta={`+${totals.subsGained.toLocaleString()} gained · -${totals.subsLost.toLocaleString()} lost`}
                     />
                   </div>
@@ -997,13 +1264,22 @@ export function LiveYouTubeAnalyticsPanel({
                   </div>
 
                   <div className="rounded-xl border border-slate-200 dark:border-slate-800 overflow-hidden">
-                    <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#080D1A]">
-                      <h4 className="text-sm font-semibold text-slate-900 dark:text-white">
-                        Daily breakdown records ({tableRows.length})
-                      </h4>
-                      <p className="text-xs text-slate-500 dark:text-slate-400">
-                        Exact per-day rows returned by YouTube Analytics API (newest first). Missing days are intentionally omitted.
-                      </p>
+                    <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#080D1A] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div>
+                        <h4 className="text-sm font-semibold text-slate-900 dark:text-white">
+                          Daily breakdown preview (latest {previewRows.length} of {rows.length})
+                        </h4>
+                        <p className="text-xs text-slate-500 dark:text-slate-400">
+                          Most recent finalized rows from YouTube Analytics API. Open the full table to sort and inspect every day.
+                        </p>
+                      </div>
+                      <Link
+                        to={`/app/youtube/daily?range=${rangeDays}`}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0B1120] text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap self-start sm:self-auto"
+                      >
+                        Show All
+                        <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
+                      </Link>
                     </div>
                     <div className="overflow-x-auto">
                       <table className="w-full text-left text-xs">
@@ -1021,7 +1297,7 @@ export function LiveYouTubeAnalyticsPanel({
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-200 dark:divide-slate-800 font-mono tabular-nums">
-                          {tableRows.map((row) => {
+                          {previewRows.map((row) => {
                             const net = row.subscribersGained - row.subscribersLost;
                             return (
                               <tr

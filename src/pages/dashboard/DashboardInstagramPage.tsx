@@ -8,6 +8,7 @@ import { KpiCard } from '../../components/dashboard/KpiCard';
 import { LiveInstagramAnalyticsPanel } from '../../components/dashboard/LiveInstagramAnalyticsPanel';
 import { MediaThumbnail } from '../../components/dashboard/MediaThumbnail';
 import { InstagramConnectBanner } from '../../components/dashboard/OptionalOAuthCard';
+import { InstagramSetupGuide } from '../../components/dashboard/InstagramSetupGuide';
 import { DemoPreviewNotice } from '../../components/ui/DemoPreviewNotice';
 import { useYouTubeOAuth } from '../../hooks/useYouTubeOAuth';
 import {
@@ -84,6 +85,10 @@ export function DashboardInstagramPage() {
                 : 'Sample figures are shown below for preview only. Meta Graph API credentials (META_APP_ID / META_APP_SECRET) are not configured on this server yet, and no scraping or fake live metrics are used.'
             }
           />
+
+          {!oauth.instagramConfigured && (
+            <InstagramSetupGuide configured={false} connected={false} compact />
+          )}
 
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
         <KpiCard
