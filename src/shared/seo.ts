@@ -89,14 +89,36 @@ export const ROUTE_SEO_LIST: RouteSeoMeta[] = [
   },
   {
     path: '/contact',
-    title: 'Contact – Sales, Early Access & Support | CreatorPulse',
+    title: 'Contact – Early Access & Support | CreatorPulse',
     description:
-      'Reach out for early access, studio onboarding inquiries, or technical questions about our Daily YouTube and Instagram Analytics Platform.',
+      'Reach out for early access, onboarding inquiries, or technical questions about our privacy-first YouTube and Instagram analytics platform.',
     indexable: true,
     priority: '0.6',
     changefreq: 'monthly',
     ogType: 'website',
     schemaType: 'ContactPage',
+  },
+  {
+    path: '/privacy',
+    title: 'Privacy Policy – No Mandatory Login & Optional OAuth | CreatorPulse',
+    description:
+      'Learn how CreatorPulse handles guest tracking identifiers, browser-saved preferences, optional read-only OAuth connections, and user-controlled disconnection.',
+    indexable: true,
+    priority: '0.5',
+    changefreq: 'monthly',
+    ogType: 'website',
+    schemaType: 'WebPage',
+  },
+  {
+    path: '/terms',
+    title: 'Terms of Service | CreatorPulse',
+    description:
+      'Review the plain-language terms for using CreatorPulse guest analytics, public tracking, and optional connected analytics.',
+    indexable: true,
+    priority: '0.5',
+    changefreq: 'monthly',
+    ogType: 'website',
+    schemaType: 'WebPage',
   },
   {
     path: '/login',

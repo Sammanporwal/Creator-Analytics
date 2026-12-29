@@ -11,7 +11,6 @@ interface ScopeDescriptor {
 interface PlatformOAuthStatus {
   providerName: string;
   accountRequirement: string;
-  requiredEnvVars: string[];
   callbackPath: string;
   scopes: ScopeDescriptor[];
   configured: boolean;
@@ -170,8 +169,8 @@ export function OptionalOAuthCard() {
                         {data.connected
                           ? `Connected: ${data.activeConnection?.accountLabel}`
                           : data.configured
-                            ? 'Server credentials present · Live OAuth callback scheduled for Phase 3B'
-                            : `Not configured on server yet (requires ${data.requiredEnvVars.join(', ')})`}
+                            ? 'Server credentials present · Live OAuth callback exchange not yet active'
+                            : 'Not configured on this server yet · Continue using Public Analytics'}
                       </p>
                     </div>
                   </div>

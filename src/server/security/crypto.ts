@@ -1,48 +1,69 @@
 import crypto from 'crypto';
-import { getServerEnv } from '../config/env.js';
+import { getServerEnv, hasStrongTokenEncryptionKey } from '../config/env.js';
 
 /**
  * Server-side cryptographic utilities for:
  * - Opaque guest tracking identifier generation & SHA-256 hashing (plaintext never persisted in DB)
- * - AES-256-GCM authenticated encryption for OAuth access/refresh tokens at rest
+ * - AES-256-GCM authenticated encryption for OAuth access/refresh tokens at rest (with optional AAD binding)
+ * - HMAC-SHA256 signing for OAuth state / CSRF tokens
  * - Constant-time digest comparison
  */
 
 const EPHEMERAL_DEV_KEY = crypto.randomBytes(32);
 let warnedAboutEphemeralKey = false;
 
-function resolveEncryptionKey(): { key: Buffer; persistent: boolean } {
-  const { tokenEncryptionKey } = getServerEnv();
+function resolveEncryptionKey(): { key: Buffer; persistent: boolean; version: string } {
+  const { tokenEncryptionKey, isProduction } = getServerEnv();
   if (tokenEncryptionKey) {
-    // Support either 64-char hex or base64 encoding of 32 bytes; otherwise derive via SHA-256.
     if (/^[0-9a-fA-F]{64}$/.test(tokenEncryptionKey)) {
-      return { key: Buffer.from(tokenEncryptionKey, 'hex'), persistent: true };
+      return {
+        key: Buffer.from(tokenEncryptionKey, 'hex'),
+        persistent: true,
+        version: 'env-v1',
+      };
     }
     const asBase64 = Buffer.from(tokenEncryptionKey, 'base64');
     if (asBase64.length === 32) {
-      return { key: asBase64, persistent: true };
+      return {
+        key: asBase64,
+        persistent: true,
+        version: 'env-v1',
+      };
+    }
+    if (isProduction) {
+      throw new Error('TOKEN_ENCRYPTION_KEY must be a 32-byte hex (64 chars) or base64 value in production.');
     }
     return {
       key: crypto.createHash('sha256').update(tokenEncryptionKey, 'utf8').digest(),
-      persistent: true,
+      persistent: false,
+      version: 'dev-derived',
     };
   }
 
   if (!warnedAboutEphemeralKey) {
     warnedAboutEphemeralKey = true;
     console.warn(
-      '[security] TOKEN_ENCRYPTION_KEY is not set; using an ephemeral in-memory key for this process only. Do not store persistent OAuth tokens until TOKEN_ENCRYPTION_KEY is configured.'
+      JSON.stringify({
+        ts: new Date().toISOString(),
+        level: 'warn',
+        category: 'security',
+        event: 'server_config_warning',
+        meta: {
+          message:
+            'TOKEN_ENCRYPTION_KEY is not configured; using ephemeral in-memory key. Persistent OAuth token storage remains disabled.',
+        },
+      })
     );
   }
-  return { key: EPHEMERAL_DEV_KEY, persistent: false };
+  return { key: EPHEMERAL_DEV_KEY, persistent: false, version: 'ephemeral-dev' };
 }
 
 export function isPersistentTokenEncryptionConfigured(): boolean {
-  return Boolean(getServerEnv().tokenEncryptionKey);
+  return hasStrongTokenEncryptionKey(getServerEnv().tokenEncryptionKey);
 }
 
 export function generateOpaqueTrackingId(): string {
-  // 32 random bytes -> 43 base64url chars (256 bits of entropy).
+  // 32 CSPRNG bytes -> 43 base64url chars (256 bits of entropy).
   return `cp_${crypto.randomBytes(32).toString('base64url')}`;
 }
 
@@ -52,6 +73,11 @@ export function generateOAuthToken(): string {
 
 export function sha256Hex(value: string): string {
   return crypto.createHash('sha256').update(value, 'utf8').digest('hex');
+}
+
+export function hmacSha256Hex(value: string): string {
+  const { key } = resolveEncryptionKey();
+  return crypto.createHmac('sha256', key).update(value, 'utf8').digest('hex');
 }
 
 export function timingSafeEqualHex(a: string, b: string): boolean {
@@ -71,13 +97,21 @@ export interface EncryptedSecretPayload {
   keyVersion: string;
 }
 
-export function encryptSecret(plaintext: string): EncryptedSecretPayload {
+/**
+ * Encrypts a secret using AES-256-GCM.
+ * Pass `aad` (e.g. `${trackingOwnerHash}:${platform}`) to bind the ciphertext to its owner & provider,
+ * preventing cross-record ciphertext substitution attacks.
+ */
+export function encryptSecret(plaintext: string, aad?: string): EncryptedSecretPayload {
   if (!plaintext) {
     throw new Error('Cannot encrypt empty secret.');
   }
-  const { key, persistent } = resolveEncryptionKey();
+  const { key, version } = resolveEncryptionKey();
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  if (aad) {
+    cipher.setAAD(Buffer.from(aad, 'utf8'));
+  }
   const encrypted = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
   const authTag = cipher.getAuthTag();
 
@@ -85,14 +119,22 @@ export function encryptSecret(plaintext: string): EncryptedSecretPayload {
     ciphertext: encrypted.toString('base64'),
     iv: iv.toString('base64'),
     authTag: authTag.toString('base64'),
-    keyVersion: persistent ? 'env-v1' : 'ephemeral-dev',
+    keyVersion: version,
   };
 }
 
-export function decryptSecret(payload: EncryptedSecretPayload): string {
+export function decryptSecret(payload: EncryptedSecretPayload, aad?: string): string {
   const { key } = resolveEncryptionKey();
-  const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(payload.iv, 'base64'));
-  decipher.setAuthTag(Buffer.from(payload.authTag, 'base64'));
+  const iv = Buffer.from(payload.iv, 'base64');
+  const authTag = Buffer.from(payload.authTag, 'base64');
+  if (iv.length !== 12 || authTag.length !== 16) {
+    throw new Error('Invalid encrypted payload metadata.');
+  }
+  const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+  if (aad) {
+    decipher.setAAD(Buffer.from(aad, 'utf8'));
+  }
+  decipher.setAuthTag(authTag);
   const decrypted = Buffer.concat([
     decipher.update(Buffer.from(payload.ciphertext, 'base64')),
     decipher.final(),

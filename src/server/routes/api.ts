@@ -1,21 +1,44 @@
 import { Router } from 'express';
 import { z } from 'zod';
-import { getIntegrationReadiness } from '../config/env.js';
-import { connectMongoDB, isMongoConnected } from '../db/mongoose.js';
+import { connectMongoDB } from '../db/mongoose.js';
 import { AuditLogModel, ContactInquiryModel } from '../models/index.js';
+import { logSecurityEvent } from '../security/logger.js';
 import { createRateLimiter } from '../security/rateLimit.js';
+import {
+  allowMethods,
+  clientLogKey,
+  rejectUnsafeKeys,
+  verifyRequestOrigin,
+} from '../security/requestGuard.js';
 import { privateApiRouter } from './privateApi.js';
 import { publicApiRouter } from './publicApi.js';
 
 export const apiRouter = Router();
 
+// Global API hardening middleware
+apiRouter.use((_req, res, next) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Pragma', 'no-cache');
+  next();
+});
+
+const globalApiLimiter = createRateLimiter({
+  name: 'api_global',
+  windowMs: 60_000,
+  max: 120,
+});
+
 const contactLimiter = createRateLimiter({
   name: 'contact_form',
   windowMs: 60_000,
-  max: 10,
+  max: 5,
 });
 
-const contactSchema = z.object({
+apiRouter.use(globalApiLimiter);
+apiRouter.use(rejectUnsafeKeys);
+apiRouter.use(verifyRequestOrigin);
+
+const contactSchema = z.strictObject({
   name: z.string().trim().min(2, 'Please enter your name.').max(100),
   email: z.string().trim().email('Please enter a valid email address.').max(160),
   company: z.string().trim().max(120).optional().default(''),
@@ -30,18 +53,16 @@ const previewInquiries: Array<{ id: string; receivedAt: string; topic: string }>
 apiRouter.use('/public', publicApiRouter);
 apiRouter.use('/private', privateApiRouter);
 
-apiRouter.get('/health', (_req, res) => {
+// Minimal health endpoint — never exposes internal configuration, URIs, or stack details.
+apiRouter.all('/health', allowMethods(['GET', 'HEAD']), (_req, res) => {
   res.json({
     ok: true,
-    service: 'creator-analytics-foundation',
-    accessModel: 'no_mandatory_login_optional_oauth',
+    status: 'healthy',
     timestamp: new Date().toISOString(),
-    databaseConnected: isMongoConnected(),
-    integrations: getIntegrationReadiness(),
   });
 });
 
-apiRouter.post('/contact', contactLimiter, async (req, res) => {
+apiRouter.all('/contact', allowMethods(['POST']), contactLimiter, async (req, res) => {
   const parsed = contactSchema.safeParse(req.body);
   if (!parsed.success) {
     const fieldErrors: Record<string, string> = {};
@@ -49,6 +70,12 @@ apiRouter.post('/contact', contactLimiter, async (req, res) => {
       const key = String(issue.path[0] || 'form');
       if (!fieldErrors[key]) fieldErrors[key] = issue.message;
     }
+    logSecurityEvent(
+      'info',
+      'invalid_input',
+      { path: '/api/contact', issueCount: parsed.error.issues.length },
+      clientLogKey(req)
+    );
     res.status(400).json({
       ok: false,
       error: 'Please check the highlighted fields.',
@@ -92,13 +119,21 @@ apiRouter.post('/contact', contactLimiter, async (req, res) => {
       ok: true,
       storedIn: 'preview',
       referenceId,
-      message: 'Received in preview mode. Configure MONGODB_URI to persist inquiries.',
+      message: 'Received in preview mode. Configure database persistence to store inquiries.',
     });
   } catch (err) {
-    console.error('[contact] failed to handle inquiry:', err);
+    logSecurityEvent('error', 'api_error', {
+      path: '/api/contact',
+      errorName: err instanceof Error ? err.name : 'UnknownError',
+    });
     res.status(500).json({
       ok: false,
       error: 'Unable to submit your inquiry right now. Please try again later.',
     });
   }
+});
+
+// Explicit JSON 404 for unknown /api/* paths so they never fall through to SPA HTML.
+apiRouter.use((_req, res) => {
+  res.status(404).json({ ok: false, error: 'API endpoint not found.' });
 });

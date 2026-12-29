@@ -736,11 +736,14 @@ export function summarizeSeries(rows: DailyAnalyticsRow[]) {
 
 export function downloadCsv(filename: string, headers: string[], rows: Array<Array<string | number>>) {
   const escape = (val: string | number) => {
-    const str = String(val);
-    if (/[",\n\r]/.test(str)) {
-      return `"${str.replace(/"/g, '""')}"`;
+    const raw = String(val);
+    // Neutralize spreadsheet formula injection while preserving plain numeric values.
+    const safe =
+      typeof val === 'string' && /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
+    if (/[",\n\r]/.test(safe)) {
+      return `"${safe.replace(/"/g, '""')}"`;
     }
-    return str;
+    return safe;
   };
   const csv = [headers.map(escape).join(','), ...rows.map((r) => r.map(escape).join(','))].join('\n');
   const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });

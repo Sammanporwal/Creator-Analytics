@@ -45,18 +45,21 @@ export interface ITrackedChannel extends Document {
   syncStatus: 'pending' | 'active' | 'paused' | 'error';
   lastSyncedAt?: Date;
   trackingStartedAt: Date;
+  expiresAt: Date;
   createdAt: Date;
   updatedAt: Date;
 }
+
+const DEFAULT_GUEST_RETENTION_MS = 180 * 24 * 60 * 60 * 1000; // 180 days rolling retention
 
 const TrackedChannelSchema = new Schema<ITrackedChannel>(
   {
     trackingOwnerHash: { type: String, required: true, index: true },
     platform: { type: String, enum: ['youtube', 'instagram'], required: true },
-    normalizedHandle: { type: String, required: true, trim: true },
-    externalChannelId: { type: String, trim: true },
-    canonicalUrl: { type: String, required: true, trim: true },
-    displayName: { type: String, required: true, trim: true },
+    normalizedHandle: { type: String, required: true, trim: true, maxlength: 120 },
+    externalChannelId: { type: String, trim: true, maxlength: 120 },
+    canonicalUrl: { type: String, required: true, trim: true, maxlength: 300 },
+    displayName: { type: String, required: true, trim: true, maxlength: 120 },
     accessMode: { type: String, enum: ['public', 'connected'], default: 'public' },
     connectedAccountId: { type: Schema.Types.ObjectId, ref: 'ConnectedAccount' },
     syncStatus: {
@@ -66,6 +69,10 @@ const TrackedChannelSchema = new Schema<ITrackedChannel>(
     },
     lastSyncedAt: { type: Date },
     trackingStartedAt: { type: Date, default: () => new Date() },
+    expiresAt: {
+      type: Date,
+      default: () => new Date(Date.now() + DEFAULT_GUEST_RETENTION_MS),
+    },
   },
   { timestamps: true, collection: 'trackedChannels' }
 );
@@ -73,6 +80,8 @@ TrackedChannelSchema.index(
   { trackingOwnerHash: 1, platform: 1, normalizedHandle: 1 },
   { unique: true }
 );
+TrackedChannelSchema.index({ trackingOwnerHash: 1, createdAt: -1 });
+TrackedChannelSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
 
 /**
  * 2. connectedAccounts
@@ -121,6 +130,7 @@ ConnectedAccountSchema.index(
   { trackingOwnerHash: 1, platform: 1, externalAccountId: 1 },
   { unique: true }
 );
+ConnectedAccountSchema.index({ trackingOwnerHash: 1, platform: 1, status: 1 });
 
 /**
  * 3. channelSnapshots
@@ -176,6 +186,7 @@ const ChannelSnapshotSchema = new Schema<IChannelSnapshot>(
   { timestamps: true, collection: 'channelSnapshots' }
 );
 ChannelSnapshotSchema.index({ trackedChannelId: 1, snapshotDate: 1 }, { unique: true });
+ChannelSnapshotSchema.index({ trackedChannelId: 1, snapshotDate: -1 });
 
 /**
  * 4. contentItems
@@ -308,6 +319,7 @@ const ContentSnapshotSchema = new Schema<IContentSnapshot>(
   { timestamps: true, collection: 'contentSnapshots' }
 );
 ContentSnapshotSchema.index({ contentItemId: 1, snapshotDate: 1 }, { unique: true });
+ContentSnapshotSchema.index({ trackedChannelId: 1, snapshotDate: -1 });
 
 /**
  * 6. syncJobs
@@ -354,6 +366,7 @@ const SyncJobSchema = new Schema<ISyncJob>(
   },
   { timestamps: true, collection: 'syncJobs' }
 );
+SyncJobSchema.index({ createdAt: 1 }, { expireAfterSeconds: 30 * 24 * 60 * 60 }); // 30-day job log retention
 
 /**
  * 7. auditLogs
@@ -401,6 +414,7 @@ const AuditLogSchema = new Schema<IAuditLog>(
   },
   { timestamps: { createdAt: true, updatedAt: false }, collection: 'auditLogs' }
 );
+AuditLogSchema.index({ createdAt: 1 }, { expireAfterSeconds: 90 * 24 * 60 * 60 }); // 90-day audit trail retention
 
 /**
  * Contact inquiries (existing public contact form collection).

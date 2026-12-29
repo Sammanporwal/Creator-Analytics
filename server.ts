@@ -1,10 +1,17 @@
 import 'dotenv/config';
-import express from 'express';
+import crypto from 'crypto';
+import express, { type Request, type Response, type NextFunction } from 'express';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { getServerEnv } from './src/server/config/env.js';
+import { disconnectMongoDB } from './src/server/db/mongoose.js';
 import { apiRouter } from './src/server/routes/api.js';
+import { logSecurityEvent } from './src/server/security/logger.js';
+import {
+  clientLogKey,
+  resolveSafeOrigin,
+} from './src/server/security/requestGuard.js';
 import {
   PUBLIC_SITEMAP_ROUTES,
   SITE_NAME,
@@ -19,22 +26,47 @@ const __dirname = path.dirname(__filename);
 
 const env = getServerEnv();
 
-function resolveOrigin(req: express.Request): string {
-  if (env.appUrl) return env.appUrl;
-  const host = req.get('x-forwarded-host') || req.get('host') || `localhost:${env.port}`;
-  const proto = req.get('x-forwarded-proto') || req.protocol || 'http';
-  return `${proto}://${host}`;
-}
-
 function escapeHtml(value: string): string {
   return value
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
-function injectSeoIntoHtml(template: string, pathname: string, origin: string): string {
+function buildCspHeader(nonce: string): string {
+  const scriptSrc = env.isProduction
+    ? `script-src 'self' 'nonce-${nonce}'`
+    : `script-src 'self' 'nonce-${nonce}' 'unsafe-inline'`;
+  const connectSrc = env.isProduction
+    ? "connect-src 'self'"
+    : "connect-src 'self' ws: wss:";
+
+  const directives = [
+    "default-src 'self'",
+    scriptSrc,
+    // Recharts and Tailwind apply inline style attributes for layout & chart sizing.
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+    "font-src 'self' https://fonts.gstatic.com data:",
+    "img-src 'self' data: blob: https:",
+    connectSrc,
+    "object-src 'none'",
+    "base-uri 'self'",
+    "form-action 'self'",
+    `frame-ancestors ${env.cspFrameAncestors.join(' ')}`,
+    ...(env.isProduction ? ['upgrade-insecure-requests'] : []),
+  ];
+
+  return directives.join('; ');
+}
+
+function injectSeoIntoHtml(
+  template: string,
+  pathname: string,
+  origin: string,
+  nonce: string
+): string {
   const meta = getRouteSeo(pathname);
   const canonicalUrl = buildCanonicalUrl(origin, pathname);
   const robotsContent = meta.indexable ? 'index, follow' : 'noindex, nofollow';
@@ -59,7 +91,7 @@ function injectSeoIntoHtml(template: string, pathname: string, origin: string): 
     `<meta name="twitter:title" content="${safeTitle}" />`,
     `<meta name="twitter:description" content="${safeDesc}" />`,
     structuredData
-      ? `<script type="application/ld+json">${JSON.stringify(structuredData).replace(/</g, '\\u003c')}</script>`
+      ? `<script nonce="${nonce}" type="application/ld+json">${JSON.stringify(structuredData).replace(/</g, '\\u003c')}</script>`
       : '',
   ]
     .filter(Boolean)
@@ -77,7 +109,8 @@ function injectSeoIntoHtml(template: string, pathname: string, origin: string): 
     .replace(/<meta\s+property="og:description"[^>]*>/i, '')
     .replace(/<meta\s+name="twitter:card"[^>]*>/i, '')
     .replace(/<meta\s+name="twitter:title"[^>]*>/i, '')
-    .replace(/<meta\s+name="twitter:description"[^>]*>/i, '');
+    .replace(/<meta\s+name="twitter:description"[^>]*>/i, '')
+    .replace('<!--CSP_NONCE-->', nonce);
 
   return stripped.replace('<!--SEO_HEAD_SLOT-->', dynamicHead);
 }
@@ -85,15 +118,58 @@ function injectSeoIntoHtml(template: string, pathname: string, origin: string): 
 async function createServer() {
   const app = express();
   app.disable('x-powered-by');
-  app.set('trust proxy', 1);
+  app.set('trust proxy', env.trustProxy);
 
-  app.use(express.json({ limit: '64kb' }));
+  // Strict request body size caps.
+  app.use(express.json({ limit: '64kb', strict: true }));
+  app.use(express.urlencoded({ extended: false, limit: '16kb', parameterLimit: 32 }));
 
-  // Baseline security & SEO crawl-control headers
+  // Handle malformed JSON bodies safely without leaking parser internals or stack traces.
+  app.use((err: Error & { status?: number; type?: string }, req: Request, res: Response, next: NextFunction) => {
+    if (err && (err.type === 'entity.parse.failed' || err.type === 'entity.too.large' || (err instanceof SyntaxError && err.status === 400))) {
+      const tooLarge = err.type === 'entity.too.large';
+      logSecurityEvent(
+        'warn',
+        'malformed_json',
+        { path: req.originalUrl.split('?')[0], tooLarge },
+        clientLogKey(req)
+      );
+      res.status(tooLarge ? 413 : 400).json({
+        ok: false,
+        error: tooLarge
+          ? 'Request payload exceeds the maximum allowed size.'
+          : 'Malformed JSON request body.',
+      });
+      return;
+    }
+    next(err);
+  });
+
+  // Security headers & SEO crawl-control headers
   app.use((req, res, next) => {
+    const nonce = crypto.randomBytes(16).toString('base64');
+    res.locals.cspNonce = nonce;
+
+    res.setHeader('Content-Security-Policy', buildCspHeader(nonce));
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-    if (isPrivatePath(req.path)) {
+    res.setHeader(
+      'Permissions-Policy',
+      'camera=(), microphone=(), geolocation=(), payment=(), usb=(), interest-cohort=()'
+    );
+    res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
+    res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+
+    // Emit HSTS strictly in production over HTTPS.
+    if (env.isProduction && req.secure) {
+      res.setHeader(
+        'Strict-Transport-Security',
+        'max-age=31536000; includeSubDomains; preload'
+      );
+    }
+
+    const pathname = req.originalUrl.split('?')[0] || '/';
+    if (isPrivatePath(pathname)) {
       res.setHeader('X-Robots-Tag', 'noindex, nofollow');
     }
     next();
@@ -101,7 +177,7 @@ async function createServer() {
 
   // Dynamic robots.txt keeping private dashboard and auth routes out of indexing
   app.get('/robots.txt', (req, res) => {
-    const origin = resolveOrigin(req);
+    const origin = resolveSafeOrigin(req);
     const body = [
       'User-agent: *',
       'Allow: /',
@@ -119,7 +195,7 @@ async function createServer() {
 
   // Dynamic XML sitemap listing all public indexable routes
   app.get('/sitemap.xml', (req, res) => {
-    const origin = resolveOrigin(req);
+    const origin = resolveSafeOrigin(req);
     const today = new Date().toISOString().split('T')[0];
     const urls = PUBLIC_SITEMAP_ROUTES.map((route) => {
       const loc = escapeHtml(buildCanonicalUrl(origin, route.path));
@@ -159,8 +235,9 @@ async function createServer() {
         const pathname = url.split('?')[0] || '/';
         const indexPath = path.resolve(__dirname, 'index.html');
         let template = fs.readFileSync(indexPath, 'utf-8');
+        const nonce = String(res.locals.cspNonce || '');
         template = await vite.transformIndexHtml(url, template);
-        const html = injectSeoIntoHtml(template, pathname, resolveOrigin(req));
+        const html = injectSeoIntoHtml(template, pathname, resolveSafeOrigin(req), nonce);
         res.status(200).set({ 'Content-Type': 'text/html' }).end(html);
       } catch (e) {
         vite.ssrFixStacktrace(e as Error);
@@ -170,22 +247,67 @@ async function createServer() {
   } else {
     const distDir = path.resolve(__dirname, 'dist');
     const indexPath = path.resolve(distDir, 'index.html');
-    app.use(express.static(distDir, { index: false }));
+    app.use(
+      express.static(distDir, {
+        index: false,
+        dotfiles: 'deny',
+        maxAge: '1h',
+      })
+    );
 
     app.use('*', (req, res) => {
       const pathname = req.originalUrl.split('?')[0] || '/';
+      const nonce = String(res.locals.cspNonce || '');
       const template = fs.readFileSync(indexPath, 'utf-8');
-      const html = injectSeoIntoHtml(template, pathname, resolveOrigin(req));
+      const html = injectSeoIntoHtml(template, pathname, resolveSafeOrigin(req), nonce);
       res.status(200).set({ 'Content-Type': 'text/html' }).end(html);
     });
   }
 
-  app.listen(env.port, '0.0.0.0', () => {
-    console.log(`CreatorPulse server listening on http://localhost:${env.port}`);
+  // Global safe error handler — never expose internal stack traces or raw error messages.
+  app.use((err: Error, req: Request, res: Response, _next: NextFunction) => {
+    const isApi = req.originalUrl.startsWith('/api');
+    logSecurityEvent('error', 'api_error', {
+      path: req.originalUrl.split('?')[0],
+      method: req.method,
+      errorName: err?.name || 'Error',
+    });
+    if (res.headersSent) return;
+    if (isApi) {
+      res.status(500).json({ ok: false, error: 'An unexpected server error occurred.' });
+      return;
+    }
+    res.status(500).type('text/plain').send('Internal Server Error');
   });
+
+  const server = app.listen(env.port, '0.0.0.0', () => {
+    logSecurityEvent('info', 'server_started', {
+      port: env.port,
+      nodeEnv: env.nodeEnv,
+      trustProxy: String(env.trustProxy),
+      trustCloudflareHeaders: env.trustCloudflareHeaders,
+    });
+  });
+
+  // Defensive server timeouts against slowloris / stalled requests.
+  server.requestTimeout = env.requestTimeoutMs;
+  server.headersTimeout = Math.min(env.requestTimeoutMs + 2000, 20_000);
+  server.keepAliveTimeout = 5000;
+
+  const shutdown = (signal: string) => {
+    console.log(JSON.stringify({ ts: new Date().toISOString(), level: 'info', event: 'shutdown', signal }));
+    server.close(async () => {
+      await disconnectMongoDB().catch(() => undefined);
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(1), 5000).unref();
+  };
+
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
 }
 
 createServer().catch((err) => {
-  console.error('Failed to start server:', err);
+  console.error('Failed to start server:', err instanceof Error ? err.name : 'StartupError');
   process.exit(1);
 });

@@ -24,6 +24,8 @@ import { ContactPage } from './pages/public/ContactPage';
 import { FeaturesPage } from './pages/public/FeaturesPage';
 import { HomePage } from './pages/public/HomePage';
 import { InstagramAnalyticsPage } from './pages/public/InstagramAnalyticsPage';
+import { PrivacyPolicyPage } from './pages/public/PrivacyPolicyPage';
+import { TermsOfServicePage } from './pages/public/TermsOfServicePage';
 import { YouTubeAnalyticsPage } from './pages/public/YouTubeAnalyticsPage';
 
 export default function App() {
@@ -87,6 +89,22 @@ export default function App() {
             element={
               <PublicLayout>
                 <ContactPage />
+              </PublicLayout>
+            }
+          />
+          <Route
+            path="/privacy"
+            element={
+              <PublicLayout>
+                <PrivacyPolicyPage />
+              </PublicLayout>
+            }
+          />
+          <Route
+            path="/terms"
+            element={
+              <PublicLayout>
+                <TermsOfServicePage />
               </PublicLayout>
             }
           />

@@ -1,11 +1,13 @@
 import type { Request, Response, NextFunction } from 'express';
+import { logSecurityEvent } from './logger.js';
+import { clientLogKey, resolveClientIp } from './requestGuard.js';
 
 /**
- * Lightweight bounded in-memory sliding-window rate limiter.
- * Suitable for single-instance preview and development.
+ * Bounded in-memory sliding-window rate limiter with trusted-proxy IP resolution
+ * and structured violation logging.
  *
- * Production note: replace with a Redis-backed limiter (e.g. rate-limiter-flexible
- * or Upstash/Redis Lua script) before scaling across multiple server instances.
+ * Production note: back with Redis (e.g. rate-limiter-flexible or Redis Lua script)
+ * when scaling horizontally across multiple server instances or behind Cloudflare.
  */
 
 interface RateBucket {
@@ -39,7 +41,6 @@ function pruneStore(store: Map<string, RateBucket>, now: number) {
       store.delete(k);
     }
   }
-  // If still full after pruning expired entries, drop oldest entries (insertion order).
   if (store.size >= MAX_BUCKETS_PER_LIMITER) {
     const excess = store.size - MAX_BUCKETS_PER_LIMITER + 500;
     let removed = 0;
@@ -53,15 +54,7 @@ function pruneStore(store: Map<string, RateBucket>, now: number) {
 
 export function createRateLimiter(options: RateLimiterOptions) {
   const store = getStore(options.name);
-  const keyFn =
-    options.keyGenerator ||
-    ((req: Request) => {
-      const forwarded = req.headers['x-forwarded-for'];
-      if (typeof forwarded === 'string' && forwarded.trim()) {
-        return forwarded.split(',')[0].trim();
-      }
-      return req.ip || req.socket.remoteAddress || 'unknown';
-    });
+  const keyFn = options.keyGenerator || resolveClientIp;
 
   return (req: Request, res: Response, next: NextFunction) => {
     const now = Date.now();
@@ -74,6 +67,7 @@ export function createRateLimiter(options: RateLimiterOptions) {
       store.set(key, { count: 1, resetAt: now + options.windowMs });
       res.setHeader('X-RateLimit-Limit', String(options.max));
       res.setHeader('X-RateLimit-Remaining', String(Math.max(0, options.max - 1)));
+      res.setHeader('X-RateLimit-Reset', String(Math.ceil((now + options.windowMs) / 1000)));
       next();
       return;
     }
@@ -82,10 +76,22 @@ export function createRateLimiter(options: RateLimiterOptions) {
     const remaining = Math.max(0, options.max - existing.count);
     res.setHeader('X-RateLimit-Limit', String(options.max));
     res.setHeader('X-RateLimit-Remaining', String(remaining));
+    res.setHeader('X-RateLimit-Reset', String(Math.ceil(existing.resetAt / 1000)));
 
     if (existing.count > options.max) {
       const retryAfterSec = Math.max(1, Math.ceil((existing.resetAt - now) / 1000));
       res.setHeader('Retry-After', String(retryAfterSec));
+      logSecurityEvent(
+        'warn',
+        'rate_limit_exceeded',
+        {
+          limiter: options.name,
+          path: req.originalUrl.split('?')[0],
+          method: req.method,
+          retryAfterSec,
+        },
+        clientLogKey(req)
+      );
       res.status(429).json({
         ok: false,
         error: 'Too many requests. Please wait a moment and try again.',

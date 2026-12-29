@@ -8,7 +8,14 @@ import {
   isPersistentTokenEncryptionConfigured,
   sha256Hex,
 } from '../security/crypto.js';
+import { logSecurityEvent } from '../security/logger.js';
+import {
+  ALLOWED_READONLY_SCOPES,
+  OAUTH_CALLBACK_PATHS,
+  isTokenExpired,
+} from '../security/oauth.js';
 import { createRateLimiter } from '../security/rateLimit.js';
+import { allowMethods, clientLogKey } from '../security/requestGuard.js';
 
 export const privateApiRouter = Router();
 
@@ -32,7 +39,6 @@ const PLATFORM_OAUTH_SPECS: Record<
     providerName: string;
     accountRequirement: string;
     authorizationEndpoint: string;
-    requiredEnvVars: string[];
     callbackPath: string;
     scopes: OAuthScopeDescriptor[];
   }
@@ -41,16 +47,15 @@ const PLATFORM_OAUTH_SPECS: Record<
     providerName: 'Google OAuth for YouTube',
     accountRequirement: 'Any YouTube channel linked to a Google account.',
     authorizationEndpoint: 'https://accounts.google.com/o/oauth2/v2/auth',
-    requiredEnvVars: ['YOUTUBE_CLIENT_ID', 'YOUTUBE_CLIENT_SECRET', 'TOKEN_ENCRYPTION_KEY'],
-    callbackPath: '/auth/callback/youtube',
+    callbackPath: OAUTH_CALLBACK_PATHS.youtube,
     scopes: [
       {
-        scope: 'https://www.googleapis.com/auth/youtube.readonly',
+        scope: ALLOWED_READONLY_SCOPES.youtube[0],
         label: 'Read basic channel details and public video list (read-only).',
         readOnly: true,
       },
       {
-        scope: 'https://www.googleapis.com/auth/yt-analytics.readonly',
+        scope: ALLOWED_READONLY_SCOPES.youtube[1],
         label: 'Read watch time, retention, and subscriber gains/losses where available (read-only).',
         readOnly: true,
       },
@@ -60,16 +65,15 @@ const PLATFORM_OAUTH_SPECS: Record<
     providerName: 'Meta OAuth for Instagram Professional Accounts',
     accountRequirement: 'Eligible Instagram Creator or Business account linked to a Meta app.',
     authorizationEndpoint: 'https://www.facebook.com/v20.0/dialog/oauth',
-    requiredEnvVars: ['INSTAGRAM_APP_ID', 'INSTAGRAM_APP_SECRET', 'TOKEN_ENCRYPTION_KEY'],
-    callbackPath: '/auth/callback/instagram',
+    callbackPath: OAUTH_CALLBACK_PATHS.instagram,
     scopes: [
       {
-        scope: 'instagram_basic',
+        scope: ALLOWED_READONLY_SCOPES.instagram[0],
         label: 'Read basic professional profile information and media metadata (read-only).',
         readOnly: true,
       },
       {
-        scope: 'instagram_manage_insights',
+        scope: ALLOWED_READONLY_SCOPES.instagram[1],
         label: 'Read reach, saves, shares, and account insights where permitted (read-only).',
         readOnly: true,
       },
@@ -86,7 +90,7 @@ function readTrackingOwnerHash(req: Request): string | null {
 
 /**
  * Authorization guard protecting all Connected Analytics endpoints.
- * Private analytics MUST NEVER be returned without a verified, active OAuth grant.
+ * Private analytics MUST NEVER be returned without a verified, active, non-expired OAuth grant.
  */
 async function requireActiveConnectedGrant(req: Request, res: Response, next: NextFunction) {
   const platformCheck = platformParamSchema.safeParse(req.params.platform);
@@ -97,6 +101,12 @@ async function requireActiveConnectedGrant(req: Request, res: Response, next: Ne
 
   const ownerHash = readTrackingOwnerHash(req);
   if (!ownerHash) {
+    logSecurityEvent(
+      'warn',
+      'unauthorized_private_access',
+      { platform: platformCheck.data, reason: 'missing_authorization' },
+      clientLogKey(req)
+    );
     res.status(401).json({
       ok: false,
       error: 'Valid authorization is required to access Connected Analytics.',
@@ -108,6 +118,12 @@ async function requireActiveConnectedGrant(req: Request, res: Response, next: Ne
   try {
     const db = await connectMongoDB();
     if (!db) {
+      logSecurityEvent(
+        'info',
+        'unauthorized_private_access',
+        { platform: platformCheck.data, reason: 'no_active_grant_store' },
+        clientLogKey(req)
+      );
       res.status(401).json({
         ok: false,
         error: 'No authorized OAuth connection is active. Connected Analytics are unavailable without authorization.',
@@ -124,9 +140,7 @@ async function requireActiveConnectedGrant(req: Request, res: Response, next: Ne
       .select({ _id: 1, status: 1, tokenExpiresAt: 1 })
       .lean();
 
-    const expired =
-      Boolean(account?.tokenExpiresAt) &&
-      new Date(account!.tokenExpiresAt!).getTime() <= Date.now();
+    const expired = account ? isTokenExpired(account.tokenExpiresAt) : false;
 
     if (!account || expired) {
       await AuditLogModel.create({
@@ -136,6 +150,12 @@ async function requireActiveConnectedGrant(req: Request, res: Response, next: Ne
         outcome: 'denied',
         metadata: { reason: expired ? 'token_expired' : 'no_active_grant' },
       });
+      logSecurityEvent(
+        'warn',
+        'unauthorized_private_access',
+        { platform: platformCheck.data, reason: expired ? 'token_expired' : 'no_active_grant' },
+        clientLogKey(req)
+      );
       res.status(401).json({
         ok: false,
         error: expired
@@ -148,16 +168,19 @@ async function requireActiveConnectedGrant(req: Request, res: Response, next: Ne
 
     next();
   } catch (err) {
-    console.error('[private/guard] error:', err);
+    logSecurityEvent('error', 'api_error', {
+      path: '/api/private/analytics/:platform',
+      errorName: err instanceof Error ? err.name : 'UnknownError',
+    });
     res.status(500).json({ ok: false, error: 'Unable to verify authorization status.' });
   }
 }
 
 /**
- * Returns optional OAuth configuration readiness, read-only scopes, and active connection status.
- * Never returns client secrets, access tokens, or refresh tokens.
+ * Returns optional OAuth readiness, read-only scopes, and active connection status.
+ * Never returns client secrets, access tokens, refresh tokens, or server env var names.
  */
-privateApiRouter.get('/oauth/status', privateApiLimiter, async (req, res) => {
+privateApiRouter.all('/oauth/status', allowMethods(['GET']), privateApiLimiter, async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   const env = getServerEnv();
   const ownerHash = readTrackingOwnerHash(req);
@@ -187,7 +210,10 @@ privateApiRouter.get('/oauth/status', privateApiLimiter, async (req, res) => {
       }));
     }
   } catch (err) {
-    console.error('[private/oauth/status] db lookup failed:', err);
+    logSecurityEvent('error', 'api_error', {
+      path: '/api/private/oauth/status',
+      errorName: err instanceof Error ? err.name : 'UnknownError',
+    });
   }
 
   const youtubeConfigured = Boolean(env.youtubeClientId && env.youtubeClientSecret);
@@ -220,7 +246,7 @@ privateApiRouter.get('/oauth/status', privateApiLimiter, async (req, res) => {
  * Initiates optional OAuth authorization ONLY when official credentials and token encryption
  * are configured on the server. Never fakes authorization or collects passwords.
  */
-privateApiRouter.post('/oauth/:platform/authorize', privateApiLimiter, async (req, res) => {
+privateApiRouter.all('/oauth/:platform/authorize', allowMethods(['POST']), privateApiLimiter, async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   const platformCheck = platformParamSchema.safeParse(req.params.platform);
   if (!platformCheck.success) {
@@ -256,27 +282,29 @@ privateApiRouter.post('/oauth/:platform/authorize', privateApiLimiter, async (re
     // Non-fatal audit write failure
   }
 
+  logSecurityEvent('info', 'oauth_connect_requested', {
+    platform,
+    configured: credentialsPresent && encryptionReady,
+  });
+
   if (!credentialsPresent || !encryptionReady) {
     res.status(501).json({
       ok: false,
       configured: false,
       platform,
-      error: `${spec.providerName} is not configured on the server yet. Configure ${spec.requiredEnvVars.join(', ')} in server environment variables before enabling live OAuth authorization.`,
-      requiredEnvVars: spec.requiredEnvVars,
+      error: `${spec.providerName} is not configured on this server yet. You can continue using Public Analytics without connecting an account.`,
       callbackPath: spec.callbackPath,
       scopes: spec.scopes,
     });
     return;
   }
 
-  // Live token exchange + CSRF state cookie + AES-256-GCM persistence are completed in Phase 3B
-  // once provider app credentials and callback URLs are registered in Google Cloud / Meta dashboards.
   res.status(501).json({
     ok: false,
     configured: true,
     platform,
     error:
-      'Credentials detected, but the live OAuth callback exchange handler is scheduled for Phase 3B. No authorization session was started.',
+      'Optional OAuth callback exchange is not yet activated on this deployment. No authorization session was started.',
     callbackPath: spec.callbackPath,
     scopes: spec.scopes,
   });
@@ -284,8 +312,9 @@ privateApiRouter.post('/oauth/:platform/authorize', privateApiLimiter, async (re
 
 /**
  * Disconnects and marks any optional OAuth grant as revoked for the caller's tracking key.
+ * Clears encrypted token payloads on revocation so stale secrets cannot linger.
  */
-privateApiRouter.post('/oauth/:platform/disconnect', privateApiLimiter, async (req, res) => {
+privateApiRouter.all('/oauth/:platform/disconnect', allowMethods(['POST']), privateApiLimiter, async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   const platformCheck = platformParamSchema.safeParse(req.params.platform);
   if (!platformCheck.success) {
@@ -310,7 +339,10 @@ privateApiRouter.post('/oauth/:platform/disconnect', privateApiLimiter, async (r
 
     const result = await ConnectedAccountModel.updateMany(
       { trackingOwnerHash: ownerHash, platform, status: 'active' },
-      { $set: { status: 'revoked', revokedAt: new Date() } }
+      {
+        $set: { status: 'revoked', revokedAt: new Date() },
+        $unset: { refreshTokenEncrypted: 1 },
+      }
     );
 
     await AuditLogModel.create({
@@ -319,6 +351,10 @@ privateApiRouter.post('/oauth/:platform/disconnect', privateApiLimiter, async (r
       platform,
       outcome: 'success',
       metadata: { revokedCount: result.modifiedCount },
+    });
+    logSecurityEvent('info', 'oauth_revoked', {
+      platform,
+      revokedCount: result.modifiedCount,
     });
 
     res.json({
@@ -329,7 +365,10 @@ privateApiRouter.post('/oauth/:platform/disconnect', privateApiLimiter, async (r
       note: 'Local access revoked. To remove the grant completely on the provider side, also revoke CreatorPulse in your Google or Meta account security settings.',
     });
   } catch (err) {
-    console.error('[private/oauth/disconnect] failed:', err);
+    logSecurityEvent('error', 'api_error', {
+      path: '/api/private/oauth/disconnect',
+      errorName: err instanceof Error ? err.name : 'UnknownError',
+    });
     res.status(500).json({
       ok: false,
       error: 'Unable to revoke OAuth connection right now.',
@@ -341,8 +380,9 @@ privateApiRouter.post('/oauth/:platform/disconnect', privateApiLimiter, async (r
  * Protected Connected Analytics endpoint.
  * Always rejects unauthorized requests with 401 — never returns private or simulated metrics.
  */
-privateApiRouter.get(
+privateApiRouter.all(
   '/analytics/:platform',
+  allowMethods(['GET']),
   privateApiLimiter,
   requireActiveConnectedGrant,
   (req, res) => {
@@ -353,7 +393,7 @@ privateApiRouter.get(
       accessMode: 'connected',
       platform,
       metricsAvailable: false,
-      note: 'Authorization verified, but live platform insights syncing is scheduled for Phase 3B.',
+      note: 'Authorization verified, but live platform insights syncing is not yet activated.',
     });
   }
 );

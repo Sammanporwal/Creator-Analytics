@@ -72,8 +72,8 @@ export function DashboardSettingsPage() {
     }
 
     let cancelled = false;
-    fetch('/api/health')
-      .then((r) => (r.ok ? r.json() : Promise.reject(new Error('health failed'))))
+    fetch('/api/public/analytics/capabilities')
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error('capabilities failed'))))
       .then((data: HealthResponse) => {
         if (!cancelled && data.integrations) setReadiness(data.integrations);
       })

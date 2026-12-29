@@ -1,117 +1,246 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { ArrowRight } from 'lucide-react';
+import {
+  ArrowRight,
+  ArrowUpRight,
+  Instagram,
+  Play,
+  ShieldCheck,
+  Youtube,
+} from 'lucide-react';
 import { ChannelPerformanceChart, type ChartMode } from '../../components/charts/ChannelPerformanceChart';
 import { FaqAccordion } from '../../components/marketing/FaqAccordion';
+import { FeatureBentoSection } from '../../components/marketing/FeatureBentoSection';
 import { HowItWorksSection } from '../../components/marketing/HowItWorksSection';
-import { DemoPreviewNotice } from '../../components/ui/DemoPreviewNotice';
-import { SafeImage } from '../../components/ui/SafeImage';
-import { DEMO_DAILY_SERIES_30D } from '../../data/demoPreview';
+import { PrivacySecuritySection } from '../../components/marketing/PrivacySecuritySection';
+import { DEMO_DAILY_SERIES_30D, DEMO_VIDEOS } from '../../data/demoPreview';
 
-const HERO_IMAGE = '/src/assets/images/hero_creator_studio_1798478684234.jpg';
-const YOUTUBE_IMAGE = '/src/assets/images/youtube_production_desk_1798478684884.jpg';
-const INSTAGRAM_IMAGE = '/src/assets/images/instagram_reels_shoot_1798478684788.jpg';
-
-const WORKSPACE_PILLARS = [
-  {
-    index: '01',
-    title: 'Daily historical snapshots',
-    description:
-      'Store subscriber counts, channel views, watch hours, and Instagram reach every day in MongoDB so you keep permanent history beyond native platform retention windows.',
-  },
-  {
-    index: '02',
-    title: 'Video and Reel level archives',
-    description:
-      'Inspect long-form YouTube videos, Shorts, and Instagram Reels in dedicated tables separated by format so short loops never distort long-form averages.',
-  },
-  {
-    index: '03',
-    title: 'Queue-backed sync architecture',
-    description:
-      'Built to run platform syncs asynchronously via Redis and BullMQ workers with idempotent daily indexes, keeping dashboard reads fast and reliable.',
-  },
+const PREVIEW_TABS: Array<{ id: ChartMode; label: string }> = [
+  { id: 'combined', label: 'Combined' },
+  { id: 'youtube', label: 'YouTube' },
+  { id: 'instagram', label: 'Instagram' },
+  { id: 'engagement', label: 'Audience growth' },
 ];
 
 export function HomePage() {
   const [previewMode, setPreviewMode] = useState<ChartMode>('combined');
 
-  return (
-    <div className="bg-white dark:bg-[#0B1120]">
-      {/* Hero Section */}
-      <section className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-14 pb-20 lg:pt-20 lg:pb-24">
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 lg:gap-12 items-stretch">
-          <div className="lg:col-span-6 flex flex-col justify-center space-y-6">
-            <p className="text-sm font-medium text-blue-700 dark:text-blue-400">
-              Daily YouTube and Instagram Analytics Platform
-            </p>
-            <h1 className="font-display text-[clamp(2.25rem,4.1vw,3.5rem)] leading-[1.08] font-bold tracking-tight text-slate-900 dark:text-white">
-              Historical analytics built for creators who track every upload
-            </h1>
-            <p className="text-base sm:text-lg leading-relaxed text-slate-600 dark:text-slate-400 max-w-xl">
-              CreatorPulse organizes daily YouTube channel metrics, Instagram account reach, individual videos, and Reels into one durable workspace. Know Your Growth. Every Single Day.
-            </p>
-            <div className="flex flex-wrap items-center gap-3 pt-2">
-              <Link
-                to="/app"
-                className="inline-flex items-center gap-2 px-5 py-3 text-sm font-medium rounded-lg bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 text-white transition-colors whitespace-nowrap"
-              >
-                Preview dashboard
-                <ArrowRight className="w-4 h-4" aria-hidden="true" />
-              </Link>
-              <Link
-                to="/features"
-                className="inline-flex items-center px-5 py-3 text-sm font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800/70 transition-colors whitespace-nowrap"
-              >
-                Explore features
-              </Link>
-            </div>
-            <p className="text-xs text-slate-500 dark:text-slate-400 pt-1">
-              Initial platform foundation · Live OAuth connections coming in a later phase
-            </p>
-          </div>
+  const totals = useMemo(() => {
+    const youtubeViews = DEMO_DAILY_SERIES_30D.reduce((sum, p) => sum + p.youtubeViews, 0);
+    const watchHours = DEMO_DAILY_SERIES_30D.reduce((sum, p) => sum + p.youtubeWatchHours, 0);
+    const ytSubsNet = DEMO_DAILY_SERIES_30D.reduce((sum, p) => sum + p.youtubeSubscribersNet, 0);
+    const igReach = DEMO_DAILY_SERIES_30D.reduce((sum, p) => sum + p.instagramReach, 0);
+    const igFollowersNet = DEMO_DAILY_SERIES_30D.reduce((sum, p) => sum + p.instagramFollowersNet, 0);
+    const videoLikes = DEMO_VIDEOS.reduce((sum, v) => sum + v.likes, 0);
+    const videoComments = DEMO_VIDEOS.reduce((sum, v) => sum + v.comments, 0);
+    return {
+      youtubeViews,
+      watchHours,
+      ytSubsNet,
+      igReach,
+      igFollowersNet,
+      videoLikes,
+      videoComments,
+    };
+  }, []);
 
-          <div className="lg:col-span-6">
-            <div className="overflow-hidden rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-900 h-full min-h-[280px] aspect-[16/10] lg:aspect-auto">
-              <SafeImage
-                src={HERO_IMAGE}
-                alt="Modern creator studio workstation with camera rig, microphone, and trend line display"
-                priority
-                aspectClassName="aspect-[16/10]"
-              />
+  const heroSlice = useMemo(() => DEMO_DAILY_SERIES_30D.slice(-14), []);
+  const heroTotals = useMemo(
+    () => ({
+      youtubeViews: heroSlice.reduce((sum, p) => sum + p.youtubeViews, 0),
+      igReach: heroSlice.reduce((sum, p) => sum + p.instagramReach, 0),
+      watchHours: heroSlice.reduce((sum, p) => sum + p.youtubeWatchHours, 0),
+      netAudience: heroSlice.reduce(
+        (sum, p) => sum + p.youtubeSubscribersNet + p.instagramFollowersNet,
+        0
+      ),
+    }),
+    [heroSlice]
+  );
+  const previewVideos = useMemo(() => DEMO_VIDEOS.slice(0, 4), []);
+
+  return (
+    <div className="bg-white dark:bg-[#050811]">
+      {/* HERO SECTION */}
+      <section className="relative overflow-hidden border-b border-slate-200/80 dark:border-white/[0.06]">
+        {/* Architectural grid + subtle blue/cyan/violet ambient glow */}
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-0 bg-grid-subtle [mask-image:radial-gradient(ellipse_75%_65%_at_50%_0%,#000_35%,transparent_100%)]"
+        />
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute -top-32 left-1/2 -translate-x-1/2 w-[920px] h-[420px] rounded-full bg-gradient-to-r from-blue-600/15 via-cyan-500/10 to-violet-600/15 blur-3xl dark:from-blue-600/22 dark:via-cyan-500/14 dark:to-violet-600/18"
+        />
+
+        <div className="relative max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-16 pb-20 lg:pt-24 lg:pb-28">
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-12 lg:gap-10 items-center">
+            {/* Left Copy Column */}
+            <div className="lg:col-span-6 space-y-6 animate-fade-up">
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs font-medium text-blue-700 dark:text-cyan-400">
+                <span>Privacy-first YouTube &amp; Instagram analytics</span>
+                <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">·</span>
+                <span className="text-slate-600 dark:text-slate-400">No mandatory login</span>
+              </div>
+
+              <h1 className="font-display text-[clamp(2.45rem,4.5vw,3.85rem)] leading-[1.06] font-bold tracking-tight text-slate-900 dark:text-white">
+                Understand Every View.{' '}
+                <span className="bg-gradient-to-r from-blue-600 via-cyan-500 to-indigo-500 dark:from-sky-400 dark:via-cyan-300 dark:to-violet-400 bg-clip-text text-transparent">
+                  Track Every Growth.
+                </span>
+              </h1>
+
+              <p className="text-base sm:text-lg leading-relaxed text-slate-600 dark:text-slate-400 max-w-xl">
+                Your YouTube and Instagram performance, organized into meaningful daily insights. No mandatory account. No complicated setup.
+              </p>
+
+              <div className="flex flex-wrap items-center gap-3 pt-2">
+                <Link
+                  to="/app"
+                  className="inline-flex items-center justify-center gap-2 px-5 py-3 text-sm font-medium rounded-lg bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white shadow-lg shadow-blue-950/25 ring-1 ring-white/10 transition-all duration-150 whitespace-nowrap"
+                >
+                  Explore Dashboard
+                  <ArrowRight className="w-4 h-4" aria-hidden="true" />
+                </Link>
+                <a
+                  href="#how-it-works"
+                  className="inline-flex items-center justify-center gap-2 px-5 py-3 text-sm font-medium rounded-lg border border-slate-300 dark:border-white/15 bg-white/70 dark:bg-white/[0.03] text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-white/[0.07] transition-colors whitespace-nowrap"
+                >
+                  <Play className="w-3.5 h-3.5" aria-hidden="true" />
+                  See How It Works
+                </a>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-x-6 gap-y-2 pt-3 text-xs text-slate-500 dark:text-slate-400">
+                <span className="inline-flex items-center gap-1.5">
+                  <Youtube className="w-4 h-4 text-sky-600 dark:text-sky-400" aria-hidden="true" />
+                  YouTube channels &amp; videos
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <Instagram className="w-4 h-4 text-violet-600 dark:text-violet-400" aria-hidden="true" />
+                  Instagram accounts &amp; Reels
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+                  Optional OAuth only
+                </span>
+              </div>
+            </div>
+
+            {/* Right Hero Dashboard Preview Frame */}
+            <div className="lg:col-span-6 animate-fade-up">
+              <div className="rounded-2xl border border-slate-200 dark:border-white/[0.1] bg-white/95 dark:bg-[#0B1222]/95 shadow-2xl shadow-slate-900/10 dark:shadow-black/60 overflow-hidden">
+                {/* Preview chrome header */}
+                <div className="px-4 py-3 border-b border-slate-200/80 dark:border-white/[0.07] flex items-center justify-between gap-3 bg-slate-50/90 dark:bg-[#080E1B]">
+                  <div className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-400 min-w-0">
+                    <span className="font-semibold text-slate-900 dark:text-white truncate">
+                      CreatorPulse Overview
+                    </span>
+                    <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">·</span>
+                    <span className="truncate">Last 14 days</span>
+                  </div>
+                  <span className="font-mono text-[10px] font-medium tracking-wide text-amber-800 dark:text-amber-300 whitespace-nowrap shrink-0">
+                    DEMO DATA
+                  </span>
+                </div>
+
+                <div className="p-5 space-y-5">
+                  {/* Compact platform indicators & sample totals */}
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
+                    <div className="space-y-1">
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
+                        <Youtube className="w-3 h-3 text-sky-500" aria-hidden="true" />
+                        YT views
+                      </p>
+                      <p className="font-mono text-base font-semibold tabular-nums text-slate-900 dark:text-white">
+                        {heroTotals.youtubeViews.toLocaleString()}
+                      </p>
+                    </div>
+                    <div className="space-y-1">
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
+                        <Instagram className="w-3 h-3 text-violet-500" aria-hidden="true" />
+                        IG reach
+                      </p>
+                      <p className="font-mono text-base font-semibold tabular-nums text-slate-900 dark:text-white">
+                        {heroTotals.igReach.toLocaleString()}
+                      </p>
+                    </div>
+                    <div className="space-y-1">
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        Watch hrs
+                      </p>
+                      <p className="font-mono text-base font-semibold tabular-nums text-slate-900 dark:text-white">
+                        {heroTotals.watchHours.toLocaleString()}
+                      </p>
+                    </div>
+                    <div className="space-y-1">
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        Net audience
+                      </p>
+                      <p className="font-mono text-base font-semibold tabular-nums text-slate-900 dark:text-white">
+                        +{heroTotals.netAudience.toLocaleString()}
+                      </p>
+                    </div>
+                  </div>
+
+                  {/* Subtle animated chart visualization */}
+                  <div className="pt-2 border-t border-slate-100 dark:border-white/[0.06]">
+                    <ChannelPerformanceChart
+                      data={heroSlice}
+                      mode="combined"
+                      height={220}
+                      compact
+                    />
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-3 pt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                    <div className="flex items-center gap-4">
+                      <span className="inline-flex items-center gap-1.5">
+                        <span className="w-2.5 h-0.5 bg-sky-400 inline-block rounded-full" aria-hidden="true" />
+                        YouTube views
+                      </span>
+                      <span className="inline-flex items-center gap-1.5">
+                        <span className="w-2.5 h-0.5 bg-violet-400 inline-block rounded-full" aria-hidden="true" />
+                        Instagram reach
+                      </span>
+                    </div>
+                    <Link
+                      to="/app"
+                      className="inline-flex items-center gap-1 font-medium text-blue-700 dark:text-cyan-400 hover:underline whitespace-nowrap"
+                    >
+                      Open live shell
+                      <ArrowUpRight className="w-3 h-3" aria-hidden="true" />
+                    </Link>
+                  </div>
+                </div>
+              </div>
             </div>
           </div>
         </div>
       </section>
 
-      {/* Product Feature Preview */}
-      <section className="border-t border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#080D1A]">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-20 space-y-8">
+      {/* PRODUCT PREVIEW SHOWCASE */}
+      <section className="border-b border-slate-200/80 dark:border-white/[0.06] bg-slate-50 dark:bg-[#070B16]">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-20 lg:py-24 space-y-10">
           <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-6">
-            <div className="space-y-2 max-w-2xl">
-              <p className="text-xs font-medium text-blue-700 dark:text-blue-400">
-                Product preview
+            <div className="space-y-3 max-w-2xl">
+              <p className="text-xs font-semibold tracking-wide text-blue-600 dark:text-cyan-400">
+                Product Preview · DEMO DATA
               </p>
-              <h2 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 dark:text-white">
-                Compare daily YouTube views and Instagram reach on one timeline
+              <h2 className="font-display text-3xl sm:text-4xl font-bold tracking-tight text-slate-900 dark:text-white">
+                One timeline for daily channel and content performance
               </h2>
-              <p className="text-sm sm:text-[15px] text-slate-600 dark:text-slate-400">
-                Switch chart views below to inspect the planned workspace layout. Figures shown are sample demo preview data.
+              <p className="text-sm sm:text-base text-slate-600 dark:text-slate-400">
+                Switch between YouTube, Instagram, combined reach, and net audience growth. All sample values shown here are clearly labeled demo data.
               </p>
             </div>
 
             <div
               role="tablist"
               aria-label="Preview chart mode"
-              className="inline-flex items-center p-1 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 self-start"
+              className="inline-flex flex-wrap items-center p-1 rounded-lg bg-white dark:bg-[#0B1120] border border-slate-200 dark:border-white/[0.09] self-start"
             >
-              {(
-                [
-                  { id: 'combined', label: 'Combined' },
-                  { id: 'youtube', label: 'YouTube' },
-                  { id: 'instagram', label: 'Instagram' },
-                ] as const
-              ).map((tab) => (
+              {PREVIEW_TABS.map((tab) => (
                 <button
                   key={tab.id}
                   type="button"
@@ -120,7 +249,7 @@ export function HomePage() {
                   onClick={() => setPreviewMode(tab.id)}
                   className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
                     previewMode === tab.id
-                      ? 'bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900'
+                      ? 'bg-gradient-to-r from-blue-600 to-indigo-600 text-white shadow-sm'
                       : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
                   }`}
                 >
@@ -130,231 +259,155 @@ export function HomePage() {
             </div>
           </div>
 
-          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0B1120] p-5 sm:p-7 space-y-6">
-            <div className="grid grid-cols-2 lg:grid-cols-4 gap-6 pb-6 border-b border-slate-200 dark:border-slate-800">
-              <div>
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  YouTube views (30d demo)
-                </p>
-                <p className="mt-1 font-mono text-2xl font-semibold tabular-nums text-slate-900 dark:text-white">
-                  651,420
-                </p>
-              </div>
-              <div>
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Watch hours (30d demo)
-                </p>
-                <p className="mt-1 font-mono text-2xl font-semibold tabular-nums text-slate-900 dark:text-white">
-                  44,296
-                </p>
-              </div>
-              <div>
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Instagram reach (30d demo)
-                </p>
-                <p className="mt-1 font-mono text-2xl font-semibold tabular-nums text-slate-900 dark:text-white">
-                  871,840
-                </p>
-              </div>
-              <div>
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Engagements (30d demo)
-                </p>
-                <p className="mt-1 font-mono text-2xl font-semibold tabular-nums text-slate-900 dark:text-white">
-                  48,823
-                </p>
-              </div>
+          <div className="rounded-2xl border border-slate-200 dark:border-white/[0.09] bg-white dark:bg-[#0B1120] shadow-xl shadow-slate-900/5 dark:shadow-black/40 overflow-hidden">
+            {/* 6 Core Metric Strip */}
+            <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 divide-y md:divide-y-0 md:divide-x divide-slate-100 dark:divide-white/[0.06] border-b border-slate-200 dark:border-white/[0.07]">
+              {[
+                { label: 'Views (30d)', value: totals.youtubeViews.toLocaleString(), note: 'YouTube demo' },
+                { label: 'Likes', value: totals.videoLikes.toLocaleString(), note: 'Top 6 videos' },
+                { label: 'Comments', value: totals.videoComments.toLocaleString(), note: 'Top 6 videos' },
+                { label: 'Watch time', value: `${totals.watchHours.toLocaleString()} h`, note: 'YouTube demo' },
+                { label: 'Subscribers', value: `+${totals.ytSubsNet.toLocaleString()}`, note: 'Net 30d demo' },
+                { label: 'Followers', value: `+${totals.igFollowersNet.toLocaleString()}`, note: 'IG net demo' },
+              ].map((stat) => (
+                <div key={stat.label} className="p-5 space-y-1">
+                  <p className="text-xs text-slate-500 dark:text-slate-400">{stat.label}</p>
+                  <p className="font-mono text-xl font-semibold tabular-nums text-slate-900 dark:text-white">
+                    {stat.value}
+                  </p>
+                  <p className="text-[11px] text-slate-400 dark:text-slate-500">{stat.note}</p>
+                </div>
+              ))}
             </div>
 
-            <ChannelPerformanceChart data={DEMO_DAILY_SERIES_30D} mode={previewMode} height={310} />
-
-            <div className="flex flex-wrap items-center justify-between gap-4 text-xs text-slate-500 dark:text-slate-400">
-              <div className="flex items-center gap-5">
-                <span className="inline-flex items-center gap-2">
-                  <span className="w-2.5 h-0.5 bg-red-600 inline-block" aria-hidden="true" />
-                  YouTube daily views (sample)
+            {/* Interactive Chart */}
+            <div className="p-5 sm:p-7 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
+                <span className="font-medium text-slate-800 dark:text-slate-200">
+                  Daily performance trend · 30-day sample archive
                 </span>
-                <span className="inline-flex items-center gap-2">
-                  <span className="w-2.5 h-0.5 bg-fuchsia-700 inline-block" aria-hidden="true" />
-                  Instagram daily reach (sample)
+                <span className="font-mono text-[11px] text-amber-800 dark:text-amber-300">
+                  DEMO DATA
                 </span>
               </div>
-              <Link
-                to="/app"
-                className="font-medium text-blue-700 dark:text-blue-400 hover:underline whitespace-nowrap"
-              >
-                Open interactive workspace preview
-              </Link>
+
+              <ChannelPerformanceChart data={DEMO_DAILY_SERIES_30D} mode={previewMode} height={310} />
             </div>
-          </div>
 
-          <DemoPreviewNotice />
-        </div>
-      </section>
-
-      {/* Core Capabilities */}
-      <section className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-20">
-        <div className="max-w-2xl space-y-2 mb-12">
-          <p className="text-xs font-medium text-blue-700 dark:text-blue-400">Foundation design</p>
-          <h2 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 dark:text-white">
-            Structured around long-term creator reporting
-          </h2>
-        </div>
-
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-8 border-t border-slate-200 dark:border-slate-800 pt-10">
-          {WORKSPACE_PILLARS.map((pillar) => (
-            <div key={pillar.index} className="space-y-3">
-              <span className="font-mono text-xs font-medium text-slate-500 dark:text-slate-400 tabular-nums">
-                {pillar.index}.
-              </span>
-              <h3 className="font-display text-lg font-bold text-slate-900 dark:text-white">
-                {pillar.title}
-              </h3>
-              <p className="text-sm sm:text-[15px] leading-relaxed text-slate-600 dark:text-slate-400">
-                {pillar.description}
-              </p>
-            </div>
-          ))}
-        </div>
-      </section>
-
-      {/* YouTube Feature Section */}
-      <section className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-16 lg:py-20">
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 lg:gap-14 items-stretch">
-          <div className="lg:col-span-6">
-            <div className="overflow-hidden rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-900 aspect-[4/3] lg:h-full">
-              <SafeImage
-                src={YOUTUBE_IMAGE}
-                alt="YouTube video creator desk with mirrorless camera, studio microphone, and editing monitor"
-                aspectClassName="aspect-[4/3]"
-              />
-            </div>
-          </div>
-
-          <div className="lg:col-span-6 flex flex-col justify-center space-y-5">
-            <p className="text-xs font-medium text-red-700 dark:text-red-400">YouTube Analytics</p>
-            <h2 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 dark:text-white">
-              Separate long-form retention from Shorts velocity
-            </h2>
-            <p className="text-sm sm:text-base leading-relaxed text-slate-600 dark:text-slate-400">
-              Archive every YouTube video alongside its format, duration, views, average percentage viewed, click-through rate, and comment activity. Spot which packaging styles drive sustained watch hours instead of single-day spikes.
-            </p>
-            <dl className="grid grid-cols-2 gap-6 pt-3 border-t border-slate-200 dark:border-slate-800 text-sm">
-              <div>
-                <dt className="font-semibold text-slate-900 dark:text-white">Daily channel logs</dt>
-                <dd className="mt-1 text-slate-600 dark:text-slate-400">
-                  Net subscribers, total views, and watch hours by date.
-                </dd>
+            {/* Individual Video Performance Preview Table */}
+            <div className="border-t border-slate-200 dark:border-white/[0.07]">
+              <div className="px-5 sm:px-7 py-3.5 bg-slate-50/70 dark:bg-[#080E1B] flex flex-wrap items-center justify-between gap-3">
+                <h3 className="font-display text-sm font-bold text-slate-900 dark:text-white">
+                  Individual video performance (DEMO DATA)
+                </h3>
+                <Link
+                  to="/app/videos"
+                  className="inline-flex items-center gap-1 text-xs font-medium text-blue-700 dark:text-cyan-400 hover:underline whitespace-nowrap"
+                >
+                  Open full video table
+                  <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
+                </Link>
               </div>
-              <div>
-                <dt className="font-semibold text-slate-900 dark:text-white">Per-video cohorts</dt>
-                <dd className="mt-1 text-slate-600 dark:text-slate-400">
-                  Cleanly filter Long-form videos and Shorts tables.
-                </dd>
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm text-left">
+                  <thead className="border-b border-slate-200 dark:border-white/[0.07] text-xs text-slate-500 dark:text-slate-400">
+                    <tr>
+                      <th className="px-5 sm:px-7 py-3 font-medium">Title</th>
+                      <th className="px-4 py-3 font-medium whitespace-nowrap">Format</th>
+                      <th className="px-4 py-3 font-medium text-right whitespace-nowrap">Views</th>
+                      <th className="px-4 py-3 font-medium text-right whitespace-nowrap">Likes</th>
+                      <th className="px-4 py-3 font-medium text-right whitespace-nowrap hidden sm:table-cell">Comments</th>
+                      <th className="px-5 sm:px-7 py-3 font-medium text-right whitespace-nowrap hidden md:table-cell">Avg. view</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-white/[0.05]">
+                    {previewVideos.map((v) => (
+                      <tr
+                        key={v.id}
+                        className="hover:bg-slate-50/70 dark:hover:bg-white/[0.02] transition-colors"
+                      >
+                        <td className="px-5 sm:px-7 py-3.5 font-medium text-slate-900 dark:text-slate-100 max-w-xs truncate">
+                          {v.title}
+                        </td>
+                        <td className="px-4 py-3.5 text-xs text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                          {v.format} · {v.duration}
+                        </td>
+                        <td className="px-4 py-3.5 text-right font-mono text-xs tabular-nums text-slate-900 dark:text-slate-100">
+                          {v.views.toLocaleString()}
+                        </td>
+                        <td className="px-4 py-3.5 text-right font-mono text-xs tabular-nums text-slate-600 dark:text-slate-300">
+                          {v.likes.toLocaleString()}
+                        </td>
+                        <td className="px-4 py-3.5 text-right font-mono text-xs tabular-nums text-slate-600 dark:text-slate-300 hidden sm:table-cell">
+                          {v.comments.toLocaleString()}
+                        </td>
+                        <td className="px-5 sm:px-7 py-3.5 text-right font-mono text-xs tabular-nums text-slate-600 dark:text-slate-300 hidden md:table-cell">
+                          {v.avgViewPct}%
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
               </div>
-            </dl>
-            <div className="pt-2">
-              <Link
-                to="/youtube-analytics"
-                className="inline-flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-white hover:text-blue-700 dark:hover:text-blue-400 transition-colors"
-              >
-                Explore YouTube analytics
-                <ArrowRight className="w-4 h-4" aria-hidden="true" />
-              </Link>
             </div>
           </div>
         </div>
       </section>
 
-      {/* Instagram Feature Section */}
-      <section className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-16 lg:py-20">
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 lg:gap-14 items-stretch">
-          <div className="lg:col-span-6 flex flex-col justify-center space-y-5 order-2 lg:order-1">
-            <p className="text-xs font-medium text-fuchsia-700 dark:text-fuchsia-400">
-              Instagram Analytics
-            </p>
-            <h2 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 dark:text-white">
-              Track Reels saves, shares, and completion rate clearly
-            </h2>
-            <p className="text-sm sm:text-base leading-relaxed text-slate-600 dark:text-slate-400">
-              Plays alone rarely tell you what builds loyal followers. CreatorPulse structures Instagram account reach alongside individual Reels saves, shares, duration, and completion percentage so every short-form post is easy to evaluate.
-            </p>
-            <dl className="grid grid-cols-2 gap-6 pt-3 border-t border-slate-200 dark:border-slate-800 text-sm">
-              <div>
-                <dt className="font-semibold text-slate-900 dark:text-white">Account reach archive</dt>
-                <dd className="mt-1 text-slate-600 dark:text-slate-400">
-                  Daily follower deltas and engagement totals.
-                </dd>
-              </div>
-              <div>
-                <dt className="font-semibold text-slate-900 dark:text-white">Reels performance</dt>
-                <dd className="mt-1 text-slate-600 dark:text-slate-400">
-                  Compare saves, shares, and completion by length.
-                </dd>
-              </div>
-            </dl>
-            <div className="pt-2">
-              <Link
-                to="/instagram-analytics"
-                className="inline-flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-white hover:text-blue-700 dark:hover:text-blue-400 transition-colors"
-              >
-                Explore Instagram analytics
-                <ArrowRight className="w-4 h-4" aria-hidden="true" />
-              </Link>
-            </div>
-          </div>
+      {/* FEATURE BENTO SECTION (7 feature cards) */}
+      <FeatureBentoSection />
 
-          <div className="lg:col-span-6 order-1 lg:order-2">
-            <div className="overflow-hidden rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-900 aspect-[4/3] lg:h-full">
-              <SafeImage
-                src={INSTAGRAM_IMAGE}
-                alt="Vertical short-form video shoot setup with smartphone gimbal and diffused softbox light"
-                aspectClassName="aspect-[4/3]"
-              />
-            </div>
-          </div>
-        </div>
-      </section>
-
-      {/* How It Works */}
-      <section className="border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#080D1A]">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-20">
+      {/* HOW IT WORKS */}
+      <section className="border-t border-slate-200/80 dark:border-white/[0.06] bg-slate-50 dark:bg-[#070B16]">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-20 lg:py-24">
           <HowItWorksSection />
         </div>
       </section>
 
-      {/* FAQ Section */}
-      <section className="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8 py-20 space-y-10">
-        <div className="space-y-2">
-          <p className="text-xs font-medium text-blue-700 dark:text-blue-400">FAQ</p>
-          <h2 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 dark:text-white">
-            Questions about this foundation
-          </h2>
+      {/* PRIVACY AND SECURITY */}
+      <PrivacySecuritySection />
+
+      {/* FAQ SECTION */}
+      <section className="border-t border-slate-200/80 dark:border-white/[0.06] bg-slate-50 dark:bg-[#070B16]">
+        <div className="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8 py-20 space-y-10">
+          <div className="space-y-2">
+            <p className="text-xs font-semibold tracking-wide text-blue-600 dark:text-cyan-400">
+              FAQ
+            </p>
+            <h2 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 dark:text-white">
+              Common questions about CreatorPulse
+            </h2>
+          </div>
+          <FaqAccordion />
         </div>
-        <FaqAccordion />
       </section>
 
-      {/* Final CTA */}
-      <section className="border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#080D1A]">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-16 flex flex-col md:flex-row items-start md:items-center justify-between gap-6">
-          <div className="space-y-2 max-w-xl">
-            <h2 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 dark:text-white">
-              Inspect the dashboard shell right away
+      {/* FINAL CTA */}
+      <section className="relative overflow-hidden border-t border-slate-200/80 dark:border-white/[0.06] bg-white dark:bg-[#050811]">
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-x-0 bottom-0 h-56 bg-gradient-to-t from-blue-600/10 via-indigo-600/5 to-transparent dark:from-blue-600/18 dark:via-indigo-600/6 dark:to-transparent"
+        />
+        <div className="relative max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-20 flex flex-col lg:flex-row items-start lg:items-center justify-between gap-8">
+          <div className="space-y-3 max-w-xl">
+            <h2 className="font-display text-3xl sm:text-4xl font-bold tracking-tight text-slate-900 dark:text-white">
+              Know Your Growth. Every Single Day.
             </h2>
-            <p className="text-sm sm:text-base text-slate-600 dark:text-slate-400">
-              Navigate YouTube, Instagram, Videos, Reels, Reports, and Settings in both light and dark themes using sample demo preview data.
+            <p className="text-sm sm:text-base text-slate-600 dark:text-slate-400 leading-relaxed">
+              Open the CreatorPulse dashboard immediately as a guest. Explore YouTube, Instagram, videos, Reels, growth trends, and daily reports with no mandatory registration.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-3 shrink-0">
             <Link
               to="/app"
-              className="px-5 py-3 text-sm font-medium rounded-lg bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 text-white transition-colors whitespace-nowrap"
+              className="inline-flex items-center gap-2 px-5 py-3 text-sm font-medium rounded-lg bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white shadow-lg shadow-blue-950/25 ring-1 ring-white/10 transition-all duration-150 whitespace-nowrap"
             >
-              Open dashboard preview
+              Explore Dashboard
+              <ArrowRight className="w-4 h-4" aria-hidden="true" />
             </Link>
             <Link
               to="/contact"
-              className="px-5 py-3 text-sm font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-200 hover:bg-white dark:hover:bg-slate-800 transition-colors whitespace-nowrap"
+              className="px-5 py-3 text-sm font-medium rounded-lg border border-slate-300 dark:border-white/15 bg-white/70 dark:bg-white/[0.03] text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-white/[0.07] transition-colors whitespace-nowrap"
             >
               Contact team
             </Link>
