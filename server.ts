@@ -135,7 +135,7 @@ async function createServer() {
   // Connect MongoDB before listening so production never boots silently disconnected.
   await initializeMongoDBForStartup();
   // Warm Redis eagerly (bounded wait) so initial health/rate-limited requests avoid cold-start races.
-  await initializeRedisForStartup();
+  const cacheStartup = await initializeRedisForStartup();
 
   const app = express();
   app.disable('x-powered-by');
@@ -309,6 +309,16 @@ async function createServer() {
       trustCloudflareHeaders: env.trustCloudflareHeaders,
       mongoStatus: getMongoConnectionStatus(),
       cacheStatus: getRedisConnectionStatus(),
+      ...(cacheStartup.config
+        ? {
+            cacheScheme: cacheStartup.config.scheme,
+            cacheUseTls: cacheStartup.config.useTls,
+            cacheUrlValid: cacheStartup.config.urlValid,
+            cacheHasAuth: cacheStartup.config.hasUsername || cacheStartup.config.hasPassword,
+          }
+        : {}),
+      ...(cacheStartup.error ? { cacheErrorCategory: cacheStartup.error.category } : {}),
+      ...(cacheStartup.hadTcpConnect !== undefined ? { cacheHadTcpConnect: cacheStartup.hadTcpConnect } : {}),
     });
   });
 

@@ -9,15 +9,15 @@ import { logSecurityEvent } from './logger.js';
  * Security invariants:
  * - Only connects when `REDIS_URL` is configured.
  * - Enables strict TLS (`rejectUnauthorized: true` + SNI `servername`) automatically for `rediss://` URLs.
+ * - Uses RESP2 (`protocol: 2`) without optional `SETINFO` / `MAINT_NOTIFICATIONS` handshake commands
+ *   so rate limiting stays compatible with Redis Cloud tiers & proxies without handshake stalls.
  * - Never logs `REDIS_URL`, credentials, passwords, hostnames, or raw Redis error messages.
  * - Disables offline queue so outages fail fast instead of hanging HTTP requests.
  * - Never silently treats Redis as connected when `client.status !== 'ready'`.
  */
 
 let redisClient: Redis | null = null;
-let lastRedisErrorLogAt = 0;
-let lastRedisReconnectLogAt = 0;
-let lastRedisDisconnectLogAt = 0;
+let lastStartupDiagnostics: RedisStartupResult | null = null;
 
 export type RedisConnectionStatus =
   | 'not_configured'
@@ -33,6 +33,7 @@ export type RedisErrorCategory =
   | 'connection_reset'
   | 'connection_timeout'
   | 'command_timeout'
+  | 'closed_without_error'
   | 'client_not_ready'
   | 'invalid_url'
   | 'connection_error';
@@ -41,6 +42,22 @@ export interface SafeRedisErrorInfo {
   errorName: string;
   errorCode?: string | number;
   category: RedisErrorCategory;
+}
+
+export interface SafeRedisConfigShape {
+  useTls: boolean;
+  scheme: 'rediss' | 'redis' | 'invalid';
+  urlValid: boolean;
+  tlsServernameSet: boolean;
+  hasUsername: boolean;
+  hasPassword: boolean;
+}
+
+export interface RedisStartupResult {
+  status: RedisConnectionStatus;
+  error?: SafeRedisErrorInfo;
+  config?: SafeRedisConfigShape;
+  hadTcpConnect?: boolean;
 }
 
 const DEFAULT_CONNECT_TIMEOUT_MS = 5000;
@@ -126,6 +143,11 @@ export function sanitizeRedisError(err: unknown): SafeRedisErrorInfo {
   ) {
     category = 'connection_reset';
   } else if (
+    rawName === 'RedisSilentCloseError' ||
+    /closed without error/i.test(rawMsg)
+  ) {
+    category = 'closed_without_error';
+  } else if (
     rawName === 'RedisNotReadyError' ||
     /stream isn't writeable|enableOfflineQueue|connection is closed/i.test(rawMsg)
   ) {
@@ -141,29 +163,41 @@ export function sanitizeRedisError(err: unknown): SafeRedisErrorInfo {
 
 /**
  * Builds hardened ioredis options from REDIS_URL without mutating or logging the URL.
- * Uses case-insensitive `rediss://` detection and explicit SNI `servername` for hostnames.
+ * Uses case-insensitive `rediss://` detection, strict TLS + explicit SNI `servername`,
+ * and RESP2 (`protocol: 2`) without optional `SETINFO`/`MAINT_NOTIFICATIONS` handshake commands.
  */
 export function buildRedisClientOptions(redisUrl: string): {
   options: RedisOptions;
   useTls: boolean;
   tlsServernameSet: boolean;
+  config: SafeRedisConfigShape;
 } {
   const useTls = /^rediss:\/\//i.test(redisUrl);
+  const isPlain = /^redis:\/\//i.test(redisUrl);
   let tlsServername: string | undefined;
+  let urlValid = false;
+  let hasUsername = false;
+  let hasPassword = false;
 
-  if (useTls) {
-    try {
-      const parsed = new URL(redisUrl);
+  try {
+    const parsed = new URL(redisUrl);
+    urlValid = useTls || isPlain;
+    hasUsername = Boolean(parsed.username);
+    hasPassword = Boolean(parsed.password);
+    if (useTls) {
       const hostname = parsed.hostname.replace(/^\[|\]$/g, '');
       if (hostname && net.isIP(hostname) === 0) {
         tlsServername = hostname;
       }
-    } catch {
-      // Never log raw URL; invalid URL surfaces safely through sanitizeRedisError.
     }
+  } catch {
+    urlValid = false;
   }
 
   const options: RedisOptions = {
+    protocol: 2,
+    maintNotifications: 'disabled',
+    disableClientInfo: true,
     maxRetriesPerRequest: 1,
     enableOfflineQueue: false,
     connectTimeout: DEFAULT_CONNECT_TIMEOUT_MS,
@@ -183,17 +217,19 @@ export function buildRedisClientOptions(redisUrl: string): {
     },
   };
 
-  return { options, useTls, tlsServernameSet: Boolean(tlsServername) };
-}
-
-function logRedisErrorThrottled(info: SafeRedisErrorInfo, phase: string) {
-  const now = Date.now();
-  if (now - lastRedisErrorLogAt < 10_000) return;
-  lastRedisErrorLogAt = now;
-  logSecurityEvent('warn', 'redis_error', {
-    phase,
-    ...info,
-  });
+  return {
+    options,
+    useTls,
+    tlsServernameSet: Boolean(tlsServername),
+    config: {
+      useTls,
+      scheme: useTls ? 'rediss' : isPlain ? 'redis' : 'invalid',
+      urlValid,
+      tlsServernameSet: Boolean(tlsServername),
+      hasUsername,
+      hasPassword,
+    },
+  };
 }
 
 export interface RedisLifecycleClientLike {
@@ -204,10 +240,27 @@ export interface RedisLifecycleClientLike {
 
 function attachRedisLifecycleListeners(
   client: RedisLifecycleClientLike,
-  meta: { useTls: boolean; tlsServernameSet: boolean }
+  meta: SafeRedisConfigShape
 ): void {
+  let attemptCount = 0;
+  let attemptStartedAt = Date.now();
+  let attemptErrorSeen = false;
+  let hadTcpConnect = false;
+  let everReady = false;
+  let lastErrorInfo: SafeRedisErrorInfo | null = null;
+  let lastLoggedErrorKey = '';
+  let lastErrorLogAt = 0;
+  let lastReconnectLogAt = 0;
+  let lastDisconnectLogAt = 0;
+
   client.on('connecting', () => {
+    attemptCount += 1;
+    attemptStartedAt = Date.now();
+    attemptErrorSeen = false;
+    hadTcpConnect = false;
     logSecurityEvent('info', 'redis_connecting', {
+      attempt: attemptCount,
+      scheme: meta.scheme,
       useTls: meta.useTls,
       tlsServernameSet: meta.tlsServernameSet,
       state: client.status,
@@ -215,15 +268,22 @@ function attachRedisLifecycleListeners(
   });
 
   client.on('connect', () => {
+    hadTcpConnect = true;
     logSecurityEvent('info', 'redis_connecting', {
       phase: 'tcp_connected',
+      attempt: attemptCount,
       useTls: meta.useTls,
       state: client.status,
     });
   });
 
   client.on('ready', () => {
+    everReady = true;
+    lastErrorInfo = null;
+    lastLoggedErrorKey = '';
     logSecurityEvent('info', 'redis_connected', {
+      attempt: attemptCount,
+      scheme: meta.scheme,
       useTls: meta.useTls,
       tlsServernameSet: meta.tlsServernameSet,
       state: client.status,
@@ -231,34 +291,100 @@ function attachRedisLifecycleListeners(
   });
 
   client.on('error', (err) => {
-    logRedisErrorThrottled(sanitizeRedisError(err), 'client');
-  });
+    const info = sanitizeRedisError(err);
+    attemptErrorSeen = true;
+    lastErrorInfo = info;
 
-  client.on('reconnecting', (delayMs: unknown) => {
     const now = Date.now();
-    if (now - lastRedisReconnectLogAt < 15_000) return;
-    lastRedisReconnectLogAt = now;
-    logSecurityEvent('info', 'redis_connecting', {
-      phase: 'reconnecting',
-      delayMs: typeof delayMs === 'number' ? delayMs : undefined,
-      state: client.status,
-    });
+    const errorKey = `${info.category}:${info.errorCode ?? ''}:${info.errorName}`;
+    // Always log the first error or any change in failure category; throttle only identical repeats.
+    if (errorKey !== lastLoggedErrorKey || now - lastErrorLogAt >= 10_000) {
+      lastLoggedErrorKey = errorKey;
+      lastErrorLogAt = now;
+      logSecurityEvent('warn', 'redis_error', {
+        phase: 'client',
+        attempt: attemptCount,
+        hadTcpConnect,
+        useTls: meta.useTls,
+        scheme: meta.scheme,
+        ...info,
+      });
+    }
   });
 
   client.on('close', () => {
     const now = Date.now();
-    if (now - lastRedisDisconnectLogAt < 10_000) return;
-    lastRedisDisconnectLogAt = now;
-    logSecurityEvent('warn', 'redis_disconnected', {
-      phase: 'close',
+    const durationMs = Math.max(0, now - attemptStartedAt);
+
+    // ioredis emits `close` without `error` when the peer drops TCP immediately
+    // (e.g., plaintext `redis://` sent to a TLS-only port or firewall/proxy drop).
+    if (!attemptErrorSeen) {
+      const silentInfo: SafeRedisErrorInfo = {
+        errorName: 'RedisSilentCloseError',
+        category: 'closed_without_error',
+      };
+      lastErrorInfo = silentInfo;
+      const errorKey = `${silentInfo.category}:${hadTcpConnect}`;
+      if (errorKey !== lastLoggedErrorKey || now - lastErrorLogAt >= 10_000) {
+        lastLoggedErrorKey = errorKey;
+        lastErrorLogAt = now;
+        logSecurityEvent('warn', 'redis_error', {
+          phase: 'close_without_error',
+          attempt: attemptCount,
+          hadTcpConnect,
+          durationMs,
+          useTls: meta.useTls,
+          scheme: meta.scheme,
+          ...silentInfo,
+        });
+      }
+    }
+
+    if (now - lastDisconnectLogAt >= 10_000 || attemptCount === 1) {
+      lastDisconnectLogAt = now;
+      logSecurityEvent('warn', 'redis_disconnected', {
+        phase: 'close',
+        attempt: attemptCount,
+        hadTcpConnect,
+        everReady,
+        durationMs,
+        useTls: meta.useTls,
+        state: client.status,
+        ...(lastErrorInfo ? { lastErrorCategory: lastErrorInfo.category } : {}),
+      });
+    }
+  });
+
+  client.on('reconnecting', (delayMs: unknown) => {
+    const now = Date.now();
+    if (now - lastReconnectLogAt < 15_000 && attemptCount > 1) return;
+    lastReconnectLogAt = now;
+    logSecurityEvent('info', 'redis_connecting', {
+      phase: 'reconnecting',
+      attempt: attemptCount,
+      delayMs: typeof delayMs === 'number' ? delayMs : undefined,
+      hadTcpConnect,
+      everReady,
+      scheme: meta.scheme,
+      useTls: meta.useTls,
+      tlsServernameSet: meta.tlsServernameSet,
       state: client.status,
+      ...(lastErrorInfo
+        ? {
+            lastErrorCategory: lastErrorInfo.category,
+            ...(lastErrorInfo.errorCode !== undefined ? { lastErrorCode: lastErrorInfo.errorCode } : {}),
+          }
+        : {}),
     });
   });
 
   client.on('end', () => {
     logSecurityEvent('warn', 'redis_disconnected', {
       phase: 'end',
+      attempt: attemptCount,
+      everReady,
       state: client.status,
+      ...(lastErrorInfo ? { lastErrorCategory: lastErrorInfo.category } : {}),
     });
   });
 }
@@ -291,15 +417,29 @@ export function getRedisConnectionStatus(
   }
 }
 
+export function getLastRedisStartupDiagnostics(): RedisStartupResult | null {
+  return lastStartupDiagnostics;
+}
+
 export function getRedisClient(): Redis | null {
   const { redisUrl } = getServerEnv();
   if (!redisUrl) return null;
 
   if (redisClient) return redisClient;
 
-  const { options, useTls, tlsServernameSet } = buildRedisClientOptions(redisUrl);
+  const { options, config } = buildRedisClientOptions(redisUrl);
+  if (!config.urlValid) {
+    logSecurityEvent('error', 'redis_error', {
+      phase: 'config',
+      errorName: 'InvalidRedisUrlError',
+      category: 'invalid_url',
+      scheme: config.scheme,
+      useTls: config.useTls,
+    });
+  }
+
   const client = new Redis(redisUrl, options);
-  attachRedisLifecycleListeners(client, { useTls, tlsServernameSet });
+  attachRedisLifecycleListeners(client, config);
 
   redisClient = client;
   return client;
@@ -313,90 +453,131 @@ export interface RedisStartupDeps {
 
 /**
  * Eagerly initializes Redis during startup when REDIS_URL is configured and waits
- * briefly (bounded by connectTimeout) for the initial ready/error/end transition.
+ * briefly (bounded by connectTimeout) for the initial ready/error/close/end transition.
  *
- * - Never pretends Redis is connected if handshake fails or times out.
+ * - Logs safe config shape (`scheme`, `useTls`, `urlValid`, `hasUsername`, `hasPassword`, `tlsServernameSet`).
+ * - Never pretends Redis is connected if handshake fails, closes silently, or times out.
  * - Never blocks server boot indefinitely during a Redis outage (rateLimit.ts
  *   continues enforcing fail-closed 503 on sensitive routes and bounded fallback on reads).
  */
 export async function initializeRedisForStartup(
   deps: RedisStartupDeps = {}
-): Promise<{ status: RedisConnectionStatus; error?: SafeRedisErrorInfo }> {
+): Promise<RedisStartupResult> {
   const redisUrl = deps.redisUrl ?? getServerEnv().redisUrl;
   if (!redisUrl) {
     logSecurityEvent('warn', 'redis_not_configured', {
       distributedRateLimitActive: false,
     });
-    return { status: 'not_configured' };
+    const res: RedisStartupResult = { status: 'not_configured' };
+    lastStartupDiagnostics = res;
+    return res;
   }
 
+  const { config } = buildRedisClientOptions(redisUrl);
   let client: RedisLifecycleClientLike | null;
   try {
     client = deps.createClient ? deps.createClient() : getRedisClient();
   } catch (err) {
     const info = sanitizeRedisError(err);
-    logSecurityEvent('error', 'redis_error', { phase: 'startup_init', ...info });
-    return { status: 'disconnected', error: info };
+    logSecurityEvent('error', 'redis_error', {
+      phase: 'startup_init',
+      scheme: config.scheme,
+      useTls: config.useTls,
+      urlValid: config.urlValid,
+      ...info,
+    });
+    const res: RedisStartupResult = { status: 'disconnected', error: info, config };
+    lastStartupDiagnostics = res;
+    return res;
   }
 
   if (!client) {
-    return { status: 'disconnected' };
+    const res: RedisStartupResult = { status: 'disconnected', config };
+    lastStartupDiagnostics = res;
+    return res;
   }
 
   if (client.status === 'ready') {
-    return { status: 'connected' };
+    const res: RedisStartupResult = { status: 'connected', config, hadTcpConnect: true };
+    lastStartupDiagnostics = res;
+    return res;
   }
 
   const timeoutMs = deps.timeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
 
-  return await new Promise<{ status: RedisConnectionStatus; error?: SafeRedisErrorInfo }>(
-    (resolve) => {
-      let settled = false;
-      let timer: ReturnType<typeof setTimeout> | undefined;
+  const result = await new Promise<RedisStartupResult>((resolve) => {
+    let settled = false;
+    let hadTcpConnect = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
 
-      const finish = (result: { status: RedisConnectionStatus; error?: SafeRedisErrorInfo }) => {
-        if (settled) return;
-        settled = true;
-        if (timer) clearTimeout(timer);
-        client!.off('ready', onReady);
-        client!.off('error', onError);
-        client!.off('end', onEnd);
-        resolve(result);
+    const finish = (res: RedisStartupResult) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      client!.off('connect', onConnect);
+      client!.off('ready', onReady);
+      client!.off('error', onError);
+      client!.off('close', onClose);
+      client!.off('end', onEnd);
+      resolve(res);
+    };
+
+    const onConnect = () => {
+      hadTcpConnect = true;
+    };
+
+    const onReady = () => {
+      finish({ status: 'connected', config, hadTcpConnect: true });
+    };
+
+    const onError = (err: unknown) => {
+      const info = sanitizeRedisError(err);
+      finish({ status: 'disconnected', error: info, config, hadTcpConnect });
+    };
+
+    const onClose = () => {
+      // Catches silent socket closes where ioredis emits `close` without `error`.
+      finish({
+        status: 'disconnected',
+        error: { errorName: 'RedisSilentCloseError', category: 'closed_without_error' },
+        config,
+        hadTcpConnect,
+      });
+    };
+
+    const onEnd = () => {
+      finish({
+        status: 'disconnected',
+        error: { errorName: 'RedisClosedError', category: 'connection_error' },
+        config,
+        hadTcpConnect,
+      });
+    };
+
+    client!.on('connect', onConnect);
+    client!.on('ready', onReady);
+    client!.on('error', onError);
+    client!.on('close', onClose);
+    client!.on('end', onEnd);
+
+    timer = setTimeout(() => {
+      const info: SafeRedisErrorInfo = {
+        errorName: 'RedisStartupTimeoutError',
+        category: 'connection_timeout',
       };
+      logSecurityEvent('warn', 'redis_error', {
+        phase: 'startup_timeout',
+        scheme: config.scheme,
+        useTls: config.useTls,
+        hadTcpConnect,
+        ...info,
+      });
+      finish({ status: 'disconnected', error: info, config, hadTcpConnect });
+    }, timeoutMs);
+  });
 
-      const onReady = () => {
-        finish({ status: 'connected' });
-      };
-
-      const onError = (err: unknown) => {
-        const info = sanitizeRedisError(err);
-        finish({ status: 'disconnected', error: info });
-      };
-
-      const onEnd = () => {
-        finish({
-          status: 'disconnected',
-          error: { errorName: 'RedisClosedError', category: 'connection_error' },
-        });
-      };
-
-      client!.on('ready', onReady);
-      client!.on('error', onError);
-      client!.on('end', onEnd);
-
-      timer = setTimeout(() => {
-        const info: SafeRedisErrorInfo = {
-          errorName: 'RedisStartupTimeoutError',
-          category: 'connection_timeout',
-        };
-        logSecurityEvent('warn', 'redis_error', {
-          phase: 'startup_timeout',
-          ...info,
-        });
-        finish({ status: 'disconnected', error: info });
-      }, timeoutMs);
-    }
-  );
+  lastStartupDiagnostics = result;
+  return result;
 }
 
 export interface RedisRateLimitClient {
@@ -427,7 +608,10 @@ export async function incrementRedisRateLimit(
     const ttlMs = Math.max(1000, Number(res?.[1] ?? windowMs));
     return { count, ttlMs };
   } catch (err) {
-    logRedisErrorThrottled(sanitizeRedisError(err), 'rate_limit_eval');
+    logSecurityEvent('warn', 'redis_error', {
+      phase: 'rate_limit_eval',
+      ...sanitizeRedisError(err),
+    });
     throw err;
   }
 }

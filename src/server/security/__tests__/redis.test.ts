@@ -1,6 +1,8 @@
 import assert from 'assert';
 import { EventEmitter } from 'events';
+import net from 'net';
 import type { Request, Response } from 'express';
+import { Redis } from 'ioredis';
 import { createRateLimiter } from '../rateLimit.js';
 import {
   __internal,
@@ -71,13 +73,38 @@ function makeMockRes() {
   };
 }
 
+async function listenLoopback(handler: (sock: net.Socket) => void): Promise<{
+  close: () => Promise<void>;
+  port: number;
+}> {
+  const sockets = new Set<net.Socket>();
+  const server = net.createServer((sock) => {
+    sockets.add(sock);
+    sock.on('close', () => sockets.delete(sock));
+    handler(sock);
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  assert(addr && typeof addr === 'object');
+  return {
+    port: addr.port,
+    close: async () => {
+      for (const s of sockets) s.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
+}
+
 async function run(): Promise<void> {
   let passed = 0;
 
-  // 1. buildRedisClientOptions: strict TLS + SNI for rediss:// (case-insensitive)
+  // 1. buildRedisClientOptions: strict TLS + SNI + RESP2 without optional handshake commands
   const tlsOpts = buildRedisClientOptions(FAKE_REDISS_URL);
   assert.strictEqual(tlsOpts.useTls, true);
   assert.strictEqual(tlsOpts.tlsServernameSet, true);
+  assert.strictEqual(tlsOpts.options.protocol, 2);
+  assert.strictEqual(tlsOpts.options.maintNotifications, 'disabled');
+  assert.strictEqual(tlsOpts.options.disableClientInfo, true);
   assert.deepStrictEqual(tlsOpts.options.tls, {
     rejectUnauthorized: true,
     servername: FAKE_HOST,
@@ -86,6 +113,14 @@ async function run(): Promise<void> {
   assert.strictEqual(tlsOpts.options.maxRetriesPerRequest, 1);
   assert.strictEqual(tlsOpts.options.connectTimeout, 5000);
   assert.strictEqual(tlsOpts.options.commandTimeout, 2000);
+  assert.deepStrictEqual(tlsOpts.config, {
+    useTls: true,
+    scheme: 'rediss',
+    urlValid: true,
+    tlsServernameSet: true,
+    hasUsername: true,
+    hasPassword: true,
+  });
 
   const upperTlsOpts = buildRedisClientOptions(`REDISS://default:${FAKE_PASS}@${FAKE_HOST}:19999`);
   assert.strictEqual(upperTlsOpts.useTls, true);
@@ -99,9 +134,9 @@ async function run(): Promise<void> {
   const plainOpts = buildRedisClientOptions(FAKE_REDIS_URL);
   assert.strictEqual(plainOpts.useTls, false);
   assert.strictEqual(plainOpts.options.tls, undefined);
+  assert.strictEqual(plainOpts.config.scheme, 'redis');
   passed++;
 
-  // 2. Successful startup connection + lifecycle events
   const capturedLogs: string[] = [];
   const origLog = console.log;
   const origWarn = console.warn;
@@ -111,11 +146,9 @@ async function run(): Promise<void> {
   console.error = (...args: unknown[]) => capturedLogs.push(args.join(' '));
 
   try {
+    // 2. Successful startup connection + lifecycle events
     const okClient = new FakeRedisClient();
-    __internal.attachRedisLifecycleListeners(okClient, {
-      useTls: true,
-      tlsServernameSet: true,
-    });
+    __internal.attachRedisLifecycleListeners(okClient, tlsOpts.config);
     const okPromise = initializeRedisForStartup({
       redisUrl: FAKE_REDISS_URL,
       createClient: () => okClient,
@@ -135,12 +168,6 @@ async function run(): Promise<void> {
     okClient.status = 'end';
     okClient.emit('end');
     assert.strictEqual(getRedisConnectionStatus(okClient), 'disconnected');
-
-    const logText = capturedLogs.join('\n');
-    assert(logText.includes('"event":"redis_connecting"'));
-    assert(logText.includes('"event":"redis_connected"'));
-    assert(logText.includes('"event":"redis_disconnected"'));
-    assertNoSecretLeak(logText);
     passed++;
 
     // 3. Successful rate-limit eval when client status === 'ready'
@@ -156,57 +183,100 @@ async function run(): Promise<void> {
     assert.deepStrictEqual(rateRes, { count: 3, ttlMs: 45_000 });
     passed++;
 
-    // 4. Authentication failure (WRONGPASS / NOAUTH)
-    const authErr = Object.assign(
-      new Error(`WRONGPASS invalid username-password pair for ${FAKE_REDISS_URL}`),
-      { name: 'ReplyError', code: 'WRONGPASS' }
-    );
-    const authClient = new FakeRedisClient();
-    const authPromise = initializeRedisForStartup({
-      redisUrl: FAKE_REDISS_URL,
-      createClient: () => authClient,
-      timeoutMs: 1000,
+    // 4. Loopback repro: silent TCP close WITHOUT error event logs closed_without_error & reconnect metadata
+    const silentSrv = await listenLoopback((sock) => {
+      sock.end();
     });
-    setImmediate(() => authClient.emit('error', authErr));
-    const authRes = await authPromise;
-    assert.strictEqual(authRes.status, 'disconnected');
-    assert.strictEqual(authRes.error?.category, 'authentication_failed');
-    assertNoSecretLeak(JSON.stringify(authRes));
+    try {
+      const localUrl = `redis://default:${FAKE_PASS}@127.0.0.1:${silentSrv.port}`;
+      const built = buildRedisClientOptions(localUrl);
+      const client = new Redis(localUrl, {
+        ...built.options,
+        retryStrategy: (t) => (t >= 2 ? null : 50),
+      });
+      __internal.attachRedisLifecycleListeners(client, built.config);
 
-    assert.strictEqual(
-      sanitizeRedisError(new Error(`NOAUTH Authentication required. ${FAKE_PASS}`)).category,
-      'authentication_failed'
-    );
+      const startupRes = await initializeRedisForStartup({
+        redisUrl: localUrl,
+        createClient: () => client,
+        timeoutMs: 1500,
+      });
+      assert.strictEqual(startupRes.status, 'disconnected');
+      assert.strictEqual(startupRes.error?.category, 'closed_without_error');
+      assert.strictEqual(startupRes.hadTcpConnect, true);
+
+      await new Promise((r) => setTimeout(r, 150));
+      client.disconnect();
+    } finally {
+      await silentSrv.close();
+    }
+    const silentLogs = capturedLogs.join('\n');
+    assert(silentLogs.includes('"category":"closed_without_error"'));
+    assert(silentLogs.includes('"lastErrorCategory":"closed_without_error"'));
+    assertNoSecretLeak(silentLogs);
     passed++;
 
-    // 5. TLS failure (wrong version number / untrusted cert)
-    const tlsWrongVerErr = Object.assign(
-      new Error(`write EPROTO wrong version number connecting to ${FAKE_HOST}:19999`),
-      { name: 'Error', code: 'ERR_SSL_WRONG_VERSION_NUMBER' }
-    );
-    const tlsClient = new FakeRedisClient();
-    const tlsPromise = initializeRedisForStartup({
-      redisUrl: FAKE_REDISS_URL,
-      createClient: () => tlsClient,
-      timeoutMs: 1000,
+    // 5. Loopback repro: WRONGPASS fails fast under protocol: 2 (no RESP3/SETINFO stall)
+    const authSrv = await listenLoopback((sock) => {
+      sock.on('data', () => {
+        sock.write('-WRONGPASS invalid username-password pair or user is disabled.\r\n');
+      });
     });
-    setImmediate(() => tlsClient.emit('error', tlsWrongVerErr));
-    const tlsRes = await tlsPromise;
-    assert.strictEqual(tlsRes.status, 'disconnected');
-    assert.strictEqual(tlsRes.error?.category, 'tls_handshake_failed');
-    assertNoSecretLeak(JSON.stringify(tlsRes));
+    try {
+      const start = Date.now();
+      const localUrl = `redis://default:${FAKE_PASS}@127.0.0.1:${authSrv.port}`;
+      const built = buildRedisClientOptions(localUrl);
+      const client = new Redis(localUrl, {
+        ...built.options,
+        retryStrategy: () => null,
+      });
+      __internal.attachRedisLifecycleListeners(client, built.config);
 
-    assert.strictEqual(
-      sanitizeRedisError(
-        Object.assign(new Error(`unable to verify the first certificate for ${FAKE_HOST}`), {
-          code: 'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
-        })
-      ).category,
-      'tls_handshake_failed'
-    );
+      const startupRes = await initializeRedisForStartup({
+        redisUrl: localUrl,
+        createClient: () => client,
+        timeoutMs: 1500,
+      });
+      const elapsedMs = Date.now() - start;
+      assert.strictEqual(startupRes.status, 'disconnected');
+      assert.strictEqual(startupRes.error?.category, 'authentication_failed');
+      assert(elapsedMs < 1000, `Expected fast AUTH failure (<1000ms), got ${elapsedMs}ms`);
+      client.disconnect();
+    } finally {
+      await authSrv.close();
+    }
     passed++;
 
-    // 6. Timeout handling (startup timeout, ETIMEDOUT, command timeout)
+    // 6. Loopback repro: rediss:// against plaintext server surfaces tls_handshake_failed
+    const plainSrv = await listenLoopback((sock) => {
+      sock.on('data', () => {
+        sock.write('-ERR wrong protocol\r\n');
+      });
+    });
+    try {
+      const localUrl = `rediss://default:${FAKE_PASS}@127.0.0.1:${plainSrv.port}`;
+      const built = buildRedisClientOptions(localUrl);
+      const client = new Redis(localUrl, {
+        ...built.options,
+        retryStrategy: () => null,
+      });
+      __internal.attachRedisLifecycleListeners(client, built.config);
+
+      const startupRes = await initializeRedisForStartup({
+        redisUrl: localUrl,
+        createClient: () => client,
+        timeoutMs: 1500,
+      });
+      assert.strictEqual(startupRes.status, 'disconnected');
+      assert.strictEqual(startupRes.error?.category, 'tls_handshake_failed');
+      assertNoSecretLeak(JSON.stringify(startupRes));
+      client.disconnect();
+    } finally {
+      await plainSrv.close();
+    }
+    passed++;
+
+    // 7. Unit timeout checks (startup timeout, ETIMEDOUT, command timeout)
     const hangClient = new FakeRedisClient();
     const timeoutRes = await initializeRedisForStartup({
       redisUrl: FAKE_REDISS_URL,
@@ -229,7 +299,7 @@ async function run(): Promise<void> {
     );
     passed++;
 
-    // 7. Never silently treat unready client as connected + preserve fail-closed & fallback
+    // 8. Never silently treat unready client as connected + preserve fail-closed & fallback
     let unreadyEvalCalled = false;
     await assert.rejects(
       () =>

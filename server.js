@@ -861,9 +861,7 @@ var ContactInquiryModel = getOrCreateModel(
 import net from "net";
 import { Redis } from "ioredis";
 var redisClient = null;
-var lastRedisErrorLogAt = 0;
-var lastRedisReconnectLogAt = 0;
-var lastRedisDisconnectLogAt = 0;
+var lastStartupDiagnostics = null;
 var DEFAULT_CONNECT_TIMEOUT_MS = 5e3;
 var DEFAULT_COMMAND_TIMEOUT_MS = 2e3;
 var RATE_LIMIT_LUA = `
@@ -906,6 +904,8 @@ function sanitizeRedisError(err) {
     category = "connection_timeout";
   } else if (rawCode === "ECONNRESET" || rawCode === "EPIPE" || /ECONNRESET|EPIPE|socket hang up/i.test(rawMsg)) {
     category = "connection_reset";
+  } else if (rawName === "RedisSilentCloseError" || /closed without error/i.test(rawMsg)) {
+    category = "closed_without_error";
   } else if (rawName === "RedisNotReadyError" || /stream isn't writeable|enableOfflineQueue|connection is closed/i.test(rawMsg)) {
     category = "client_not_ready";
   }
@@ -917,18 +917,29 @@ function sanitizeRedisError(err) {
 }
 function buildRedisClientOptions(redisUrl) {
   const useTls = /^rediss:\/\//i.test(redisUrl);
+  const isPlain = /^redis:\/\//i.test(redisUrl);
   let tlsServername;
-  if (useTls) {
-    try {
-      const parsed = new URL(redisUrl);
+  let urlValid = false;
+  let hasUsername = false;
+  let hasPassword = false;
+  try {
+    const parsed = new URL(redisUrl);
+    urlValid = useTls || isPlain;
+    hasUsername = Boolean(parsed.username);
+    hasPassword = Boolean(parsed.password);
+    if (useTls) {
       const hostname = parsed.hostname.replace(/^\[|\]$/g, "");
       if (hostname && net.isIP(hostname) === 0) {
         tlsServername = hostname;
       }
-    } catch {
     }
+  } catch {
+    urlValid = false;
   }
   const options = {
+    protocol: 2,
+    maintNotifications: "disabled",
+    disableClientInfo: true,
     maxRetriesPerRequest: 1,
     enableOfflineQueue: false,
     connectTimeout: DEFAULT_CONNECT_TIMEOUT_MS,
@@ -945,65 +956,149 @@ function buildRedisClientOptions(redisUrl) {
       return Math.min(times * 500, 5e3);
     }
   };
-  return { options, useTls, tlsServernameSet: Boolean(tlsServername) };
-}
-function logRedisErrorThrottled(info, phase) {
-  const now = Date.now();
-  if (now - lastRedisErrorLogAt < 1e4) return;
-  lastRedisErrorLogAt = now;
-  logSecurityEvent("warn", "redis_error", {
-    phase,
-    ...info
-  });
+  return {
+    options,
+    useTls,
+    tlsServernameSet: Boolean(tlsServername),
+    config: {
+      useTls,
+      scheme: useTls ? "rediss" : isPlain ? "redis" : "invalid",
+      urlValid,
+      tlsServernameSet: Boolean(tlsServername),
+      hasUsername,
+      hasPassword
+    }
+  };
 }
 function attachRedisLifecycleListeners(client, meta) {
+  let attemptCount = 0;
+  let attemptStartedAt = Date.now();
+  let attemptErrorSeen = false;
+  let hadTcpConnect = false;
+  let everReady = false;
+  let lastErrorInfo = null;
+  let lastLoggedErrorKey = "";
+  let lastErrorLogAt = 0;
+  let lastReconnectLogAt = 0;
+  let lastDisconnectLogAt = 0;
   client.on("connecting", () => {
+    attemptCount += 1;
+    attemptStartedAt = Date.now();
+    attemptErrorSeen = false;
+    hadTcpConnect = false;
     logSecurityEvent("info", "redis_connecting", {
+      attempt: attemptCount,
+      scheme: meta.scheme,
       useTls: meta.useTls,
       tlsServernameSet: meta.tlsServernameSet,
       state: client.status
     });
   });
   client.on("connect", () => {
+    hadTcpConnect = true;
     logSecurityEvent("info", "redis_connecting", {
       phase: "tcp_connected",
+      attempt: attemptCount,
       useTls: meta.useTls,
       state: client.status
     });
   });
   client.on("ready", () => {
+    everReady = true;
+    lastErrorInfo = null;
+    lastLoggedErrorKey = "";
     logSecurityEvent("info", "redis_connected", {
+      attempt: attemptCount,
+      scheme: meta.scheme,
       useTls: meta.useTls,
       tlsServernameSet: meta.tlsServernameSet,
       state: client.status
     });
   });
   client.on("error", (err) => {
-    logRedisErrorThrottled(sanitizeRedisError(err), "client");
-  });
-  client.on("reconnecting", (delayMs) => {
+    const info = sanitizeRedisError(err);
+    attemptErrorSeen = true;
+    lastErrorInfo = info;
     const now = Date.now();
-    if (now - lastRedisReconnectLogAt < 15e3) return;
-    lastRedisReconnectLogAt = now;
-    logSecurityEvent("info", "redis_connecting", {
-      phase: "reconnecting",
-      delayMs: typeof delayMs === "number" ? delayMs : void 0,
-      state: client.status
-    });
+    const errorKey = `${info.category}:${info.errorCode ?? ""}:${info.errorName}`;
+    if (errorKey !== lastLoggedErrorKey || now - lastErrorLogAt >= 1e4) {
+      lastLoggedErrorKey = errorKey;
+      lastErrorLogAt = now;
+      logSecurityEvent("warn", "redis_error", {
+        phase: "client",
+        attempt: attemptCount,
+        hadTcpConnect,
+        useTls: meta.useTls,
+        scheme: meta.scheme,
+        ...info
+      });
+    }
   });
   client.on("close", () => {
     const now = Date.now();
-    if (now - lastRedisDisconnectLogAt < 1e4) return;
-    lastRedisDisconnectLogAt = now;
-    logSecurityEvent("warn", "redis_disconnected", {
-      phase: "close",
-      state: client.status
+    const durationMs = Math.max(0, now - attemptStartedAt);
+    if (!attemptErrorSeen) {
+      const silentInfo = {
+        errorName: "RedisSilentCloseError",
+        category: "closed_without_error"
+      };
+      lastErrorInfo = silentInfo;
+      const errorKey = `${silentInfo.category}:${hadTcpConnect}`;
+      if (errorKey !== lastLoggedErrorKey || now - lastErrorLogAt >= 1e4) {
+        lastLoggedErrorKey = errorKey;
+        lastErrorLogAt = now;
+        logSecurityEvent("warn", "redis_error", {
+          phase: "close_without_error",
+          attempt: attemptCount,
+          hadTcpConnect,
+          durationMs,
+          useTls: meta.useTls,
+          scheme: meta.scheme,
+          ...silentInfo
+        });
+      }
+    }
+    if (now - lastDisconnectLogAt >= 1e4 || attemptCount === 1) {
+      lastDisconnectLogAt = now;
+      logSecurityEvent("warn", "redis_disconnected", {
+        phase: "close",
+        attempt: attemptCount,
+        hadTcpConnect,
+        everReady,
+        durationMs,
+        useTls: meta.useTls,
+        state: client.status,
+        ...lastErrorInfo ? { lastErrorCategory: lastErrorInfo.category } : {}
+      });
+    }
+  });
+  client.on("reconnecting", (delayMs) => {
+    const now = Date.now();
+    if (now - lastReconnectLogAt < 15e3 && attemptCount > 1) return;
+    lastReconnectLogAt = now;
+    logSecurityEvent("info", "redis_connecting", {
+      phase: "reconnecting",
+      attempt: attemptCount,
+      delayMs: typeof delayMs === "number" ? delayMs : void 0,
+      hadTcpConnect,
+      everReady,
+      scheme: meta.scheme,
+      useTls: meta.useTls,
+      tlsServernameSet: meta.tlsServernameSet,
+      state: client.status,
+      ...lastErrorInfo ? {
+        lastErrorCategory: lastErrorInfo.category,
+        ...lastErrorInfo.errorCode !== void 0 ? { lastErrorCode: lastErrorInfo.errorCode } : {}
+      } : {}
     });
   });
   client.on("end", () => {
     logSecurityEvent("warn", "redis_disconnected", {
       phase: "end",
-      state: client.status
+      attempt: attemptCount,
+      everReady,
+      state: client.status,
+      ...lastErrorInfo ? { lastErrorCategory: lastErrorInfo.category } : {}
     });
   });
 }
@@ -1035,9 +1130,18 @@ function getRedisClient() {
   const { redisUrl } = getServerEnv();
   if (!redisUrl) return null;
   if (redisClient) return redisClient;
-  const { options, useTls, tlsServernameSet } = buildRedisClientOptions(redisUrl);
+  const { options, config } = buildRedisClientOptions(redisUrl);
+  if (!config.urlValid) {
+    logSecurityEvent("error", "redis_error", {
+      phase: "config",
+      errorName: "InvalidRedisUrlError",
+      category: "invalid_url",
+      scheme: config.scheme,
+      useTls: config.useTls
+    });
+  }
   const client = new Redis(redisUrl, options);
-  attachRedisLifecycleListeners(client, { useTls, tlsServernameSet });
+  attachRedisLifecycleListeners(client, config);
   redisClient = client;
   return client;
 }
@@ -1047,65 +1151,101 @@ async function initializeRedisForStartup(deps = {}) {
     logSecurityEvent("warn", "redis_not_configured", {
       distributedRateLimitActive: false
     });
-    return { status: "not_configured" };
+    const res = { status: "not_configured" };
+    lastStartupDiagnostics = res;
+    return res;
   }
+  const { config } = buildRedisClientOptions(redisUrl);
   let client;
   try {
     client = deps.createClient ? deps.createClient() : getRedisClient();
   } catch (err) {
     const info = sanitizeRedisError(err);
-    logSecurityEvent("error", "redis_error", { phase: "startup_init", ...info });
-    return { status: "disconnected", error: info };
+    logSecurityEvent("error", "redis_error", {
+      phase: "startup_init",
+      scheme: config.scheme,
+      useTls: config.useTls,
+      urlValid: config.urlValid,
+      ...info
+    });
+    const res = { status: "disconnected", error: info, config };
+    lastStartupDiagnostics = res;
+    return res;
   }
   if (!client) {
-    return { status: "disconnected" };
+    const res = { status: "disconnected", config };
+    lastStartupDiagnostics = res;
+    return res;
   }
   if (client.status === "ready") {
-    return { status: "connected" };
+    const res = { status: "connected", config, hadTcpConnect: true };
+    lastStartupDiagnostics = res;
+    return res;
   }
   const timeoutMs = deps.timeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
-  return await new Promise(
-    (resolve) => {
-      let settled = false;
-      let timer;
-      const finish = (result) => {
-        if (settled) return;
-        settled = true;
-        if (timer) clearTimeout(timer);
-        client.off("ready", onReady);
-        client.off("error", onError);
-        client.off("end", onEnd);
-        resolve(result);
+  const result = await new Promise((resolve) => {
+    let settled = false;
+    let hadTcpConnect = false;
+    let timer;
+    const finish = (res) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      client.off("connect", onConnect);
+      client.off("ready", onReady);
+      client.off("error", onError);
+      client.off("close", onClose);
+      client.off("end", onEnd);
+      resolve(res);
+    };
+    const onConnect = () => {
+      hadTcpConnect = true;
+    };
+    const onReady = () => {
+      finish({ status: "connected", config, hadTcpConnect: true });
+    };
+    const onError = (err) => {
+      const info = sanitizeRedisError(err);
+      finish({ status: "disconnected", error: info, config, hadTcpConnect });
+    };
+    const onClose = () => {
+      finish({
+        status: "disconnected",
+        error: { errorName: "RedisSilentCloseError", category: "closed_without_error" },
+        config,
+        hadTcpConnect
+      });
+    };
+    const onEnd = () => {
+      finish({
+        status: "disconnected",
+        error: { errorName: "RedisClosedError", category: "connection_error" },
+        config,
+        hadTcpConnect
+      });
+    };
+    client.on("connect", onConnect);
+    client.on("ready", onReady);
+    client.on("error", onError);
+    client.on("close", onClose);
+    client.on("end", onEnd);
+    timer = setTimeout(() => {
+      const info = {
+        errorName: "RedisStartupTimeoutError",
+        category: "connection_timeout"
       };
-      const onReady = () => {
-        finish({ status: "connected" });
-      };
-      const onError = (err) => {
-        const info = sanitizeRedisError(err);
-        finish({ status: "disconnected", error: info });
-      };
-      const onEnd = () => {
-        finish({
-          status: "disconnected",
-          error: { errorName: "RedisClosedError", category: "connection_error" }
-        });
-      };
-      client.on("ready", onReady);
-      client.on("error", onError);
-      client.on("end", onEnd);
-      timer = setTimeout(() => {
-        const info = {
-          errorName: "RedisStartupTimeoutError",
-          category: "connection_timeout"
-        };
-        logSecurityEvent("warn", "redis_error", {
-          phase: "startup_timeout",
-          ...info
-        });
-        finish({ status: "disconnected", error: info });
-      }, timeoutMs);
-    }
-  );
+      logSecurityEvent("warn", "redis_error", {
+        phase: "startup_timeout",
+        scheme: config.scheme,
+        useTls: config.useTls,
+        hadTcpConnect,
+        ...info
+      });
+      finish({ status: "disconnected", error: info, config, hadTcpConnect });
+    }, timeoutMs);
+  });
+  lastStartupDiagnostics = result;
+  return result;
 }
 async function incrementRedisRateLimit(key, windowMs, injectedClient) {
   const client = injectedClient !== void 0 ? injectedClient : getRedisClient();
@@ -1123,7 +1263,10 @@ async function incrementRedisRateLimit(key, windowMs, injectedClient) {
     const ttlMs = Math.max(1e3, Number(res?.[1] ?? windowMs));
     return { count, ttlMs };
   } catch (err) {
-    logRedisErrorThrottled(sanitizeRedisError(err), "rate_limit_eval");
+    logSecurityEvent("warn", "redis_error", {
+      phase: "rate_limit_eval",
+      ...sanitizeRedisError(err)
+    });
     throw err;
   }
 }
@@ -3116,7 +3259,7 @@ function injectSeoIntoHtml(template, pathname, origin, nonce) {
 }
 async function createServer() {
   await initializeMongoDBForStartup();
-  await initializeRedisForStartup();
+  const cacheStartup = await initializeRedisForStartup();
   const app = express();
   app.disable("x-powered-by");
   app.set("trust proxy", env.trustProxy);
@@ -3263,7 +3406,15 @@ async function createServer() {
       trustProxy: String(env.trustProxy),
       trustCloudflareHeaders: env.trustCloudflareHeaders,
       mongoStatus: getMongoConnectionStatus(),
-      cacheStatus: getRedisConnectionStatus()
+      cacheStatus: getRedisConnectionStatus(),
+      ...cacheStartup.config ? {
+        cacheScheme: cacheStartup.config.scheme,
+        cacheUseTls: cacheStartup.config.useTls,
+        cacheUrlValid: cacheStartup.config.urlValid,
+        cacheHasAuth: cacheStartup.config.hasUsername || cacheStartup.config.hasPassword
+      } : {},
+      ...cacheStartup.error ? { cacheErrorCategory: cacheStartup.error.category } : {},
+      ...cacheStartup.hadTcpConnect !== void 0 ? { cacheHadTcpConnect: cacheStartup.hadTcpConnect } : {}
     });
   });
   server.requestTimeout = env.requestTimeoutMs;
