@@ -1,29 +1,13 @@
 import { useEffect, useState } from 'react';
 import { Trash2 } from 'lucide-react';
 import { GuestChannelTracker } from '../../components/dashboard/GuestChannelTracker';
+import { IntegrationsConfigPanel } from '../../components/dashboard/IntegrationsConfigPanel';
+import { LiveInstagramAnalyticsPanel } from '../../components/dashboard/LiveInstagramAnalyticsPanel';
 import { LiveYouTubeAnalyticsPanel } from '../../components/dashboard/LiveYouTubeAnalyticsPanel';
 import { OptionalOAuthCard } from '../../components/dashboard/OptionalOAuthCard';
 import { useTheme } from '../../context/ThemeContext';
 import { useTracking } from '../../context/TrackingContext';
 import { useYouTubeOAuth } from '../../hooks/useYouTubeOAuth';
-
-interface ReadinessItem {
-  provider: string;
-  configured: boolean;
-}
-
-interface HealthResponse {
-  ok: boolean;
-  databaseConnected: boolean;
-  integrations: {
-    database: ReadinessItem;
-    queue: ReadinessItem;
-    tokenEncryption: ReadinessItem;
-    youtubePublicApi: ReadinessItem;
-    youtubeOAuth: ReadinessItem;
-    instagramOAuth: ReadinessItem;
-  };
-}
 
 interface WorkspacePrefs {
   displayName: string;
@@ -51,8 +35,6 @@ export function DashboardSettingsPage() {
   const oauth = useYouTubeOAuth();
   const [prefs, setPrefs] = useState<WorkspacePrefs>(DEFAULT_PREFS);
   const [savedSection, setSavedSection] = useState<string | null>(null);
-  const [readiness, setReadiness] = useState<HealthResponse['integrations'] | null>(null);
-  const [healthError, setHealthError] = useState(false);
 
   useEffect(() => {
     try {
@@ -73,20 +55,6 @@ export function DashboardSettingsPage() {
     } catch {
       // Ignore storage access errors.
     }
-
-    let cancelled = false;
-    fetch('/api/public/analytics/capabilities')
-      .then((r) => (r.ok ? r.json() : Promise.reject(new Error('capabilities failed'))))
-      .then((data: HealthResponse) => {
-        if (!cancelled && data.integrations) setReadiness(data.integrations);
-      })
-      .catch(() => {
-        if (!cancelled) setHealthError(true);
-      });
-
-    return () => {
-      cancelled = true;
-    };
   }, []);
 
   function persist(sectionLabel: string) {
@@ -124,59 +92,16 @@ export function DashboardSettingsPage() {
         />
       )}
 
-      {/* Server Infrastructure Readiness */}
-      <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0B1120] overflow-hidden">
-        <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-800 space-y-1">
-          <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
-            Server readiness (environment keys only)
-          </h2>
-          <p className="text-xs text-slate-500 dark:text-slate-400">
-            API keys, database URLs, and encryption keys remain strictly on the backend server.
-          </p>
-        </div>
+      {oauth.instagramConnected && (
+        <LiveInstagramAnalyticsPanel
+          onReconnect={() => void oauth.authorize('instagram')}
+          onDisconnect={() => void oauth.disconnect('instagram')}
+          disconnectBusy={oauth.busyPlatform === 'instagram'}
+        />
+      )}
 
-        {healthError ? (
-          <p className="px-6 py-5 text-sm text-slate-600 dark:text-slate-400">
-            Unable to read backend readiness from /api/health.
-          </p>
-        ) : !readiness ? (
-          <p className="px-6 py-5 text-sm text-slate-500 dark:text-slate-400">
-            Checking backend environment...
-          </p>
-        ) : (
-          <div className="divide-y divide-slate-200 dark:divide-slate-800 text-sm">
-            {[
-              { ...readiness.database, envHint: 'MONGODB_URI' },
-              { ...readiness.queue, envHint: 'REDIS_URL' },
-              { ...readiness.tokenEncryption, envHint: 'TOKEN_ENCRYPTION_KEY' },
-              { ...readiness.youtubePublicApi, envHint: 'YOUTUBE_API_KEY' },
-              { ...readiness.youtubeOAuth, envHint: 'YOUTUBE_CLIENT_ID / YOUTUBE_CLIENT_SECRET' },
-              { ...readiness.instagramOAuth, envHint: 'INSTAGRAM_APP_ID / INSTAGRAM_APP_SECRET' },
-            ].map((item) => (
-              <div
-                key={item.provider}
-                className="px-6 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
-              >
-                <div className="space-y-0.5">
-                  <p className="font-medium text-slate-900 dark:text-slate-100">{item.provider}</p>
-                  <p className="text-xs font-mono text-slate-500 dark:text-slate-400">
-                    {item.envHint}
-                  </p>
-                </div>
-                <span
-                  className={`text-xs font-medium whitespace-nowrap ${
-                    item.configured
-                      ? 'text-emerald-700 dark:text-emerald-400'
-                      : 'text-slate-500 dark:text-slate-400'
-                  }`}
-                >
-                  {item.configured ? 'Configured in env' : 'Not configured'}
-                </span>
-              </div>
-            ))}
-          </div>
-        )}
-      </section>
+      {/* Integrations & API Configuration Diagnostics */}
+      <IntegrationsConfigPanel oauthStatus={oauth.status} />
 
       {/* Optional Local Workspace Label */}
       <section className="p-6 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0B1120] space-y-5">

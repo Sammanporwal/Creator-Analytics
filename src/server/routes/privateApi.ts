@@ -32,6 +32,7 @@ import { createRateLimiter } from '../security/rateLimit.js';
 import { allowMethods, clientLogKey } from '../security/requestGuard.js';
 import {
   YouTubeApiError,
+  buildUtcDateRange,
   fetchAuthenticatedYouTubeChannel,
   fetchYouTubeChannelAnalytics,
   validateAnalyticsDateRange,
@@ -44,6 +45,24 @@ import {
   resolveYouTubeRedirectUri,
   revokeGoogleToken,
 } from '../services/youtubeOAuthService.js';
+import {
+  InstagramApiError,
+  fetchConnectedInstagramAccount,
+  fetchInstagramDailyInsights,
+  fetchInstagramMediaWithInsights,
+} from '../services/instagramAnalyticsService.js';
+import {
+  InstagramOAuthError,
+  createInstagramAuthorizationRequest,
+  getValidInstagramAccessToken,
+  instagramTokenAad,
+  resolveInstagramRedirectUri,
+  revokeMetaPermissions,
+} from '../services/instagramOAuthService.js';
+import {
+  buildConfigDiagnostics,
+  type DiagnosticStatus,
+} from '../services/configDiagnosticsService.js';
 
 export const privateApiRouter = Router();
 
@@ -106,8 +125,8 @@ const PLATFORM_OAUTH_SPECS: Record<
   },
   instagram: {
     providerName: 'Meta OAuth for Instagram Professional Accounts',
-    accountRequirement: 'Eligible Instagram Creator or Business account linked to a Meta app.',
-    authorizationEndpoint: 'https://www.facebook.com/v20.0/dialog/oauth',
+    accountRequirement: 'Eligible Instagram Creator or Business account linked to a Facebook Page.',
+    authorizationEndpoint: 'https://www.facebook.com/v21.0/dialog/oauth',
     callbackPath: OAUTH_CALLBACK_PATHS.instagram,
     scopes: [
       {
@@ -118,6 +137,11 @@ const PLATFORM_OAUTH_SPECS: Record<
       {
         scope: ALLOWED_READONLY_SCOPES.instagram[1],
         label: 'Read reach, saves, shares, and account insights where permitted (read-only).',
+        readOnly: true,
+      },
+      {
+        scope: ALLOWED_READONLY_SCOPES.instagram[2],
+        label: 'Discover the Facebook Page linked to your Instagram Professional account (read-only).',
         readOnly: true,
       },
     ],
@@ -356,6 +380,42 @@ function handleYouTubeEndpointError(res: Response, err: unknown, pathLabel: stri
   });
 }
 
+function handleInstagramEndpointError(res: Response, err: unknown, pathLabel: string) {
+  if (err instanceof InstagramOAuthError) {
+    const status =
+      err.code === 'token_revoked' || err.code === 'account_not_found'
+        ? 401
+        : err.code === 'not_configured'
+          ? 501
+          : 502;
+    res.status(status).json({
+      ok: false,
+      accessMode: 'connected',
+      errorCode: err.code,
+      error: err.message,
+    });
+    return;
+  }
+  if (err instanceof InstagramApiError) {
+    res.status(err.httpStatus).json({
+      ok: false,
+      accessMode: 'connected',
+      errorCode: err.code,
+      error: err.message,
+    });
+    return;
+  }
+  logSecurityEvent('error', 'api_error', {
+    path: pathLabel,
+    errorName: err instanceof Error ? err.name : 'UnknownError',
+  });
+  res.status(500).json({
+    ok: false,
+    accessMode: 'connected',
+    error: 'Unable to retrieve Instagram analytics right now.',
+  });
+}
+
 /**
  * Returns optional OAuth readiness and read-only scopes.
  * Returns active connection details ONLY when a valid independent private session cookie
@@ -421,7 +481,7 @@ privateApiRouter.all('/oauth/status', allowMethods(['GET']), privateApiLimiter, 
   }
 
   const youtubeConfigured = Boolean(env.youtubeClientId && env.youtubeClientSecret);
-  const instagramConfigured = Boolean(env.instagramAppId && env.instagramAppSecret);
+  const instagramConfigured = Boolean(env.metaAppId && env.metaAppSecret);
   const appUrlConfigured = Boolean(env.appUrl);
 
   res.json({
@@ -439,7 +499,7 @@ privateApiRouter.all('/oauth/status', allowMethods(['GET']), privateApiLimiter, 
       },
       instagram: {
         ...PLATFORM_OAUTH_SPECS.instagram,
-        configured: instagramConfigured && encryptionConfigured,
+        configured: instagramConfigured && encryptionConfigured && appUrlConfigured,
         credentialsPresent: instagramConfigured,
         connected: activeConnections.some((c) => c.platform === 'instagram'),
         activeConnection: activeConnections.find((c) => c.platform === 'instagram') || null,
@@ -447,6 +507,130 @@ privateApiRouter.all('/oauth/status', allowMethods(['GET']), privateApiLimiter, 
     },
   });
 });
+
+/**
+ * Protected Integrations & API Configuration diagnostics endpoint.
+ * Strictly requires an active private OAuth session (`cps_` HttpOnly cookie).
+ * Guest `X-Tracking-Id` (`cp_`) tokens and unauthenticated requests are rejected with 401.
+ * NEVER returns environment variable values, secrets, credentials, URIs, hostnames, or partial strings.
+ */
+privateApiRouter.all(
+  '/config/status',
+  allowMethods(['GET']),
+  privateApiLimiter,
+  requirePrivateSession,
+  async (req: AuthenticatedPrivateRequest, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const session = req.privateSession!;
+    const shouldVerifyLive = req.query.verify === 'true';
+
+    try {
+      const docs = await ConnectedAccountModel.find({
+        _id: mongoose.trusted({ $in: session.connectedAccountIds }),
+        sessionOwnerId: session.sessionOwnerId,
+        status: 'active',
+      })
+        .select({
+          platform: 1,
+          accountLabel: 1,
+          scopes: 1,
+          status: 1,
+          analyticsPermissionGranted: 1,
+          lastRefreshedAt: 1,
+          lastSyncedAt: 1,
+        })
+        .lean();
+
+      let liveYouTubeCheck: {
+        dataApiStatus: DiagnosticStatus;
+        dataApiSummary: string;
+        analyticsApiStatus: DiagnosticStatus;
+        analyticsApiSummary: string;
+      } | null = null;
+
+      if (shouldVerifyLive) {
+        const ytDoc = docs.find((d) => d.platform === 'youtube');
+        if (ytDoc) {
+          try {
+            const tokenRes = await getValidYouTubeAccessToken({
+              accountId: String(ytDoc._id),
+              sessionOwnerId: session.sessionOwnerId,
+            });
+            let dataApiStatus: DiagnosticStatus = 'connected';
+            let dataApiSummary = 'Live probe succeeded.';
+            try {
+              const ch = await fetchAuthenticatedYouTubeChannel(tokenRes.accessToken);
+              dataApiSummary = `Live Data API v3 check succeeded for ${ch.title}.`;
+            } catch (err) {
+              dataApiStatus = 'error';
+              dataApiSummary =
+                err instanceof YouTubeApiError ? err.message : 'YouTube Data API v3 probe failed.';
+            }
+
+            let analyticsApiStatus: DiagnosticStatus = 'error';
+            let analyticsApiSummary =
+              'YouTube Analytics permission (yt-analytics.readonly) was not granted.';
+            if (tokenRes.analyticsPermissionGranted) {
+              try {
+                const probeRange = buildUtcDateRange(7);
+                const rep = await fetchYouTubeChannelAnalytics(tokenRes.accessToken, probeRange);
+                analyticsApiStatus = 'connected';
+                analyticsApiSummary =
+                  rep.returnedDays > 0
+                    ? `Live Analytics API check succeeded (${rep.returnedDays} daily rows in last 7 days).`
+                    : 'Live Analytics API check succeeded, but Google returned 0 finalized rows for the last 7 days.';
+              } catch (err) {
+                analyticsApiStatus = 'error';
+                analyticsApiSummary =
+                  err instanceof YouTubeApiError ? err.message : 'YouTube Analytics API probe failed.';
+              }
+            }
+
+            liveYouTubeCheck = {
+              dataApiStatus,
+              dataApiSummary,
+              analyticsApiStatus,
+              analyticsApiSummary,
+            };
+          } catch (err) {
+            const msg =
+              err instanceof YouTubeOAuthError ? err.message : 'Unable to refresh or read stored YouTube token.';
+            liveYouTubeCheck = {
+              dataApiStatus: 'error',
+              dataApiSummary: msg,
+              analyticsApiStatus: 'error',
+              analyticsApiSummary: msg,
+            };
+          }
+        }
+      }
+
+      const payload = buildConfigDiagnostics({
+        connectedAccounts: docs.map((d) => ({
+          platform: d.platform,
+          accountLabel: d.accountLabel,
+          scopes: d.scopes || [],
+          status: d.status,
+          analyticsPermissionGranted: Boolean(d.analyticsPermissionGranted),
+          lastRefreshedAt: d.lastRefreshedAt || null,
+          lastSyncedAt: d.lastSyncedAt || null,
+        })),
+        liveYouTubeCheck,
+      });
+
+      res.json(payload);
+    } catch (err) {
+      logSecurityEvent('error', 'api_error', {
+        path: '/api/private/config/status',
+        errorName: err instanceof Error ? err.name : 'UnknownError',
+      });
+      res.status(500).json({
+        ok: false,
+        error: 'Unable to retrieve configuration diagnostics right now.',
+      });
+    }
+  }
+);
 
 /**
  * Initiates optional OAuth authorization ONLY when official credentials, APP_URL,
@@ -468,7 +652,7 @@ privateApiRouter.all('/oauth/:platform/authorize', allowMethods(['POST']), priva
   const credentialsPresent =
     platform === 'youtube'
       ? Boolean(env.youtubeClientId && env.youtubeClientSecret)
-      : Boolean(env.instagramAppId && env.instagramAppSecret);
+      : Boolean(env.metaAppId && env.metaAppSecret);
   const encryptionReady = isPersistentTokenEncryptionConfigured();
   const appUrlReady = Boolean(env.appUrl);
 
@@ -489,25 +673,12 @@ privateApiRouter.all('/oauth/:platform/authorize', allowMethods(['POST']), priva
     return;
   }
 
-  if (platform === 'instagram') {
-    res.status(501).json({
-      ok: false,
-      configured: true,
-      platform,
-      error:
-        'Optional Instagram OAuth callback exchange is not yet activated on this deployment. No authorization session was started.',
-      callbackPath: spec.callbackPath,
-      scopes: spec.scopes,
-    });
-    return;
-  }
-
   if (!appUrlReady) {
     res.status(501).json({
       ok: false,
       configured: false,
       platform,
-      error: 'APP_URL must be configured on the server before starting Google OAuth.',
+      error: 'APP_URL must be configured on the server before starting OAuth.',
       callbackPath: spec.callbackPath,
       scopes: spec.scopes,
     });
@@ -528,11 +699,6 @@ privateApiRouter.all('/oauth/:platform/authorize', allowMethods(['POST']), priva
       return;
     }
 
-    const redirectUri = resolveYouTubeRedirectUri();
-
-    // Preserve No Mandatory Login + Optional OAuth:
-    // First-time visitors get a fresh sessionOwnerId bound via the HttpOnly nonce cookie;
-    // already-authenticated private sessions additionally bind their existingSessionTokenHash.
     let sessionOwnerId = generateSessionOwnerId();
     let existingSessionTokenHash: string | undefined;
 
@@ -545,12 +711,20 @@ privateApiRouter.all('/oauth/:platform/authorize', allowMethods(['POST']), priva
       }
     }
 
-    const auth = await createYouTubeAuthorizationRequest({
-      clientId: env.youtubeClientId!,
-      redirectUri,
-      sessionOwnerId,
-      existingSessionTokenHash,
-    });
+    const auth =
+      platform === 'youtube'
+        ? await createYouTubeAuthorizationRequest({
+            clientId: env.youtubeClientId!,
+            redirectUri: resolveYouTubeRedirectUri(),
+            sessionOwnerId,
+            existingSessionTokenHash,
+          })
+        : await createInstagramAuthorizationRequest({
+            appId: env.metaAppId!,
+            redirectUri: resolveInstagramRedirectUri(),
+            sessionOwnerId,
+            existingSessionTokenHash,
+          });
 
     const secureCookie = env.isProduction || req.secure;
     res.append(
@@ -563,13 +737,17 @@ privateApiRouter.all('/oauth/:platform/authorize', allowMethods(['POST']), priva
 
     res.json({
       ok: true,
-      platform: 'youtube',
+      platform,
       authorizationUrl: auth.authorizationUrl,
       redirectUri: auth.redirectUri,
       scopes: spec.scopes,
       expiresAt: auth.expiresAt.toISOString(),
     });
   } catch (err) {
+    if (platform === 'instagram') {
+      handleInstagramEndpointError(res, err, '/api/private/oauth/instagram/authorize');
+      return;
+    }
     handleYouTubeEndpointError(res, err, '/api/private/oauth/youtube/authorize');
   }
 });
@@ -596,6 +774,31 @@ privateApiRouter.all(
 
     try {
       let providerRevoked = false;
+
+      if (platform === 'instagram') {
+        const ownedIgDocs = await ConnectedAccountModel.find({
+          _id: mongoose.trusted({ $in: session.connectedAccountIds }),
+          sessionOwnerId: session.sessionOwnerId,
+          platform: 'instagram',
+          status: 'active',
+        })
+          .select('+accessTokenEncrypted sessionOwnerId')
+          .lean();
+
+        const revokeTasks = ownedIgDocs.map(async (doc) => {
+          if (!doc.accessTokenEncrypted) return false;
+          try {
+            const token = decryptSecret(doc.accessTokenEncrypted, instagramTokenAad(doc.sessionOwnerId));
+            return await revokeMetaPermissions(token);
+          } catch {
+            return false;
+          }
+        });
+        const settled = await Promise.allSettled(revokeTasks);
+        providerRevoked = settled.some(
+          (entry) => entry.status === 'fulfilled' && entry.value === true
+        );
+      }
 
       if (platform === 'youtube') {
         const ownedDocs = await ConnectedAccountModel.find({
@@ -757,12 +960,13 @@ privateApiRouter.all(
 
       const channel = await fetchAuthenticatedYouTubeChannel(tokenResult.accessToken);
 
+      const fetchedAt = new Date();
       await ConnectedAccountModel.updateOne(
         { _id: account.id, sessionOwnerId: account.sessionOwnerId, platform: 'youtube' },
         {
           $set: {
             accountLabel: channel.title.slice(0, 160),
-            lastSyncedAt: new Date(),
+            lastSyncedAt: fetchedAt,
           },
         }
       ).catch(() => undefined);
@@ -773,6 +977,7 @@ privateApiRouter.all(
         platform: 'youtube',
         accountId: account.id,
         analyticsPermissionGranted: tokenResult.analyticsPermissionGranted,
+        lastSyncedAt: fetchedAt.toISOString(),
         channel,
       });
     } catch (err) {
@@ -842,6 +1047,132 @@ privateApiRouter.all(
 );
 
 /**
+ * Live Instagram Professional account profile & counts via Meta Graph API v21.0.
+ */
+privateApiRouter.all(
+  '/analytics/instagram/account',
+  allowMethods(['GET']),
+  privateApiLimiter,
+  requirePrivateSession,
+  requireOwnedPlatformAccount('instagram'),
+  async (req: AuthenticatedPrivateRequest, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const account = req.authorizedAccount!;
+    try {
+      const tokenResult = await getValidInstagramAccessToken({
+        accountId: account.id,
+        sessionOwnerId: account.sessionOwnerId,
+      });
+      const igAccount = await fetchConnectedInstagramAccount(tokenResult.accessToken);
+      const fetchedAt = new Date();
+      await ConnectedAccountModel.updateOne(
+        { _id: account.id, sessionOwnerId: account.sessionOwnerId, platform: 'instagram' },
+        { $set: { accountLabel: `@${igAccount.username}`.slice(0, 160), lastSyncedAt: fetchedAt } }
+      ).catch(() => undefined);
+
+      res.json({
+        ok: true,
+        accessMode: 'connected',
+        platform: 'instagram',
+        accountId: account.id,
+        insightsPermissionGranted: tokenResult.insightsPermissionGranted,
+        lastSyncedAt: fetchedAt.toISOString(),
+        account: igAccount,
+      });
+    } catch (err) {
+      handleInstagramEndpointError(res, err, '/api/private/analytics/instagram/account');
+    }
+  }
+);
+
+/**
+ * Live Instagram daily account insights via Meta Graph API v21.0 (max 30 days per Meta request).
+ */
+privateApiRouter.all(
+  '/analytics/instagram/daily',
+  allowMethods(['GET']),
+  privateApiLimiter,
+  requirePrivateSession,
+  requireOwnedPlatformAccount('instagram'),
+  async (req: AuthenticatedPrivateRequest, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const account = req.authorizedAccount!;
+    try {
+      const tokenResult = await getValidInstagramAccessToken({
+        accountId: account.id,
+        sessionOwnerId: account.sessionOwnerId,
+      });
+      if (!tokenResult.insightsPermissionGranted) {
+        res.status(403).json({
+          ok: false,
+          accessMode: 'connected',
+          errorCode: 'missing_permission',
+          error:
+            'Instagram insights permission (instagram_manage_insights) was not granted or is pending Meta App Review.',
+        });
+        return;
+      }
+      const report = await fetchInstagramDailyInsights(
+        tokenResult.accessToken,
+        tokenResult.externalAccountId,
+        { startDate: req.query.startDate, endDate: req.query.endDate }
+      );
+      await ConnectedAccountModel.updateOne(
+        { _id: account.id, sessionOwnerId: account.sessionOwnerId, platform: 'instagram' },
+        { $set: { lastSyncedAt: new Date() } }
+      ).catch(() => undefined);
+
+      res.json({
+        ok: true,
+        accessMode: 'connected',
+        platform: 'instagram',
+        accountId: account.id,
+        ...report,
+      });
+    } catch (err) {
+      handleInstagramEndpointError(res, err, '/api/private/analytics/instagram/daily');
+    }
+  }
+);
+
+/**
+ * Live Instagram recent posts/Reels & per-media insights via Meta Graph API v21.0.
+ */
+privateApiRouter.all(
+  '/analytics/instagram/media',
+  allowMethods(['GET']),
+  privateApiLimiter,
+  requirePrivateSession,
+  requireOwnedPlatformAccount('instagram'),
+  async (req: AuthenticatedPrivateRequest, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const account = req.authorizedAccount!;
+    try {
+      const tokenResult = await getValidInstagramAccessToken({
+        accountId: account.id,
+        sessionOwnerId: account.sessionOwnerId,
+      });
+      const rawLimit = Number(req.query.limit ?? 10);
+      const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(25, Math.trunc(rawLimit))) : 10;
+      const result = await fetchInstagramMediaWithInsights(
+        tokenResult.accessToken,
+        tokenResult.externalAccountId,
+        limit
+      );
+      res.json({
+        ok: true,
+        accessMode: 'connected',
+        platform: 'instagram',
+        accountId: account.id,
+        ...result,
+      });
+    } catch (err) {
+      handleInstagramEndpointError(res, err, '/api/private/analytics/instagram/media');
+    }
+  }
+);
+
+/**
  * Protected Connected Analytics endpoint (platform-scoped).
  * Always rejects missing/invalid/expired/revoked sessions and guest `X-Tracking-Id` keys with 401.
  * Returns real channel data for YouTube; Instagram remains unactivated with zero fake metrics.
@@ -890,14 +1221,30 @@ privateApiRouter.all(
       return;
     }
 
-    res.json({
-      ok: true,
-      accessMode: 'connected',
-      platform: account.platform,
-      accountLabel: account.accountLabel,
-      metricsAvailable: false,
-      note: 'Private session verified, but live Instagram insights syncing is not yet activated.',
-    });
+    try {
+      const tokenResult = await getValidInstagramAccessToken({
+        accountId: account.id,
+        sessionOwnerId: account.sessionOwnerId,
+      });
+      const igAccount = await fetchConnectedInstagramAccount(tokenResult.accessToken);
+      await ConnectedAccountModel.updateOne(
+        { _id: account.id, sessionOwnerId: account.sessionOwnerId, platform: 'instagram' },
+        { $set: { accountLabel: `@${igAccount.username}`.slice(0, 160), lastSyncedAt: new Date() } }
+      ).catch(() => undefined);
+
+      res.json({
+        ok: true,
+        accessMode: 'connected',
+        platform: 'instagram',
+        accountId: account.id,
+        accountLabel: `@${igAccount.username}`,
+        insightsPermissionGranted: tokenResult.insightsPermissionGranted,
+        metricsAvailable: true,
+        account: igAccount,
+      });
+    } catch (err) {
+      handleInstagramEndpointError(res, err, '/api/private/analytics/instagram');
+    }
   }
 );
 
@@ -949,14 +1296,29 @@ privateApiRouter.all(
       return;
     }
 
-    res.json({
-      ok: true,
-      accessMode: 'connected',
-      platform: account.platform,
-      accountId: account.id,
-      accountLabel: account.accountLabel,
-      metricsAvailable: false,
-      note: 'Private session and account ownership verified, but live Instagram insights syncing is not yet activated.',
-    });
+    try {
+      const tokenResult = await getValidInstagramAccessToken({
+        accountId: account.id,
+        sessionOwnerId: account.sessionOwnerId,
+      });
+      const igAccount = await fetchConnectedInstagramAccount(tokenResult.accessToken);
+      await ConnectedAccountModel.updateOne(
+        { _id: account.id, sessionOwnerId: account.sessionOwnerId, platform: 'instagram' },
+        { $set: { accountLabel: `@${igAccount.username}`.slice(0, 160), lastSyncedAt: new Date() } }
+      ).catch(() => undefined);
+
+      res.json({
+        ok: true,
+        accessMode: 'connected',
+        platform: 'instagram',
+        accountId: account.id,
+        accountLabel: `@${igAccount.username}`,
+        insightsPermissionGranted: tokenResult.insightsPermissionGranted,
+        metricsAvailable: true,
+        account: igAccount,
+      });
+    } catch (err) {
+      handleInstagramEndpointError(res, err, '/api/private/analytics/instagram/accounts');
+    }
   }
 );

@@ -65,11 +65,36 @@ export interface YouTubeDailyAnalyticsRow {
   subscribersLost: number;
 }
 
+export const YOUTUBE_REPORTING_TIMEZONE = 'America/Los_Angeles';
+export const YOUTUBE_REPORTING_DELAY_NOTE =
+  'YouTube Analytics reports daily metrics in Pacific Time (PT). Recent dates are commonly delayed 24–72 hours, and days with no finalized activity may be omitted by Google.';
+
 export interface YouTubeDailyAnalyticsReport {
   startDate: string;
   endDate: string;
+  requestedDays: number;
+  returnedDays: number;
+  missingDays: number;
+  reportingTimezone: string;
+  reportingDelayNote: string;
+  fetchedAt: string;
   metricsAvailable: boolean;
   rows: YouTubeDailyAnalyticsRow[];
+}
+
+export function buildUtcDateRange(
+  days: number,
+  referenceDate: Date = new Date()
+): { startDate: string; endDate: string } {
+  const clampedDays = Math.max(1, Math.min(MAX_DATE_RANGE_DAYS, Math.trunc(days)));
+  const end = new Date(
+    Date.UTC(referenceDate.getUTCFullYear(), referenceDate.getUTCMonth(), referenceDate.getUTCDate() - 1)
+  );
+  const start = new Date(end.getTime() - (clampedDays - 1) * 24 * 60 * 60 * 1000);
+  return {
+    startDate: start.toISOString().slice(0, 10),
+    endDate: end.toISOString().slice(0, 10),
+  };
 }
 
 function parseOptionalCount(raw: string | undefined): number | null {
@@ -304,18 +329,15 @@ export function validateAnalyticsDateRange(
   startDateRaw: unknown,
   endDateRaw: unknown
 ): { startDate: string; endDate: string } {
-  const today = new Date();
-  const defaultEnd = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate() - 1));
-  const defaultStart = new Date(defaultEnd.getTime() - 27 * 24 * 60 * 60 * 1000);
-
+  const defaultRange = buildUtcDateRange(28);
   const startDate =
     typeof startDateRaw === 'string' && startDateRaw.trim()
       ? startDateRaw.trim()
-      : defaultStart.toISOString().slice(0, 10);
+      : defaultRange.startDate;
   const endDate =
     typeof endDateRaw === 'string' && endDateRaw.trim()
       ? endDateRaw.trim()
-      : defaultEnd.toISOString().slice(0, 10);
+      : defaultRange.endDate;
 
   if (!DATE_RE.test(startDate) || !DATE_RE.test(endDate)) {
     throw new YouTubeApiError(
@@ -344,7 +366,8 @@ export function validateAnalyticsDateRange(
     );
   }
 
-  if (endMs > today.getTime() + 24 * 60 * 60 * 1000) {
+  const nowMs = Date.now();
+  if (endMs > nowMs + 24 * 60 * 60 * 1000) {
     throw new YouTubeApiError(
       'invalid_date_range',
       'endDate cannot be in the future.',
@@ -426,24 +449,46 @@ export async function fetchYouTubeChannelAnalytics(
 
   const headers = (parsed.data.columnHeaders || []).map((h) => h.name);
   const idx = (name: string) => headers.indexOf(name);
+  const dayIdx = idx('day');
+  const readMetric = (row: Array<string | number>, name: string): number => {
+    const colIdx = idx(name);
+    if (colIdx < 0) return 0;
+    return toFiniteNumber(row[colIdx]);
+  };
 
-  const rows: YouTubeDailyAnalyticsRow[] = (parsed.data.rows || [])
-    .map((row) => ({
-      date: String(row[idx('day')] ?? ''),
-      views: toFiniteNumber(row[idx('views')]),
-      estimatedMinutesWatched: toFiniteNumber(row[idx('estimatedMinutesWatched')]),
-      averageViewDurationSeconds: toFiniteNumber(row[idx('averageViewDuration')]),
-      likes: toFiniteNumber(row[idx('likes')]),
-      comments: toFiniteNumber(row[idx('comments')]),
-      subscribersGained: toFiniteNumber(row[idx('subscribersGained')]),
-      subscribersLost: toFiniteNumber(row[idx('subscribersLost')]),
-    }))
-    .filter((row) => DATE_RE.test(row.date));
+  const rows: YouTubeDailyAnalyticsRow[] =
+    dayIdx < 0
+      ? []
+      : (parsed.data.rows || [])
+          .map((row) => ({
+            date: String(row[dayIdx] ?? ''),
+            views: readMetric(row, 'views'),
+            estimatedMinutesWatched: readMetric(row, 'estimatedMinutesWatched'),
+            averageViewDurationSeconds: readMetric(row, 'averageViewDuration'),
+            likes: readMetric(row, 'likes'),
+            comments: readMetric(row, 'comments'),
+            subscribersGained: readMetric(row, 'subscribersGained'),
+            subscribersLost: readMetric(row, 'subscribersLost'),
+          }))
+          .filter((row) => DATE_RE.test(row.date))
+          .sort((a, b) => a.date.localeCompare(b.date));
+
+  const startMs = Date.parse(`${range.startDate}T00:00:00Z`);
+  const endMs = Date.parse(`${range.endDate}T00:00:00Z`);
+  const requestedDays = Math.max(1, Math.floor((endMs - startMs) / (24 * 60 * 60 * 1000)) + 1);
+  const returnedDays = rows.length;
+  const missingDays = Math.max(0, requestedDays - returnedDays);
 
   return {
     startDate: range.startDate,
     endDate: range.endDate,
-    metricsAvailable: rows.length > 0,
+    requestedDays,
+    returnedDays,
+    missingDays,
+    reportingTimezone: YOUTUBE_REPORTING_TIMEZONE,
+    reportingDelayNote: YOUTUBE_REPORTING_DELAY_NOTE,
+    fetchedAt: new Date().toISOString(),
+    metricsAvailable: returnedDays > 0,
     rows,
   };
 }

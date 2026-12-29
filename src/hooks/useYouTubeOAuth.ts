@@ -55,26 +55,28 @@ const OAUTH_ERROR_MESSAGES: Record<string, string> = {
     'Required read-only YouTube channel permission was not granted. Please try again and allow read-only YouTube access.',
   channel_not_found:
     'No YouTube channel was found on the selected Google account.',
+  instagram_account_not_found:
+    'No eligible Instagram Business or Creator account linked to a Facebook Page was found on this Meta account.',
   permission_denied:
-    'Google denied read-only access to the YouTube API for this account or project.',
+    'The provider denied read-only API access for this account or project.',
   quota_exceeded:
-    'YouTube API quota limit was reached. Please wait and try again later.',
+    'API quota limit was reached. Please wait and try again later.',
   not_configured:
-    'Google OAuth is not configured on this server yet.',
+    'OAuth credentials are not configured on this server yet.',
   server_unavailable:
     'Unable to store your connection securely right now. Please try again shortly.',
   invalid_callback:
     'Invalid authorization callback parameters. Please restart the connection.',
   provider_error:
-    'Google could not complete authorization. Please try again.',
+    'The authorization provider could not complete sign-in. Please try again.',
   auth_failed:
-    'Unable to complete YouTube authorization right now. Please try again.',
+    'Unable to complete authorization right now. Please try again.',
 };
 
 export function mapOAuthErrorCodeToMessage(errorCode: string): string {
   return Object.prototype.hasOwnProperty.call(OAUTH_ERROR_MESSAGES, errorCode)
     ? OAUTH_ERROR_MESSAGES[errorCode]
-    : 'Google authorization could not be completed safely. Please try again.';
+    : 'Authorization could not be completed safely. Please try again.';
 }
 
 export function useYouTubeOAuth() {
@@ -131,9 +133,13 @@ export function useYouTubeOAuth() {
     const params = new URLSearchParams(window.location.search);
     const connected = params.get('connected');
     const oauthError = params.get('oauth_error');
-    if (connected === 'youtube') {
+    if (connected === 'youtube' || connected === 'instagram') {
       setFeedbackTone('success');
-      setFeedback('YouTube channel connected. Read-only access is now active.');
+      setFeedback(
+        connected === 'instagram'
+          ? 'Instagram Professional account connected. Read-only access is now active.'
+          : 'YouTube channel connected. Read-only access is now active.'
+      );
       params.delete('connected');
       const next = params.toString();
       window.history.replaceState({}, '', `${window.location.pathname}${next ? `?${next}` : ''}`);
@@ -160,14 +166,18 @@ export function useYouTubeOAuth() {
 
       if (data.type === 'OAUTH_AUTH_SUCCESS') {
         setFeedbackTone('success');
-        setFeedback('YouTube channel connected. Read-only access is now active.');
+        setFeedback(
+          data.platform === 'instagram'
+            ? 'Instagram Professional account connected. Read-only access is now active.'
+            : 'YouTube channel connected. Read-only access is now active.'
+        );
         void refresh();
       } else {
         setFeedbackTone('error');
         setFeedback(
           typeof data.message === 'string' && data.message.trim()
             ? data.message
-            : 'Google authorization could not be completed. Please try again.'
+            : 'Authorization could not be completed. Please try again.'
         );
       }
     };
@@ -273,5 +283,7 @@ export function useYouTubeOAuth() {
     disconnect,
     youtubeConnected: Boolean(status?.platforms.youtube.connected),
     youtubeConfigured: Boolean(status?.platforms.youtube.configured),
+    instagramConnected: Boolean(status?.platforms.instagram.connected),
+    instagramConfigured: Boolean(status?.platforms.instagram.configured),
   };
 }

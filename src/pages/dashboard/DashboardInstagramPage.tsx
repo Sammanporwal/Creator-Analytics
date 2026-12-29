@@ -5,8 +5,11 @@ import { ArrowRight } from 'lucide-react';
 import { MultiSeriesAreaChart, MultiSeriesBarChart } from '../../components/charts/AnalyticsCharts';
 import { DateRangeBar } from '../../components/dashboard/DateRangeBar';
 import { KpiCard } from '../../components/dashboard/KpiCard';
+import { LiveInstagramAnalyticsPanel } from '../../components/dashboard/LiveInstagramAnalyticsPanel';
 import { MediaThumbnail } from '../../components/dashboard/MediaThumbnail';
+import { InstagramConnectBanner } from '../../components/dashboard/OptionalOAuthCard';
 import { DemoPreviewNotice } from '../../components/ui/DemoPreviewNotice';
+import { useYouTubeOAuth } from '../../hooks/useYouTubeOAuth';
 import {
   DEMO_DATE_BOUNDS,
   DEMO_INSTAGRAM_REELS,
@@ -16,6 +19,7 @@ import {
 } from '../../data/demoAnalytics';
 
 export function DashboardInstagramPage() {
+  const oauth = useYouTubeOAuth();
   const [preset, setPreset] = useState<DatePreset>('30d');
   const [customStart, setCustomStart] = useState(DEMO_DATE_BOUNDS.min);
   const [customEnd, setCustomEnd] = useState(DEMO_DATE_BOUNDS.max);
@@ -36,30 +40,50 @@ export function DashboardInstagramPage() {
             <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
               Instagram Analytics
             </h1>
-            <DataModeBadge mode="demo" compact />
+            <DataModeBadge mode={oauth.instagramConnected ? 'connected' : 'demo'} compact />
           </div>
           <p className="text-sm text-slate-600 dark:text-slate-400">
-            Followers, follower growth, reach, views, and engagement trends.
+            Followers, reach, engagement trends, and recent posts/Reels insights.
           </p>
         </div>
 
-        <DateRangeBar
-          preset={preset}
-          onPresetChange={setPreset}
-          presets={['7d', '30d', '90d', '365d', 'custom']}
-          customStart={customStart}
-          customEnd={customEnd}
-          onCustomChange={(s, e) => {
-            setCustomStart(s);
-            setCustomEnd(e);
-          }}
-        />
+        {!oauth.instagramConnected && (
+          <DateRangeBar
+            preset={preset}
+            onPresetChange={setPreset}
+            presets={['7d', '30d', '90d', '365d', 'custom']}
+            customStart={customStart}
+            customEnd={customEnd}
+            onCustomChange={(s, e) => {
+              setCustomStart(s);
+              setCustomEnd(e);
+            }}
+          />
+        )}
       </div>
 
-      <DemoPreviewNotice
-        title="DEMO DATA · Instagram Graph API not connected"
-        description="Account reach, views, and follower metrics below are sample figures. Live Instagram Graph API data will appear once Meta OAuth credentials are configured."
-      />
+      {oauth.instagramConnected ? (
+        <LiveInstagramAnalyticsPanel
+          onReconnect={() => void oauth.authorize('instagram')}
+          onDisconnect={() => void oauth.disconnect('instagram')}
+          disconnectBusy={oauth.busyPlatform === 'instagram'}
+        />
+      ) : (
+        <>
+          <InstagramConnectBanner oauth={oauth} />
+
+          <DemoPreviewNotice
+            title={
+              oauth.instagramConfigured
+                ? 'DEMO DATA · Instagram not connected yet'
+                : 'DEMO DATA · Instagram Graph API not configured'
+            }
+            description={
+              oauth.instagramConfigured
+                ? 'Sample figures are shown below for preview only. Connect your Instagram Creator or Business account above (official Meta Graph API v21.0, read-only) to load your real insights.'
+                : 'Sample figures are shown below for preview only. Meta Graph API credentials (META_APP_ID / META_APP_SECRET) are not configured on this server yet, and no scraping or fake live metrics are used.'
+            }
+          />
 
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
         <KpiCard
@@ -223,6 +247,8 @@ export function DashboardInstagramPage() {
           ))}
         </div>
       </section>
+        </>
+      )}
     </div>
   );
 }

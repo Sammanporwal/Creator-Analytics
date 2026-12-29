@@ -37,6 +37,17 @@ import {
   exchangeGoogleAuthCode,
   revokeGoogleToken,
 } from '../services/youtubeOAuthService.js';
+import {
+  InstagramApiError,
+  fetchConnectedInstagramAccount,
+} from '../services/instagramAnalyticsService.js';
+import {
+  InstagramOAuthError,
+  consumeInstagramOAuthState,
+  exchangeMetaAuthCode,
+  instagramTokenAad,
+  revokeMetaPermissions,
+} from '../services/instagramOAuthService.js';
 
 export const oauthCallbackRouter = Router();
 
@@ -59,6 +70,7 @@ function sendCallbackHtml(
   res: Response,
   status: number,
   params: {
+    platform?: 'youtube' | 'instagram';
     success: boolean;
     errorCode?: string;
     message?: string;
@@ -72,7 +84,7 @@ function sendCallbackHtml(
   res.status(status).send(
     renderOAuthCallbackHtml({
       success: params.success,
-      platform: 'youtube',
+      platform: params.platform || 'youtube',
       nonce,
       errorCode: params.errorCode,
       message: params.message,
@@ -389,9 +401,298 @@ oauthCallbackRouter.all(
         logIpKey
       );
       sendCallbackHtml(res, 500, {
+        platform: 'youtube',
         success: false,
         errorCode: 'auth_failed',
         message: 'Unable to complete YouTube authorization right now. Please try again.',
+      });
+    }
+  }
+);
+
+/**
+ * Official Meta OAuth 2.0 callback for Instagram Professional accounts.
+ * Mounted at root (`/auth/callback/instagram`) ahead of Vite/SPA fallback handlers.
+ */
+oauthCallbackRouter.all(
+  [OAUTH_CALLBACK_PATHS.instagram, `${OAUTH_CALLBACK_PATHS.instagram}/`],
+  allowMethods(['GET']),
+  oauthCallbackLimiter,
+  async (req: Request, res: Response) => {
+    clearNonceCookie(res, req);
+
+    const env = getServerEnv();
+    const logIpKey = clientLogKey(req);
+
+    const providerError = typeof req.query.error === 'string' ? req.query.error.trim() : '';
+    if (providerError) {
+      const denied = providerError === 'access_denied';
+      await AuditLogModel.create({
+        action: 'oauth_state_invalid',
+        platform: 'instagram',
+        outcome: 'denied',
+        metadata: { reason: denied ? 'access_denied' : 'provider_error' },
+      }).catch(() => undefined);
+      logSecurityEvent(
+        'info',
+        'oauth_callback_failed',
+        { platform: 'instagram', stage: 'provider_redirect', reason: denied ? 'access_denied' : 'provider_error' },
+        logIpKey
+      );
+      sendCallbackHtml(res, 400, {
+        platform: 'instagram',
+        success: false,
+        errorCode: denied ? 'access_denied' : 'provider_error',
+        message: denied
+          ? 'Meta authorization was cancelled. You can continue using Public Analytics without connecting.'
+          : 'Meta could not complete authorization. Please try again.',
+      });
+      return;
+    }
+
+    const code = typeof req.query.code === 'string' ? req.query.code.trim() : '';
+    const state = typeof req.query.state === 'string' ? req.query.state.trim() : '';
+    if (!code || code.length > 2048 || !state || state.length > 128) {
+      logSecurityEvent(
+        'warn',
+        'oauth_callback_failed',
+        { platform: 'instagram', stage: 'param_validation', reason: 'missing_or_invalid_params' },
+        logIpKey
+      );
+      sendCallbackHtml(res, 400, {
+        platform: 'instagram',
+        success: false,
+        errorCode: 'invalid_callback',
+        message: 'Invalid authorization callback parameters. Please restart the connection.',
+      });
+      return;
+    }
+
+    if (!env.metaAppId || !env.metaAppSecret || !isPersistentTokenEncryptionConfigured()) {
+      sendCallbackHtml(res, 400, {
+        platform: 'instagram',
+        success: false,
+        errorCode: 'not_configured',
+        message: 'Meta OAuth is not configured on this server yet.',
+      });
+      return;
+    }
+
+    const cookies = parseCookieHeader(req.headers.cookie);
+    const cookieNonce =
+      cookies[OAUTH_NONCE_COOKIE_SECURE] ?? cookies[OAUTH_NONCE_COOKIE_LOCAL] ?? null;
+
+    const existingSessionRaw = readPrivateSessionTokenFromCookies(req);
+    const currentSessionTokenHash =
+      existingSessionRaw && isValidPrivateSessionTokenFormat(existingSessionRaw)
+        ? hashPrivateSessionToken(existingSessionRaw)
+        : null;
+
+    try {
+      const db = await connectMongoDB();
+      if (!db) {
+        sendCallbackHtml(res, 500, {
+          platform: 'instagram',
+          success: false,
+          errorCode: 'server_unavailable',
+          message: 'Unable to store your connection securely right now. Please try again shortly.',
+        });
+        return;
+      }
+
+      const consumed = await consumeInstagramOAuthState({
+        receivedState: state,
+        cookieNonce,
+        currentSessionTokenHash,
+      });
+
+      const tokens = await exchangeMetaAuthCode({
+        code,
+        codeVerifier: consumed.codeVerifier,
+        redirectUri: consumed.redirectUri,
+        appId: env.metaAppId,
+        appSecret: env.metaAppSecret,
+      });
+
+      let igAccount;
+      try {
+        igAccount = await fetchConnectedInstagramAccount(tokens.accessToken);
+      } catch (acctErr) {
+        if (acctErr instanceof InstagramApiError && acctErr.code === 'account_not_found') {
+          await revokeMetaPermissions(tokens.accessToken);
+          sendCallbackHtml(res, 400, {
+            platform: 'instagram',
+            success: false,
+            errorCode: 'instagram_account_not_found',
+            message: 'No Instagram Creator or Business account linked to a Facebook Page was found.',
+          });
+          return;
+        }
+        throw acctErr;
+      }
+
+      const aad = instagramTokenAad(consumed.sessionOwnerId);
+      const accessTokenEncrypted = encryptSecret(tokens.accessToken, aad);
+      const now = new Date();
+
+      const accountDoc = await ConnectedAccountModel.findOneAndUpdate(
+        {
+          sessionOwnerId: consumed.sessionOwnerId,
+          platform: 'instagram',
+          externalAccountId: igAccount.igUserId,
+        },
+        {
+          $set: {
+            accountLabel: `@${igAccount.username}`.slice(0, 160),
+            accountType: 'business',
+            scopes: tokens.grantedScopes,
+            accessTokenEncrypted,
+            tokenType: tokens.tokenType,
+            tokenExpiresAt: tokens.expiresAt,
+            analyticsPermissionGranted: tokens.insightsPermissionGranted,
+            status: 'active',
+            lastRefreshedAt: now,
+          },
+          $unset: { revokedAt: 1 },
+          $setOnInsert: {
+            sessionOwnerId: consumed.sessionOwnerId,
+            platform: 'instagram',
+            externalAccountId: igAccount.igUserId,
+          },
+        },
+        { new: true, upsert: true }
+      )
+        .select({ _id: 1 })
+        .lean();
+
+      const connectedAccountId = String(accountDoc._id);
+
+      let issued: { rawToken: string };
+      if (consumed.existingSessionTokenHash) {
+        const existingSession = await mongoPrivateSessionStore.findSessionByTokenHash(
+          consumed.existingSessionTokenHash
+        );
+        if (
+          existingSession &&
+          existingSession.status === 'active' &&
+          !existingSession.revokedAt &&
+          existingSession.sessionOwnerId === consumed.sessionOwnerId
+        ) {
+          issued = await rotatePrivateSession(
+            {
+              ...existingSession,
+              connectedAccountIds: Array.from(
+                new Set([...existingSession.connectedAccountIds, connectedAccountId])
+              ),
+              platforms: Array.from(new Set([...existingSession.platforms, 'instagram'])),
+            },
+            mongoPrivateSessionStore
+          );
+        } else {
+          issued = await issuePrivateSession(
+            {
+              sessionOwnerId: consumed.sessionOwnerId,
+              connectedAccountIds: [connectedAccountId],
+              platforms: ['instagram'],
+            },
+            mongoPrivateSessionStore
+          );
+        }
+      } else {
+        issued = await issuePrivateSession(
+          {
+            sessionOwnerId: consumed.sessionOwnerId,
+            connectedAccountIds: [connectedAccountId],
+            platforms: ['instagram'],
+          },
+          mongoPrivateSessionStore
+        );
+      }
+
+      setPrivateSessionCookie(res, issued.rawToken, req);
+
+      await AuditLogModel.create({
+        action: 'oauth_connected',
+        platform: 'instagram',
+        outcome: 'success',
+        metadata: {
+          insightsPermissionGranted: tokens.insightsPermissionGranted,
+        },
+      }).catch(() => undefined);
+
+      logSecurityEvent(
+        'info',
+        'oauth_callback_succeeded',
+        {
+          platform: 'instagram',
+          insightsPermissionGranted: tokens.insightsPermissionGranted,
+        },
+        logIpKey
+      );
+
+      sendCallbackHtml(res, 200, { platform: 'instagram', success: true });
+    } catch (err) {
+      if (err instanceof InstagramOAuthError) {
+        const isStateRejection =
+          err.code === 'invalid_state' ||
+          err.code === 'state_replayed_or_expired' ||
+          err.code === 'nonce_mismatch' ||
+          err.code === 'session_mismatch';
+
+        logSecurityEvent(
+          'warn',
+          'oauth_callback_failed',
+          {
+            platform: 'instagram',
+            stage: isStateRejection ? 'state_validation' : 'token_exchange',
+            reason: err.code,
+            hasBrowserBinding: Boolean(cookieNonce),
+            hasExistingSession: Boolean(currentSessionTokenHash),
+          },
+          logIpKey
+        );
+        sendCallbackHtml(res, 400, {
+          platform: 'instagram',
+          success: false,
+          errorCode: err.code,
+          message: err.message,
+        });
+        return;
+      }
+
+      if (err instanceof InstagramApiError) {
+        logSecurityEvent(
+          'warn',
+          'oauth_callback_failed',
+          { platform: 'instagram', stage: 'account_lookup', reason: err.code },
+          logIpKey
+        );
+        sendCallbackHtml(res, err.httpStatus >= 500 ? 500 : 400, {
+          platform: 'instagram',
+          success: false,
+          errorCode: err.code,
+          message: err.message,
+        });
+        return;
+      }
+
+      logSecurityEvent(
+        'error',
+        'oauth_callback_failed',
+        {
+          platform: 'instagram',
+          stage: 'unexpected',
+          errorName: err instanceof Error ? err.name : 'UnknownError',
+          hasBrowserBinding: Boolean(cookieNonce),
+          hasExistingSession: Boolean(currentSessionTokenHash),
+        },
+        logIpKey
+      );
+      sendCallbackHtml(res, 500, {
+        platform: 'instagram',
+        success: false,
+        errorCode: 'auth_failed',
+        message: 'Unable to complete Instagram authorization right now. Please try again.',
       });
     }
   }

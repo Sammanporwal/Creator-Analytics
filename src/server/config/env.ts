@@ -24,6 +24,11 @@ export interface ServerEnv {
   youtubeClientSecret: string;
   instagramAppId: string;
   instagramAppSecret: string;
+  metaAppId: string;
+  metaAppSecret: string;
+  metaRedirectUri: string;
+  metaAppIdLegacyFallback: boolean;
+  metaAppSecretLegacyFallback: boolean;
   trustProxy: boolean | number | string;
   trustCloudflareHeaders: boolean;
   allowedHosts: string[];
@@ -180,6 +185,11 @@ export function getServerEnv(source: NodeJS.ProcessEnv = process.env): ServerEnv
     youtubeClientSecret: (source.YOUTUBE_CLIENT_SECRET || '').trim(),
     instagramAppId: (source.INSTAGRAM_APP_ID || '').trim(),
     instagramAppSecret: (source.INSTAGRAM_APP_SECRET || '').trim(),
+    metaAppId: (source.META_APP_ID || source.INSTAGRAM_APP_ID || '').trim(),
+    metaAppSecret: (source.META_APP_SECRET || source.INSTAGRAM_APP_SECRET || '').trim(),
+    metaRedirectUri: (source.META_REDIRECT_URI || '').trim(),
+    metaAppIdLegacyFallback: !source.META_APP_ID?.trim() && Boolean(source.INSTAGRAM_APP_ID?.trim()),
+    metaAppSecretLegacyFallback: !source.META_APP_SECRET?.trim() && Boolean(source.INSTAGRAM_APP_SECRET?.trim()),
     trustProxy: parseTrustProxy(source.TRUST_PROXY),
     trustCloudflareHeaders: source.TRUST_CLOUDFLARE_HEADERS === 'true',
     allowedHosts: parseList(source.ALLOWED_HOSTS),
@@ -362,7 +372,7 @@ export function getIntegrationReadiness() {
     },
     instagramOAuth: {
       provider: 'Meta OAuth for Instagram Professional (Optional)',
-      configured: Boolean(env.instagramAppId && env.instagramAppSecret),
+      configured: Boolean(env.metaAppId && env.metaAppSecret),
     },
   };
 }

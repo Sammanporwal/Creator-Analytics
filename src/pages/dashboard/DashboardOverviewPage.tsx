@@ -6,6 +6,7 @@ import { DataModeBadge } from '../../components/dashboard/DataModeBadge';
 import { DateRangeBar } from '../../components/dashboard/DateRangeBar';
 import { GuestChannelTracker } from '../../components/dashboard/GuestChannelTracker';
 import { KpiCard } from '../../components/dashboard/KpiCard';
+import { LiveInstagramAnalyticsPanel } from '../../components/dashboard/LiveInstagramAnalyticsPanel';
 import { LiveYouTubeAnalyticsPanel } from '../../components/dashboard/LiveYouTubeAnalyticsPanel';
 import { MediaThumbnail } from '../../components/dashboard/MediaThumbnail';
 import { OptionalOAuthCard, YouTubeConnectBanner } from '../../components/dashboard/OptionalOAuthCard';
@@ -40,7 +41,8 @@ export function DashboardOverviewPage() {
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
-    if (params.get('connected') === 'youtube' || params.get('oauth_error')) {
+    const connected = params.get('connected');
+    if (connected === 'youtube' || connected === 'instagram' || params.get('oauth_error')) {
       setDataMode('connected');
     }
   }, [setDataMode]);
@@ -324,6 +326,14 @@ export function DashboardOverviewPage() {
               onReconnect={() => void oauth.authorize('youtube')}
               onDisconnect={() => void oauth.disconnect('youtube')}
               disconnectBusy={oauth.busyPlatform === 'youtube'}
+            />
+          )}
+
+          {oauth.instagramConnected && (
+            <LiveInstagramAnalyticsPanel
+              onReconnect={() => void oauth.authorize('instagram')}
+              onDisconnect={() => void oauth.disconnect('instagram')}
+              disconnectBusy={oauth.busyPlatform === 'instagram'}
             />
           )}
         </div>

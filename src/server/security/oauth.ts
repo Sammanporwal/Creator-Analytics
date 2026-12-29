@@ -21,7 +21,7 @@ export const ALLOWED_READONLY_SCOPES: Record<OAuthPlatform, readonly string[]> =
     'https://www.googleapis.com/auth/youtube.readonly',
     'https://www.googleapis.com/auth/yt-analytics.readonly',
   ],
-  instagram: ['instagram_basic', 'instagram_manage_insights'],
+  instagram: ['instagram_basic', 'instagram_manage_insights', 'pages_show_list'],
 } as const;
 
 export const OAUTH_CALLBACK_PATHS: Record<OAuthPlatform, string> = {
@@ -213,10 +213,11 @@ export function renderOAuthCallbackHtml(params: {
   errorCode?: string;
   message?: string;
 }): string {
+  const platformLabel = params.platform === 'instagram' ? 'Instagram Professional account' : 'YouTube channel';
   const safeMessage =
     params.message ||
     (params.success
-      ? 'YouTube channel connected. This window will close automatically.'
+      ? `${platformLabel} connected. This window will close automatically.`
       : 'Authorization could not be completed. You can close this window and try again.');
   const fallbackPath = params.success
     ? `/app/settings?connected=${params.platform}`

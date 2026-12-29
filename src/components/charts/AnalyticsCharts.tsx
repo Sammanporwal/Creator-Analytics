@@ -40,6 +40,7 @@ interface MultiSeriesAreaChartProps {
   series: SeriesConfig[];
   height?: number;
   ariaLabel?: string;
+  tooltipSuffix?: string;
 }
 
 export function MultiSeriesAreaChart({
@@ -48,6 +49,7 @@ export function MultiSeriesAreaChart({
   series,
   height = 300,
   ariaLabel = 'Demo data area chart',
+  tooltipSuffix = ' (demo)',
 }: MultiSeriesAreaChartProps) {
   const ct = useChartTheme();
   const labelMap = Object.fromEntries(series.map((s) => [s.dataKey, s.label]));
@@ -89,7 +91,7 @@ export function MultiSeriesAreaChart({
             }}
             formatter={(value, name) => [
               Number(value).toLocaleString(),
-              `${labelMap[String(name)] || String(name)} (demo)`,
+              `${labelMap[String(name)] || String(name)}${tooltipSuffix}`,
             ]}
           />
           {series.length > 1 && (
@@ -122,6 +124,7 @@ interface MultiSeriesBarChartProps {
   series: SeriesConfig[];
   height?: number;
   ariaLabel?: string;
+  tooltipSuffix?: string;
 }
 
 export function MultiSeriesBarChart({
@@ -130,6 +133,7 @@ export function MultiSeriesBarChart({
   series,
   height = 280,
   ariaLabel = 'Demo data bar chart',
+  tooltipSuffix = ' (demo)',
 }: MultiSeriesBarChartProps) {
   const ct = useChartTheme();
   const labelMap = Object.fromEntries(series.map((s) => [s.dataKey, s.label]));
@@ -163,7 +167,7 @@ export function MultiSeriesBarChart({
             }}
             formatter={(value, name) => [
               Number(value).toLocaleString(),
-              `${labelMap[String(name)] || String(name)} (demo)`,
+              `${labelMap[String(name)] || String(name)}${tooltipSuffix}`,
             ]}
           />
           {series.length > 1 && (
@@ -187,6 +191,7 @@ interface MultiSeriesLineChartProps {
   series: SeriesConfig[];
   height?: number;
   ariaLabel?: string;
+  tooltipSuffix?: string;
 }
 
 export function MultiSeriesLineChart({
@@ -195,6 +200,7 @@ export function MultiSeriesLineChart({
   series,
   height = 280,
   ariaLabel = 'Demo data line chart',
+  tooltipSuffix = ' (demo)',
 }: MultiSeriesLineChartProps) {
   const ct = useChartTheme();
   const labelMap = Object.fromEntries(series.map((s) => [s.dataKey, s.label]));
@@ -228,7 +234,7 @@ export function MultiSeriesLineChart({
             }}
             formatter={(value, name) => [
               Number(value).toLocaleString(),
-              `${labelMap[String(name)] || String(name)} (demo)`,
+              `${labelMap[String(name)] || String(name)}${tooltipSuffix}`,
             ]}
           />
           {series.length > 1 && (

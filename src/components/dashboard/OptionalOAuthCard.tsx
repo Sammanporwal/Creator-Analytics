@@ -133,7 +133,7 @@ function OptionalOAuthCardContent({ oauth }: { oauth: YouTubeOAuthState }) {
                           : data.configured
                             ? key === 'youtube'
                               ? 'Ready to connect via official Google OAuth (read-only)'
-                              : 'Server credentials present · Live OAuth callback exchange not yet active'
+                              : 'Ready to connect via official Meta Graph API v21.0 OAuth (read-only)'
                             : 'Not configured on this server yet · Continue using Public Analytics'}
                       </p>
                     </div>
@@ -306,3 +306,116 @@ export function YouTubeConnectBanner({ onViewLive, oauth }: YouTubeConnectBanner
     </section>
   );
 }
+
+interface InstagramConnectBannerProps {
+  onViewLive?: () => void;
+  oauth: ReturnType<typeof useYouTubeOAuth>;
+}
+
+/**
+ * Compact optional Instagram Professional connection bar via official Meta Graph API v21.0.
+ * Honestly displays Not Configured when Meta credentials are absent on the server.
+ */
+export function InstagramConnectBanner({ onViewLive, oauth }: InstagramConnectBannerProps) {
+  const { status, loadError, feedback, feedbackTone, busyPlatform, refresh, authorize, disconnect } = oauth;
+  const instagram = status?.platforms.instagram;
+  const isConfigured = Boolean(instagram?.configured);
+
+  return (
+    <section
+      aria-label="Optional Instagram connection"
+      className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0B1120] p-4 sm:p-5 space-y-3"
+    >
+      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+        <div className="flex items-start gap-3 min-w-0">
+          <div className="w-9 h-9 rounded-lg bg-fuchsia-50 dark:bg-fuchsia-950/40 flex items-center justify-center shrink-0 mt-0.5">
+            <Instagram className="w-4 h-4 text-fuchsia-700 dark:text-fuchsia-400" aria-hidden="true" />
+          </div>
+          <div className="space-y-0.5 min-w-0">
+            <p className="text-sm font-semibold text-slate-900 dark:text-white">
+              {instagram?.connected
+                ? `Connected: ${instagram.activeConnection?.accountLabel || 'Instagram Professional Account'}`
+                : isConfigured
+                  ? 'Connect Instagram Professional account for live insights'
+                  : 'Instagram Graph API · Not configured'}
+            </p>
+            <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+              {instagram?.connected
+                ? instagram.activeConnection?.analyticsPermissionGranted === false
+                  ? 'Connected with basic profile read access. Reconnect once instagram_manage_insights is approved for daily insights.'
+                  : 'Authorized via official Meta Graph API v21.0 (read-only). Disconnect anytime.'
+                : loadError
+                  ? loadError
+                  : isConfigured
+                    ? 'Supports Instagram Creator and Business accounts linked to a Facebook Page via official Meta OAuth (read-only).'
+                    : 'META_APP_ID and META_APP_SECRET are not configured on this server yet. No scraping or fake data is used. Add official Meta credentials in Render to enable live Instagram insights.'}
+            </p>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {loadError && !status ? (
+            <button
+              type="button"
+              onClick={() => void refresh()}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap"
+            >
+              <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+              Retry status
+            </button>
+          ) : instagram?.connected ? (
+            <>
+              {onViewLive && (
+                <button
+                  type="button"
+                  onClick={onViewLive}
+                  className="px-3.5 py-2 text-xs font-medium rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white transition-colors whitespace-nowrap"
+                >
+                  View live insights
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={busyPlatform === 'instagram'}
+                onClick={() => void disconnect('instagram')}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-red-200 dark:border-red-900/60 text-red-700 dark:text-red-300 hover:bg-red-50 dark:hover:bg-red-950/40 disabled:opacity-60 transition-colors whitespace-nowrap"
+              >
+                <Unplug className="w-3.5 h-3.5" aria-hidden="true" />
+                Disconnect
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              disabled={busyPlatform === 'instagram' || !isConfigured}
+              onClick={() => void authorize('instagram')}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-fuchsia-700 hover:bg-fuchsia-800 dark:bg-fuchsia-600 dark:hover:bg-fuchsia-500 disabled:opacity-50 disabled:cursor-not-allowed text-white transition-colors whitespace-nowrap"
+            >
+              <Instagram className="w-3.5 h-3.5" aria-hidden="true" />
+              {busyPlatform === 'instagram'
+                ? 'Connecting...'
+                : isConfigured
+                  ? 'Connect Instagram'
+                  : 'Not configured'}
+            </button>
+          )}
+        </div>
+      </div>
+
+      {feedback && (
+        <div
+          role="status"
+          className={`px-3.5 py-2.5 rounded-lg border text-xs leading-relaxed flex items-start gap-2 ${feedbackClasses(feedbackTone)}`}
+        >
+          {feedbackTone === 'success' ? (
+            <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+          ) : feedbackTone === 'error' ? (
+            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+          ) : null}
+          <span>{feedback}</span>
+        </div>
+      )}
+    </section>
+  );
+}
+

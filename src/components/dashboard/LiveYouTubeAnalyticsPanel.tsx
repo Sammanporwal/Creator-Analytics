@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { AlertCircle, RefreshCw, Unplug, Youtube } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AlertCircle, Clock, Info, RefreshCw, Unplug, Youtube } from 'lucide-react';
 import { MultiSeriesAreaChart, MultiSeriesBarChart } from '../charts/AnalyticsCharts';
 import { KpiCard } from './KpiCard';
 
@@ -28,6 +28,15 @@ interface DailyAnalyticsRow {
   subscribersLost: number;
 }
 
+interface DailyReportMeta {
+  requestedDays: number;
+  returnedDays: number;
+  missingDays: number;
+  reportingTimezone: string;
+  reportingDelayNote: string;
+  fetchedAt: string | null;
+}
+
 interface LiveYouTubeAnalyticsPanelProps {
   onReconnect?: () => void;
   onDisconnect?: () => void;
@@ -51,68 +60,113 @@ function formatOptionalCount(value: number | null | undefined, fallback = 'Unava
   return value.toLocaleString();
 }
 
+function formatDurationSeconds(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) return '0:00';
+  const total = Math.round(seconds);
+  const mins = Math.floor(total / 60);
+  const secs = total % 60;
+  return `${mins}:${String(secs).padStart(2, '0')}`;
+}
+
+function formatTimestamp(iso: string | null): string | null {
+  if (!iso) return null;
+  const parsed = new Date(iso);
+  if (Number.isNaN(parsed.getTime())) return null;
+  return parsed.toLocaleString(undefined, {
+    dateStyle: 'medium',
+    timeStyle: 'short',
+  });
+}
+
 export function LiveYouTubeAnalyticsPanel({
   onReconnect,
   onDisconnect,
   disconnectBusy = false,
 }: LiveYouTubeAnalyticsPanelProps) {
   const [rangeDays, setRangeDays] = useState<RangeDays>(28);
-  const [loading, setLoading] = useState(true);
+  const [channelLoading, setChannelLoading] = useState(true);
+  const [dailyLoading, setDailyLoading] = useState(true);
   const [channel, setChannel] = useState<LiveYouTubeChannel | null>(null);
   const [analyticsPermissionGranted, setAnalyticsPermissionGranted] = useState<boolean>(true);
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
   const [rows, setRows] = useState<DailyAnalyticsRow[]>([]);
+  const [reportMeta, setReportMeta] = useState<DailyReportMeta | null>(null);
   const [metricsAvailable, setMetricsAvailable] = useState<boolean>(false);
   const [channelError, setChannelError] = useState<{ code?: string; message: string } | null>(null);
   const [dailyError, setDailyError] = useState<{ code?: string; message: string } | null>(null);
   const [dateWindow, setDateWindow] = useState(() => buildDateRange(28));
 
-  const fetchLive = useCallback(async (days: RangeDays) => {
-    setLoading(true);
-    setChannelError(null);
-    setDailyError(null);
+  const requestIdRef = useRef(0);
+  const channelRef = useRef<LiveYouTubeChannel | null>(null);
+  channelRef.current = channel;
+
+  const fetchLive = useCallback(async (days: RangeDays, forceChannelRefresh = false) => {
+    const reqId = ++requestIdRef.current;
     const range = buildDateRange(days);
     setDateWindow(range);
+    setDailyLoading(true);
+    setDailyError(null);
+
+    const shouldFetchChannel = forceChannelRefresh || !channelRef.current;
+    if (shouldFetchChannel) {
+      setChannelLoading(true);
+      setChannelError(null);
+    }
 
     try {
-      const chRes = await fetch('/api/private/analytics/youtube/channel', {
-        credentials: 'same-origin',
-        cache: 'no-store',
-      });
-      const chData = (await chRes.json()) as {
-        ok: boolean;
-        channel?: LiveYouTubeChannel;
-        analyticsPermissionGranted?: boolean;
-        error?: string;
-        errorCode?: string;
-      };
+      let hasAnalyticsScope = analyticsPermissionGranted;
 
-      if (!chRes.ok || !chData.ok || !chData.channel) {
-        setChannel(null);
-        setRows([]);
-        setMetricsAvailable(false);
-        setChannelError({
-          code: chData.errorCode,
-          message:
-            chData.error ||
-            'Unable to retrieve your connected YouTube channel right now.',
+      if (shouldFetchChannel) {
+        const chRes = await fetch('/api/private/analytics/youtube/channel', {
+          credentials: 'same-origin',
+          cache: 'no-store',
         });
-        setLoading(false);
-        return;
-      }
+        if (reqId !== requestIdRef.current) return;
 
-      setChannel(chData.channel);
-      const hasAnalyticsScope = chData.analyticsPermissionGranted !== false;
-      setAnalyticsPermissionGranted(hasAnalyticsScope);
+        const chData = (await chRes.json()) as {
+          ok: boolean;
+          channel?: LiveYouTubeChannel;
+          analyticsPermissionGranted?: boolean;
+          lastSyncedAt?: string | null;
+          error?: string;
+          errorCode?: string;
+        };
+
+        if (!chRes.ok || !chData.ok || !chData.channel) {
+          setChannel(null);
+          setRows([]);
+          setReportMeta(null);
+          setMetricsAvailable(false);
+          setChannelError({
+            code: chData.errorCode,
+            message:
+              chData.error ||
+              'Unable to retrieve your connected YouTube channel right now.',
+          });
+          setChannelLoading(false);
+          setDailyLoading(false);
+          return;
+        }
+
+        setChannel(chData.channel);
+        hasAnalyticsScope = chData.analyticsPermissionGranted !== false;
+        setAnalyticsPermissionGranted(hasAnalyticsScope);
+        if (chData.lastSyncedAt) {
+          setLastSyncedAt(chData.lastSyncedAt);
+        }
+        setChannelLoading(false);
+      }
 
       if (!hasAnalyticsScope) {
         setRows([]);
+        setReportMeta(null);
         setMetricsAvailable(false);
         setDailyError({
           code: 'missing_permission',
           message:
-            'YouTube Analytics read permission was not granted. Reconnect your channel and allow analytics access to load daily watch time and subscriber changes.',
+            'YouTube Analytics read permission (yt-analytics.readonly) was not granted. Reconnect your channel and allow analytics access to load daily watch time and subscriber changes.',
         });
-        setLoading(false);
+        setDailyLoading(false);
         return;
       }
 
@@ -124,16 +178,25 @@ export function LiveYouTubeAnalyticsPanel({
         credentials: 'same-origin',
         cache: 'no-store',
       });
+      if (reqId !== requestIdRef.current) return;
+
       const repData = (await repRes.json()) as {
         ok: boolean;
         metricsAvailable?: boolean;
         rows?: DailyAnalyticsRow[];
+        requestedDays?: number;
+        returnedDays?: number;
+        missingDays?: number;
+        reportingTimezone?: string;
+        reportingDelayNote?: string;
+        fetchedAt?: string;
         error?: string;
         errorCode?: string;
       };
 
       if (!repRes.ok || !repData.ok) {
         setRows([]);
+        setReportMeta(null);
         setMetricsAvailable(false);
         setDailyError({
           code: repData.errorCode,
@@ -141,23 +204,52 @@ export function LiveYouTubeAnalyticsPanel({
             repData.error ||
             'Daily YouTube Analytics reports are unavailable right now.',
         });
+        setDailyLoading(false);
         return;
       }
 
-      const validRows = Array.isArray(repData.rows) ? repData.rows : [];
+      const validRows = Array.isArray(repData.rows)
+        ? [...repData.rows].sort((a, b) => a.date.localeCompare(b.date))
+        : [];
       setRows(validRows);
       setMetricsAvailable(Boolean(repData.metricsAvailable) && validRows.length > 0);
-    } catch {
-      setChannelError({
-        message: 'Network error while loading live YouTube data. Please try again.',
+      setReportMeta({
+        requestedDays: typeof repData.requestedDays === 'number' ? repData.requestedDays : days,
+        returnedDays: typeof repData.returnedDays === 'number' ? repData.returnedDays : validRows.length,
+        missingDays:
+          typeof repData.missingDays === 'number'
+            ? repData.missingDays
+            : Math.max(0, days - validRows.length),
+        reportingTimezone: repData.reportingTimezone || 'America/Los_Angeles',
+        reportingDelayNote:
+          repData.reportingDelayNote ||
+          'YouTube Analytics reports daily metrics in Pacific Time (PT). Recent dates are commonly delayed 24–72 hours, and days with no finalized activity may be omitted by Google.',
+        fetchedAt: repData.fetchedAt || null,
       });
+      if (repData.fetchedAt) {
+        setLastSyncedAt(repData.fetchedAt);
+      }
+    } catch {
+      if (reqId !== requestIdRef.current) return;
+      if (!channelRef.current) {
+        setChannelError({
+          message: 'Network error while loading live YouTube data. Please try again.',
+        });
+      } else {
+        setDailyError({
+          message: 'Network error while refreshing daily YouTube Analytics. Please try again.',
+        });
+      }
     } finally {
-      setLoading(false);
+      if (reqId === requestIdRef.current) {
+        setChannelLoading(false);
+        setDailyLoading(false);
+      }
     }
-  }, []);
+  }, [analyticsPermissionGranted]);
 
   useEffect(() => {
-    void fetchLive(rangeDays);
+    void fetchLive(rangeDays, false);
   }, [fetchLive, rangeDays]);
 
   const totals = useMemo(() => {
@@ -186,11 +278,15 @@ export function LiveYouTubeAnalyticsPanel({
     [rows]
   );
 
+  const tableRows = useMemo(() => [...rows].sort((a, b) => b.date.localeCompare(a.date)), [rows]);
+
+  const busy = channelLoading || dailyLoading;
   const needsReconnect =
     channelError?.code === 'token_revoked' ||
     channelError?.code === 'token_expired' ||
     dailyError?.code === 'token_revoked' ||
     dailyError?.code === 'token_expired';
+  const lastSyncLabel = formatTimestamp(lastSyncedAt);
 
   return (
     <section
@@ -218,11 +314,15 @@ export function LiveYouTubeAnalyticsPanel({
             <h2 className="font-display text-base font-bold text-slate-900 dark:text-white truncate">
               {channel ? channel.title : 'Connected YouTube Channel'}
             </h2>
-            {channel?.customUrl && (
-              <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
-                {channel.customUrl}
-              </p>
-            )}
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-slate-500 dark:text-slate-400">
+              {channel?.customUrl && <span className="truncate">{channel.customUrl}</span>}
+              {lastSyncLabel && (
+                <span className="inline-flex items-center gap-1">
+                  <Clock className="w-3 h-3" aria-hidden="true" />
+                  Last synced: {lastSyncLabel}
+                </span>
+              )}
+            </div>
           </div>
         </div>
 
@@ -250,11 +350,11 @@ export function LiveYouTubeAnalyticsPanel({
 
           <button
             type="button"
-            disabled={loading}
-            onClick={() => void fetchLive(rangeDays)}
+            disabled={busy}
+            onClick={() => void fetchLive(rangeDays, true)}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60 transition-colors whitespace-nowrap"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} aria-hidden="true" />
+            <RefreshCw className={`w-3.5 h-3.5 ${busy ? 'animate-spin' : ''}`} aria-hidden="true" />
             Refresh
           </button>
 
@@ -273,7 +373,7 @@ export function LiveYouTubeAnalyticsPanel({
       </div>
 
       <div className="p-6 space-y-6">
-        {loading && !channel ? (
+        {channelLoading && !channel ? (
           <p className="text-sm text-slate-500 dark:text-slate-400">
             Loading live channel statistics from YouTube...
           </p>
@@ -321,17 +421,23 @@ export function LiveYouTubeAnalyticsPanel({
               <KpiCard
                 label={`Watch time (${rangeDays}d)`}
                 value={
-                  analyticsPermissionGranted && metricsAvailable
-                    ? `${Math.round(totals.watchMinutes / 60).toLocaleString()} hrs`
-                    : analyticsPermissionGranted
-                      ? 'No rows'
-                      : 'Permission required'
+                  dailyLoading
+                    ? 'Loading...'
+                    : analyticsPermissionGranted && metricsAvailable
+                      ? `${Math.round(totals.watchMinutes / 60).toLocaleString()} hrs`
+                      : analyticsPermissionGranted
+                        ? 'No rows'
+                        : 'Permission required'
                 }
                 meta={`${dateWindow.startDate} to ${dateWindow.endDate}`}
               />
             </div>
 
-            {dailyError ? (
+            {dailyLoading ? (
+              <div className="p-4 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#080D1A] text-xs text-slate-600 dark:text-slate-400">
+                Fetching {rangeDays}-day daily breakdown from YouTube Analytics API...
+              </div>
+            ) : dailyError ? (
               <div
                 role="status"
                 className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 rounded-lg border border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/30 text-xs text-amber-900 dark:text-amber-200"
@@ -351,11 +457,35 @@ export function LiveYouTubeAnalyticsPanel({
                 )}
               </div>
             ) : !metricsAvailable ? (
-              <div className="p-4 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#080D1A] text-xs text-slate-600 dark:text-slate-400">
-                No daily YouTube Analytics rows were returned for {dateWindow.startDate} to {dateWindow.endDate}. YouTube Analytics can take 24–72 hours to populate data for newer channels or recent dates.
+              <div className="p-4 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#080D1A] text-xs text-slate-600 dark:text-slate-400 space-y-1.5">
+                <p className="font-medium text-slate-800 dark:text-slate-200">
+                  No daily YouTube Analytics rows returned for {dateWindow.startDate} to {dateWindow.endDate}.
+                </p>
+                <p>
+                  {reportMeta?.reportingDelayNote ||
+                    'YouTube Analytics reports daily metrics in Pacific Time (PT). Recent dates are commonly delayed 24–72 hours, and days with no finalized activity may be omitted by Google.'}
+                </p>
               </div>
             ) : (
               <div className="space-y-6">
+                <div className="flex items-start gap-2.5 p-3.5 rounded-lg border border-blue-200/80 dark:border-blue-900/50 bg-blue-50/60 dark:bg-blue-950/25 text-xs text-blue-950 dark:text-blue-100">
+                  <Info className="w-4 h-4 shrink-0 mt-0.5 text-blue-700 dark:text-blue-400" aria-hidden="true" />
+                  <div className="space-y-0.5 leading-relaxed">
+                    <p>
+                      <span className="font-semibold">
+                        Showing {reportMeta?.returnedDays ?? rows.length} of {reportMeta?.requestedDays ?? rangeDays} requested days
+                      </span>{' '}
+                      ({dateWindow.startDate} to {dateWindow.endDate} · Reporting timezone: {reportMeta?.reportingTimezone || 'America/Los_Angeles'}).
+                      {reportMeta && reportMeta.missingDays > 0
+                        ? ` ${reportMeta.missingDays} day${reportMeta.missingDays === 1 ? ' was' : 's were'} omitted by YouTube and are not fabricated.`
+                        : ''}
+                    </p>
+                    <p className="text-blue-900/80 dark:text-blue-200/80">
+                      {reportMeta?.reportingDelayNote}
+                    </p>
+                  </div>
+                </div>
+
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
                   <KpiCard
                     label={`Views (${rangeDays}d)`}
@@ -386,7 +516,7 @@ export function LiveYouTubeAnalyticsPanel({
                         Daily views ({rangeDays}d)
                       </h3>
                       <p className="text-xs text-slate-500 dark:text-slate-400">
-                        {dateWindow.startDate} to {dateWindow.endDate}
+                        {dateWindow.startDate} to {dateWindow.endDate} · {rows.length} returned days
                       </p>
                     </div>
                     <MultiSeriesAreaChart
@@ -395,28 +525,126 @@ export function LiveYouTubeAnalyticsPanel({
                       series={[{ dataKey: 'views', label: 'Views', color: '#dc2626' }]}
                       height={240}
                       ariaLabel="Live YouTube daily views chart"
+                      tooltipSuffix=""
                     />
                   </div>
 
                   <div className="p-5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-[#080D1A] space-y-3">
                     <div>
                       <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
-                        Subscribers gained vs lost ({rangeDays}d)
+                        Daily watch time in hours ({rangeDays}d)
                       </h3>
                       <p className="text-xs text-slate-500 dark:text-slate-400">
-                        {dateWindow.startDate} to {dateWindow.endDate}
+                        {dateWindow.startDate} to {dateWindow.endDate} · YouTube Analytics API
                       </p>
                     </div>
-                    <MultiSeriesBarChart
+                    <MultiSeriesAreaChart
                       data={chartData as unknown as Array<Record<string, unknown>>}
                       xKey="label"
-                      series={[
-                        { dataKey: 'subscribersGained', label: 'Gained', color: '#16a34a' },
-                        { dataKey: 'subscribersLost', label: 'Lost', color: '#dc2626' },
-                      ]}
+                      series={[{ dataKey: 'watchHours', label: 'Watch Hours', color: '#1d4ed8' }]}
                       height={240}
-                      ariaLabel="Live YouTube subscribers gained and lost chart"
+                      ariaLabel="Live YouTube daily watch time chart"
+                      tooltipSuffix=""
                     />
+                  </div>
+                </div>
+
+                <div className="p-5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-[#080D1A] space-y-3">
+                  <div>
+                    <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+                      Subscribers gained vs lost ({rangeDays}d)
+                    </h3>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      {dateWindow.startDate} to {dateWindow.endDate} · Daily subscriber flow
+                    </p>
+                  </div>
+                  <MultiSeriesBarChart
+                    data={chartData as unknown as Array<Record<string, unknown>>}
+                    xKey="label"
+                    series={[
+                      { dataKey: 'subscribersGained', label: 'Gained', color: '#16a34a' },
+                      { dataKey: 'subscribersLost', label: 'Lost', color: '#dc2626' },
+                    ]}
+                    height={240}
+                    ariaLabel="Live YouTube subscribers gained and lost chart"
+                    tooltipSuffix=""
+                  />
+                </div>
+
+                <div className="rounded-xl border border-slate-200 dark:border-slate-800 overflow-hidden">
+                  <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#080D1A] flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+                        Daily breakdown records ({tableRows.length})
+                      </h3>
+                      <p className="text-xs text-slate-500 dark:text-slate-400">
+                        Exact per-day rows returned by YouTube Analytics API (newest first). Missing days are intentionally omitted.
+                      </p>
+                    </div>
+                  </div>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-xs">
+                      <thead className="bg-slate-50 dark:bg-slate-900/60 text-slate-600 dark:text-slate-400 border-b border-slate-200 dark:border-slate-800">
+                        <tr>
+                          <th className="py-2.5 px-4 font-medium whitespace-nowrap">Date (PT)</th>
+                          <th className="py-2.5 px-4 font-medium text-right whitespace-nowrap">Views</th>
+                          <th className="py-2.5 px-4 font-medium text-right whitespace-nowrap">Watch time (min)</th>
+                          <th className="py-2.5 px-4 font-medium text-right whitespace-nowrap">Avg view</th>
+                          <th className="py-2.5 px-4 font-medium text-right whitespace-nowrap">Likes</th>
+                          <th className="py-2.5 px-4 font-medium text-right whitespace-nowrap">Comments</th>
+                          <th className="py-2.5 px-4 font-medium text-right whitespace-nowrap">Subs gained</th>
+                          <th className="py-2.5 px-4 font-medium text-right whitespace-nowrap">Subs lost</th>
+                          <th className="py-2.5 px-4 font-medium text-right whitespace-nowrap">Net subs</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200 dark:divide-slate-800 font-mono tabular-nums">
+                        {tableRows.map((row) => {
+                          const net = row.subscribersGained - row.subscribersLost;
+                          return (
+                            <tr
+                              key={row.date}
+                              className="hover:bg-slate-50 dark:hover:bg-slate-900/40 transition-colors"
+                            >
+                              <td className="py-2.5 px-4 font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                                {row.date}
+                              </td>
+                              <td className="py-2.5 px-4 text-right text-slate-800 dark:text-slate-200">
+                                {row.views.toLocaleString()}
+                              </td>
+                              <td className="py-2.5 px-4 text-right text-slate-800 dark:text-slate-200">
+                                {Math.round(row.estimatedMinutesWatched).toLocaleString()}
+                              </td>
+                              <td className="py-2.5 px-4 text-right text-slate-700 dark:text-slate-300">
+                                {formatDurationSeconds(row.averageViewDurationSeconds)}
+                              </td>
+                              <td className="py-2.5 px-4 text-right text-slate-800 dark:text-slate-200">
+                                {row.likes.toLocaleString()}
+                              </td>
+                              <td className="py-2.5 px-4 text-right text-slate-800 dark:text-slate-200">
+                                {row.comments.toLocaleString()}
+                              </td>
+                              <td className="py-2.5 px-4 text-right text-emerald-700 dark:text-emerald-400">
+                                +{row.subscribersGained.toLocaleString()}
+                              </td>
+                              <td className="py-2.5 px-4 text-right text-red-700 dark:text-red-400">
+                                -{row.subscribersLost.toLocaleString()}
+                              </td>
+                              <td
+                                className={`py-2.5 px-4 text-right font-semibold ${
+                                  net > 0
+                                    ? 'text-emerald-700 dark:text-emerald-400'
+                                    : net < 0
+                                      ? 'text-red-700 dark:text-red-400'
+                                      : 'text-slate-600 dark:text-slate-400'
+                                }`}
+                              >
+                                {net >= 0 ? `+${net.toLocaleString()}` : net.toLocaleString()}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
                   </div>
                 </div>
               </div>

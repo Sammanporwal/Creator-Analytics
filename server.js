@@ -123,6 +123,11 @@ function getServerEnv(source = process.env) {
     youtubeClientSecret: (source.YOUTUBE_CLIENT_SECRET || "").trim(),
     instagramAppId: (source.INSTAGRAM_APP_ID || "").trim(),
     instagramAppSecret: (source.INSTAGRAM_APP_SECRET || "").trim(),
+    metaAppId: (source.META_APP_ID || source.INSTAGRAM_APP_ID || "").trim(),
+    metaAppSecret: (source.META_APP_SECRET || source.INSTAGRAM_APP_SECRET || "").trim(),
+    metaRedirectUri: (source.META_REDIRECT_URI || "").trim(),
+    metaAppIdLegacyFallback: !source.META_APP_ID?.trim() && Boolean(source.INSTAGRAM_APP_ID?.trim()),
+    metaAppSecretLegacyFallback: !source.META_APP_SECRET?.trim() && Boolean(source.INSTAGRAM_APP_SECRET?.trim()),
     trustProxy: parseTrustProxy(source.TRUST_PROXY),
     trustCloudflareHeaders: source.TRUST_CLOUDFLARE_HEADERS === "true",
     allowedHosts: parseList(source.ALLOWED_HOSTS),
@@ -264,7 +269,7 @@ function getIntegrationReadiness() {
     },
     instagramOAuth: {
       provider: "Meta OAuth for Instagram Professional (Optional)",
-      configured: Boolean(env2.instagramAppId && env2.instagramAppSecret)
+      configured: Boolean(env2.metaAppId && env2.metaAppSecret)
     }
   };
 }
@@ -544,7 +549,7 @@ function getMongoConnectionStatus() {
 
 // src/server/routes/api.ts
 import { Router as Router3 } from "express";
-import { z as z5 } from "zod";
+import { z as z7 } from "zod";
 
 // src/server/models/index.ts
 import mongoose2, { Schema } from "mongoose";
@@ -1753,8 +1758,8 @@ function createRateLimiter(options) {
 
 // src/server/routes/privateApi.ts
 import { Router } from "express";
-import mongoose4 from "mongoose";
-import { z as z3 } from "zod";
+import mongoose5 from "mongoose";
+import { z as z5 } from "zod";
 
 // src/server/security/oauth.ts
 import crypto2 from "crypto";
@@ -1763,7 +1768,7 @@ var ALLOWED_READONLY_SCOPES = {
     "https://www.googleapis.com/auth/youtube.readonly",
     "https://www.googleapis.com/auth/yt-analytics.readonly"
   ],
-  instagram: ["instagram_basic", "instagram_manage_insights"]
+  instagram: ["instagram_basic", "instagram_manage_insights", "pages_show_list"]
 };
 var OAUTH_CALLBACK_PATHS = {
   youtube: "/auth/callback/youtube",
@@ -1848,7 +1853,8 @@ function escapeCallbackText(value) {
   return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 }
 function renderOAuthCallbackHtml(params) {
-  const safeMessage = params.message || (params.success ? "YouTube channel connected. This window will close automatically." : "Authorization could not be completed. You can close this window and try again.");
+  const platformLabel = params.platform === "instagram" ? "Instagram Professional account" : "YouTube channel";
+  const safeMessage = params.message || (params.success ? `${platformLabel} connected. This window will close automatically.` : "Authorization could not be completed. You can close this window and try again.");
   const fallbackPath = params.success ? `/app/settings?connected=${params.platform}` : `/app/settings?oauth_error=${encodeURIComponent(params.errorCode || "auth_failed")}`;
   const payload = params.success ? { type: "OAUTH_AUTH_SUCCESS", platform: params.platform } : {
     type: "OAUTH_AUTH_ERROR",
@@ -2224,6 +2230,19 @@ var YouTubeApiError = class extends Error {
     this.httpStatus = httpStatus;
   }
 };
+var YOUTUBE_REPORTING_TIMEZONE = "America/Los_Angeles";
+var YOUTUBE_REPORTING_DELAY_NOTE = "YouTube Analytics reports daily metrics in Pacific Time (PT). Recent dates are commonly delayed 24\u201372 hours, and days with no finalized activity may be omitted by Google.";
+function buildUtcDateRange(days, referenceDate = /* @__PURE__ */ new Date()) {
+  const clampedDays = Math.max(1, Math.min(MAX_DATE_RANGE_DAYS, Math.trunc(days)));
+  const end = new Date(
+    Date.UTC(referenceDate.getUTCFullYear(), referenceDate.getUTCMonth(), referenceDate.getUTCDate() - 1)
+  );
+  const start = new Date(end.getTime() - (clampedDays - 1) * 24 * 60 * 60 * 1e3);
+  return {
+    startDate: start.toISOString().slice(0, 10),
+    endDate: end.toISOString().slice(0, 10)
+  };
+}
 function parseOptionalCount(raw) {
   if (raw === void 0 || raw === "") return null;
   const num = Number(raw);
@@ -2401,11 +2420,9 @@ async function fetchAuthenticatedYouTubeChannel(accessToken, fetchFn = fetch) {
   };
 }
 function validateAnalyticsDateRange(startDateRaw, endDateRaw) {
-  const today = /* @__PURE__ */ new Date();
-  const defaultEnd = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate() - 1));
-  const defaultStart = new Date(defaultEnd.getTime() - 27 * 24 * 60 * 60 * 1e3);
-  const startDate = typeof startDateRaw === "string" && startDateRaw.trim() ? startDateRaw.trim() : defaultStart.toISOString().slice(0, 10);
-  const endDate = typeof endDateRaw === "string" && endDateRaw.trim() ? endDateRaw.trim() : defaultEnd.toISOString().slice(0, 10);
+  const defaultRange = buildUtcDateRange(28);
+  const startDate = typeof startDateRaw === "string" && startDateRaw.trim() ? startDateRaw.trim() : defaultRange.startDate;
+  const endDate = typeof endDateRaw === "string" && endDateRaw.trim() ? endDateRaw.trim() : defaultRange.endDate;
   if (!DATE_RE.test(startDate) || !DATE_RE.test(endDate)) {
     throw new YouTubeApiError(
       "invalid_date_range",
@@ -2430,7 +2447,8 @@ function validateAnalyticsDateRange(startDateRaw, endDateRaw) {
       400
     );
   }
-  if (endMs > today.getTime() + 24 * 60 * 60 * 1e3) {
+  const nowMs = Date.now();
+  if (endMs > nowMs + 24 * 60 * 60 * 1e3) {
     throw new YouTubeApiError(
       "invalid_date_range",
       "endDate cannot be in the future.",
@@ -2496,20 +2514,37 @@ async function fetchYouTubeChannelAnalytics(accessToken, params, fetchFn = fetch
   }
   const headers = (parsed.data.columnHeaders || []).map((h) => h.name);
   const idx = (name) => headers.indexOf(name);
-  const rows = (parsed.data.rows || []).map((row) => ({
-    date: String(row[idx("day")] ?? ""),
-    views: toFiniteNumber(row[idx("views")]),
-    estimatedMinutesWatched: toFiniteNumber(row[idx("estimatedMinutesWatched")]),
-    averageViewDurationSeconds: toFiniteNumber(row[idx("averageViewDuration")]),
-    likes: toFiniteNumber(row[idx("likes")]),
-    comments: toFiniteNumber(row[idx("comments")]),
-    subscribersGained: toFiniteNumber(row[idx("subscribersGained")]),
-    subscribersLost: toFiniteNumber(row[idx("subscribersLost")])
-  })).filter((row) => DATE_RE.test(row.date));
+  const dayIdx = idx("day");
+  const readMetric = (row, name) => {
+    const colIdx = idx(name);
+    if (colIdx < 0) return 0;
+    return toFiniteNumber(row[colIdx]);
+  };
+  const rows = dayIdx < 0 ? [] : (parsed.data.rows || []).map((row) => ({
+    date: String(row[dayIdx] ?? ""),
+    views: readMetric(row, "views"),
+    estimatedMinutesWatched: readMetric(row, "estimatedMinutesWatched"),
+    averageViewDurationSeconds: readMetric(row, "averageViewDuration"),
+    likes: readMetric(row, "likes"),
+    comments: readMetric(row, "comments"),
+    subscribersGained: readMetric(row, "subscribersGained"),
+    subscribersLost: readMetric(row, "subscribersLost")
+  })).filter((row) => DATE_RE.test(row.date)).sort((a, b) => a.date.localeCompare(b.date));
+  const startMs = Date.parse(`${range.startDate}T00:00:00Z`);
+  const endMs = Date.parse(`${range.endDate}T00:00:00Z`);
+  const requestedDays = Math.max(1, Math.floor((endMs - startMs) / (24 * 60 * 60 * 1e3)) + 1);
+  const returnedDays = rows.length;
+  const missingDays = Math.max(0, requestedDays - returnedDays);
   return {
     startDate: range.startDate,
     endDate: range.endDate,
-    metricsAvailable: rows.length > 0,
+    requestedDays,
+    returnedDays,
+    missingDays,
+    reportingTimezone: YOUTUBE_REPORTING_TIMEZONE,
+    reportingDelayNote: YOUTUBE_REPORTING_DELAY_NOTE,
+    fetchedAt: (/* @__PURE__ */ new Date()).toISOString(),
+    metricsAvailable: returnedDays > 0,
     rows
   };
 }
@@ -2955,6 +2990,1143 @@ async function getValidYouTubeAccessToken(params, deps = {}) {
   }
 }
 
+// src/server/services/instagramAnalyticsService.ts
+import { z as z4 } from "zod";
+
+// src/server/services/instagramOAuthService.ts
+import mongoose4 from "mongoose";
+import { z as z3 } from "zod";
+var META_GRAPH_VERSION = "v21.0";
+var META_AUTH_ENDPOINT = `https://www.facebook.com/${META_GRAPH_VERSION}/dialog/oauth`;
+var META_TOKEN_ENDPOINT = `https://graph.facebook.com/${META_GRAPH_VERSION}/oauth/access_token`;
+var META_PERMISSIONS_ENDPOINT = `https://graph.facebook.com/${META_GRAPH_VERSION}/me/permissions`;
+var OUTBOUND_TIMEOUT_MS2 = 1e4;
+var REVOKE_TIMEOUT_MS2 = 8e3;
+var metaTokenResponseSchema = z3.object({
+  access_token: z3.string().min(10).max(4096),
+  token_type: z3.string().max(64).optional(),
+  expires_in: z3.number().finite().positive().max(86400 * 365).optional()
+});
+var metaPermissionsResponseSchema = z3.object({
+  data: z3.array(
+    z3.object({
+      permission: z3.string(),
+      status: z3.string()
+    })
+  ).optional()
+});
+var InstagramOAuthError = class extends Error {
+  constructor(code, safeMessage) {
+    super(safeMessage);
+    this.name = "InstagramOAuthError";
+    this.code = code;
+  }
+};
+function stateAad2(stateHash) {
+  return `oauth-state:instagram:${stateHash}`;
+}
+function instagramTokenAad(sessionOwnerId) {
+  return `${sessionOwnerId}:instagram`;
+}
+function resolveInstagramRedirectUri() {
+  const env2 = getServerEnv();
+  const candidate = env2.metaRedirectUri || `${env2.appUrl}${OAUTH_CALLBACK_PATHS.instagram}`;
+  const check = validateOAuthRedirectUri("instagram", candidate);
+  if (!check.valid || !check.uri) {
+    throw new InstagramOAuthError(
+      "invalid_redirect_uri",
+      "Meta OAuth redirect URI is not properly configured on this server."
+    );
+  }
+  return check.uri;
+}
+function buildMetaInstagramAuthUrl(params) {
+  const url = new URL(META_AUTH_ENDPOINT);
+  url.searchParams.set("client_id", params.appId);
+  url.searchParams.set("redirect_uri", params.redirectUri);
+  url.searchParams.set("response_type", "code");
+  url.searchParams.set("scope", ALLOWED_READONLY_SCOPES.instagram.join(","));
+  url.searchParams.set("state", params.state);
+  url.searchParams.set("code_challenge", params.codeChallenge);
+  url.searchParams.set("code_challenge_method", "S256");
+  return url.toString();
+}
+var mongoInstagramOAuthStateStore = {
+  async create(doc) {
+    await OAuthStateModel.create(doc);
+  },
+  async consumeAtomically(stateHash, now) {
+    const consumed = await OAuthStateModel.findOneAndUpdate(
+      {
+        stateHash,
+        platform: "instagram",
+        usedAt: null,
+        expiresAt: mongoose4.trusted({ $gt: now })
+      },
+      { $set: { usedAt: now } },
+      { new: false }
+    ).lean();
+    if (!consumed) return null;
+    return {
+      stateHash: consumed.stateHash,
+      sessionOwnerId: consumed.sessionOwnerId,
+      existingSessionTokenHash: consumed.existingSessionTokenHash || null,
+      browserNonceHash: consumed.browserNonceHash,
+      codeVerifierEncrypted: consumed.codeVerifierEncrypted,
+      redirectUri: consumed.redirectUri
+    };
+  }
+};
+async function createInstagramAuthorizationRequest(params, store = mongoInstagramOAuthStateStore) {
+  const state = generateOpaqueOAuthValue();
+  const browserNonce = generateOpaqueOAuthValue();
+  const stateHash = sha256Hex(state);
+  const browserNonceHash = sha256Hex(browserNonce);
+  const pkce = generatePkcePair();
+  const expiresAt = new Date(Date.now() + OAUTH_STATE_TTL_MS);
+  const codeVerifierEncrypted = encryptSecret(pkce.codeVerifier, stateAad2(stateHash));
+  await store.create({
+    stateHash,
+    platform: "instagram",
+    sessionOwnerId: params.sessionOwnerId,
+    existingSessionTokenHash: params.existingSessionTokenHash,
+    browserNonceHash,
+    codeVerifierEncrypted,
+    redirectUri: params.redirectUri,
+    expiresAt
+  });
+  const authorizationUrl = buildMetaInstagramAuthUrl({
+    appId: params.appId,
+    redirectUri: params.redirectUri,
+    state,
+    codeChallenge: pkce.codeChallenge
+  });
+  return {
+    authorizationUrl,
+    browserNonce,
+    redirectUri: params.redirectUri,
+    expiresAt
+  };
+}
+async function consumeInstagramOAuthState(params, store = mongoInstagramOAuthStateStore) {
+  if (!isValidOpaqueOAuthStateFormat(params.receivedState)) {
+    throw new InstagramOAuthError("invalid_state", "Invalid or missing OAuth state parameter.");
+  }
+  if (!params.cookieNonce || !isValidOpaqueOAuthStateFormat(params.cookieNonce)) {
+    throw new InstagramOAuthError("nonce_mismatch", "Missing OAuth browser binding cookie.");
+  }
+  const stateHash = sha256Hex(params.receivedState);
+  const consumed = await store.consumeAtomically(stateHash, /* @__PURE__ */ new Date());
+  if (!consumed) {
+    throw new InstagramOAuthError(
+      "state_replayed_or_expired",
+      "OAuth authorization request has expired or was already used."
+    );
+  }
+  const presentedNonceHash = sha256Hex(params.cookieNonce);
+  if (!timingSafeEqualHex(consumed.browserNonceHash, presentedNonceHash)) {
+    throw new InstagramOAuthError(
+      "nonce_mismatch",
+      "OAuth browser verification failed. Please restart the connection."
+    );
+  }
+  if (consumed.existingSessionTokenHash) {
+    if (!params.currentSessionTokenHash || !timingSafeEqualHex(consumed.existingSessionTokenHash, params.currentSessionTokenHash)) {
+      throw new InstagramOAuthError(
+        "session_mismatch",
+        "OAuth session binding mismatch. Please restart from your active session."
+      );
+    }
+  }
+  const codeVerifier = decryptSecret(consumed.codeVerifierEncrypted, stateAad2(consumed.stateHash));
+  return {
+    sessionOwnerId: consumed.sessionOwnerId,
+    existingSessionTokenHash: consumed.existingSessionTokenHash || null,
+    codeVerifier,
+    redirectUri: consumed.redirectUri
+  };
+}
+async function fetchWithTimeout2(fetchFn, url, init, timeoutMs) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetchFn(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+async function fetchGrantedMetaPermissions(accessToken, fetchFn) {
+  try {
+    const resp = await fetchWithTimeout2(
+      fetchFn,
+      META_PERMISSIONS_ENDPOINT,
+      {
+        method: "GET",
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          Accept: "application/json"
+        }
+      },
+      OUTBOUND_TIMEOUT_MS2
+    );
+    if (!resp.ok) return [];
+    const json = await resp.json().catch(() => null);
+    const parsed = metaPermissionsResponseSchema.safeParse(json);
+    if (!parsed.success) return [];
+    const granted = (parsed.data.data || []).filter((entry) => entry.status === "granted").map((entry) => entry.permission);
+    return filterAllowedReadOnlyScopes("instagram", granted);
+  } catch {
+    return [];
+  }
+}
+async function exchangeMetaAuthCode(params, fetchFn = fetch) {
+  const body = new URLSearchParams({
+    client_id: params.appId,
+    client_secret: params.appSecret,
+    redirect_uri: params.redirectUri,
+    code: params.code,
+    code_verifier: params.codeVerifier
+  });
+  let shortResp;
+  try {
+    shortResp = await fetchWithTimeout2(
+      fetchFn,
+      META_TOKEN_ENDPOINT,
+      {
+        method: "POST",
+        headers: {
+          Accept: "application/json",
+          "Content-Type": "application/x-www-form-urlencoded"
+        },
+        body: body.toString()
+      },
+      OUTBOUND_TIMEOUT_MS2
+    );
+  } catch {
+    throw new InstagramOAuthError(
+      "token_exchange_failed",
+      "Unable to reach Meta authorization server. Please try again."
+    );
+  }
+  const shortData = await shortResp.json().catch(() => null);
+  if (!shortResp.ok || !shortData) {
+    const rawErr = shortData?.error && typeof shortData.error === "object" ? shortData.error.code : void 0;
+    logSecurityEvent("warn", "oauth_callback_failed", {
+      platform: "instagram",
+      stage: "token_exchange",
+      httpStatus: shortResp.status,
+      providerError: typeof rawErr === "number" || typeof rawErr === "string" ? String(rawErr).slice(0, 32) : "provider_error"
+    });
+    throw new InstagramOAuthError(
+      "token_exchange_failed",
+      "Meta authorization code exchange failed. Please restart the connection."
+    );
+  }
+  const shortParsed = metaTokenResponseSchema.safeParse(shortData);
+  if (!shortParsed.success) {
+    throw new InstagramOAuthError(
+      "token_exchange_failed",
+      "Meta returned an unexpected token response."
+    );
+  }
+  let finalToken = shortParsed.data.access_token;
+  let expiresIn = shortParsed.data.expires_in ?? 3600;
+  let tokenType = shortParsed.data.token_type || "Bearer";
+  try {
+    const longUrl = new URL(META_TOKEN_ENDPOINT);
+    longUrl.searchParams.set("grant_type", "fb_exchange_token");
+    longUrl.searchParams.set("client_id", params.appId);
+    longUrl.searchParams.set("client_secret", params.appSecret);
+    longUrl.searchParams.set("fb_exchange_token", shortParsed.data.access_token);
+    const longResp = await fetchWithTimeout2(
+      fetchFn,
+      longUrl.toString(),
+      { method: "GET", headers: { Accept: "application/json" } },
+      OUTBOUND_TIMEOUT_MS2
+    );
+    if (longResp.ok) {
+      const longJson = await longResp.json().catch(() => null);
+      const longParsed = metaTokenResponseSchema.safeParse(longJson);
+      if (longParsed.success) {
+        finalToken = longParsed.data.access_token;
+        expiresIn = longParsed.data.expires_in ?? 60 * 86400;
+        tokenType = longParsed.data.token_type || tokenType;
+      }
+    }
+  } catch {
+  }
+  const grantedScopes = await fetchGrantedMetaPermissions(finalToken, fetchFn);
+  if (!grantedScopes.includes("instagram_basic")) {
+    throw new InstagramOAuthError(
+      "missing_required_scope",
+      "Required read-only Instagram permission (instagram_basic) was not granted."
+    );
+  }
+  const insightsPermissionGranted = grantedScopes.includes("instagram_manage_insights");
+  return {
+    accessToken: finalToken,
+    expiresAt: new Date(Date.now() + expiresIn * 1e3),
+    grantedScopes,
+    insightsPermissionGranted,
+    tokenType
+  };
+}
+async function refreshMetaLongLivedToken(params, fetchFn = fetch) {
+  const url = new URL(META_TOKEN_ENDPOINT);
+  url.searchParams.set("grant_type", "fb_exchange_token");
+  url.searchParams.set("client_id", params.appId);
+  url.searchParams.set("client_secret", params.appSecret);
+  url.searchParams.set("fb_exchange_token", params.accessToken);
+  let resp;
+  try {
+    resp = await fetchWithTimeout2(
+      fetchFn,
+      url.toString(),
+      { method: "GET", headers: { Accept: "application/json" } },
+      OUTBOUND_TIMEOUT_MS2
+    );
+  } catch {
+    throw new InstagramOAuthError(
+      "token_refresh_failed",
+      "Unable to refresh Instagram authorization right now."
+    );
+  }
+  const json = await resp.json().catch(() => null);
+  if (!resp.ok) {
+    const isRevoked = resp.status === 400 || resp.status === 401;
+    throw new InstagramOAuthError(
+      isRevoked ? "token_revoked" : "token_refresh_failed",
+      isRevoked ? "Your Meta authorization has expired or been revoked. Please reconnect Instagram." : "Unable to refresh Instagram authorization right now."
+    );
+  }
+  const parsed = metaTokenResponseSchema.safeParse(json);
+  if (!parsed.success) {
+    throw new InstagramOAuthError(
+      "token_refresh_failed",
+      "Invalid token refresh response from Meta."
+    );
+  }
+  const grantedScopes = filterAllowedReadOnlyScopes("instagram", params.existingScopes);
+  return {
+    accessToken: parsed.data.access_token,
+    expiresAt: new Date(Date.now() + (parsed.data.expires_in ?? 60 * 86400) * 1e3),
+    grantedScopes,
+    insightsPermissionGranted: grantedScopes.includes("instagram_manage_insights"),
+    tokenType: parsed.data.token_type || "Bearer"
+  };
+}
+async function revokeMetaPermissions(accessToken, fetchFn = fetch) {
+  if (!accessToken) return false;
+  try {
+    const resp = await fetchWithTimeout2(
+      fetchFn,
+      META_PERMISSIONS_ENDPOINT,
+      {
+        method: "DELETE",
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          Accept: "application/json"
+        }
+      },
+      REVOKE_TIMEOUT_MS2
+    );
+    return resp.ok;
+  } catch {
+    return false;
+  }
+}
+var mongoInstagramTokenStore = {
+  async getOwnedAccountWithToken({ accountId, sessionOwnerId }) {
+    const doc = await ConnectedAccountModel.findOne({
+      _id: accountId,
+      sessionOwnerId,
+      platform: "instagram",
+      status: "active"
+    }).select(
+      "+accessTokenEncrypted sessionOwnerId externalAccountId scopes status tokenExpiresAt analyticsPermissionGranted"
+    ).lean();
+    if (!doc) return null;
+    return {
+      id: String(doc._id),
+      sessionOwnerId: doc.sessionOwnerId,
+      externalAccountId: doc.externalAccountId,
+      scopes: doc.scopes || [],
+      status: doc.status,
+      tokenExpiresAt: doc.tokenExpiresAt || null,
+      analyticsPermissionGranted: Boolean(doc.analyticsPermissionGranted),
+      accessTokenEncrypted: doc.accessTokenEncrypted || null
+    };
+  },
+  async saveRefreshedToken(params) {
+    await ConnectedAccountModel.updateOne(
+      { _id: params.accountId, sessionOwnerId: params.sessionOwnerId, platform: "instagram" },
+      {
+        $set: {
+          accessTokenEncrypted: params.accessTokenEncrypted,
+          tokenExpiresAt: params.tokenExpiresAt,
+          lastRefreshedAt: params.refreshedAt
+        }
+      }
+    );
+  },
+  async markAccountExpiredAndClearToken({ accountId, sessionOwnerId }) {
+    await ConnectedAccountModel.updateOne(
+      { _id: accountId, sessionOwnerId, platform: "instagram" },
+      {
+        $set: { status: "expired" },
+        $unset: { accessTokenEncrypted: 1, refreshTokenEncrypted: 1 }
+      }
+    );
+  }
+};
+async function getValidInstagramAccessToken(params, deps = {}) {
+  const store = deps.store ?? mongoInstagramTokenStore;
+  const fetchFn = deps.fetchFn ?? fetch;
+  const env2 = getServerEnv();
+  const appId = params.appId ?? env2.metaAppId;
+  const appSecret = params.appSecret ?? env2.metaAppSecret;
+  const account = await store.getOwnedAccountWithToken({
+    accountId: params.accountId,
+    sessionOwnerId: params.sessionOwnerId
+  });
+  if (!account || account.status !== "active" || account.sessionOwnerId !== params.sessionOwnerId || !account.accessTokenEncrypted) {
+    throw new InstagramOAuthError("account_not_found", "Connected Instagram account not found.");
+  }
+  const aad = instagramTokenAad(account.sessionOwnerId);
+  const currentToken = decryptSecret(account.accessTokenEncrypted, aad);
+  if (!isTokenExpired(account.tokenExpiresAt, 24 * 60 * 6e4)) {
+    return {
+      accessToken: currentToken,
+      externalAccountId: account.externalAccountId,
+      scopes: account.scopes,
+      insightsPermissionGranted: account.analyticsPermissionGranted
+    };
+  }
+  if (!appId || !appSecret) {
+    throw new InstagramOAuthError(
+      "not_configured",
+      "Meta OAuth credentials are not configured on this server."
+    );
+  }
+  try {
+    const refreshed = await refreshMetaLongLivedToken(
+      {
+        accessToken: currentToken,
+        appId,
+        appSecret,
+        existingScopes: account.scopes
+      },
+      fetchFn
+    );
+    await store.saveRefreshedToken({
+      accountId: account.id,
+      sessionOwnerId: account.sessionOwnerId,
+      accessTokenEncrypted: encryptSecret(refreshed.accessToken, aad),
+      tokenExpiresAt: refreshed.expiresAt,
+      refreshedAt: /* @__PURE__ */ new Date()
+    });
+    logSecurityEvent("info", "oauth_token_refreshed", { platform: "instagram" });
+    return {
+      accessToken: refreshed.accessToken,
+      externalAccountId: account.externalAccountId,
+      scopes: refreshed.grantedScopes,
+      insightsPermissionGranted: refreshed.insightsPermissionGranted
+    };
+  } catch (err) {
+    if (err instanceof InstagramOAuthError && err.code === "token_revoked") {
+      await store.markAccountExpiredAndClearToken({
+        accountId: account.id,
+        sessionOwnerId: account.sessionOwnerId
+      });
+    }
+    logSecurityEvent("warn", "oauth_token_refresh_failed", {
+      platform: "instagram",
+      reason: err instanceof InstagramOAuthError ? err.code : "refresh_error"
+    });
+    throw err;
+  }
+}
+
+// src/server/services/instagramAnalyticsService.ts
+var GRAPH_BASE = `https://graph.facebook.com/${META_GRAPH_VERSION}`;
+var API_TIMEOUT_MS2 = 1e4;
+var DATE_RE2 = /^\d{4}-\d{2}-\d{2}$/;
+var MAX_DAILY_RANGE_DAYS = 30;
+var InstagramApiError = class extends Error {
+  constructor(code, safeMessage, httpStatus = 502) {
+    super(safeMessage);
+    this.name = "InstagramApiError";
+    this.code = code;
+    this.httpStatus = httpStatus;
+  }
+};
+function safeHttpsUrl(raw) {
+  if (!raw) return null;
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === "https:" ? parsed.toString() : null;
+  } catch {
+    return null;
+  }
+}
+var metaErrorSchema = z4.object({
+  error: z4.object({
+    code: z4.number().optional(),
+    error_subcode: z4.number().optional(),
+    type: z4.string().optional()
+  }).optional()
+});
+function classifyMetaApiError(status, body) {
+  const parsed = metaErrorSchema.safeParse(body);
+  const code = parsed.success ? parsed.data.error?.code : void 0;
+  if (status === 401 || code === 190) {
+    return new InstagramApiError(
+      "token_expired",
+      "Your Instagram authorization has expired. Please reconnect your account.",
+      401
+    );
+  }
+  if (status === 429 || code === 4 || code === 17 || code === 32 || code === 613) {
+    return new InstagramApiError(
+      "quota_exceeded",
+      "Meta API rate limit reached. Please try again later.",
+      429
+    );
+  }
+  if (status === 403 || code === 10 || code === 200) {
+    return new InstagramApiError(
+      "missing_permission",
+      "Instagram insights permission is missing or awaiting Meta App Review approval.",
+      403
+    );
+  }
+  if (status === 404) {
+    return new InstagramApiError(
+      "account_not_found",
+      "No eligible Instagram Professional account was found.",
+      404
+    );
+  }
+  return new InstagramApiError(
+    "api_unavailable",
+    "Unable to retrieve Instagram data from Meta Graph API right now.",
+    502
+  );
+}
+async function fetchMetaJson(fetchFn, url, accessToken) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), API_TIMEOUT_MS2);
+  try {
+    const resp = await fetchFn(url, {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        Accept: "application/json"
+      },
+      signal: controller.signal
+    });
+    const data = await resp.json().catch(() => null);
+    return { ok: resp.ok, status: resp.status, data };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+var accountsResponseSchema = z4.object({
+  data: z4.array(
+    z4.object({
+      id: z4.string(),
+      name: z4.string().optional(),
+      instagram_business_account: z4.object({
+        id: z4.string(),
+        username: z4.string().optional(),
+        name: z4.string().optional(),
+        profile_picture_url: z4.string().optional(),
+        followers_count: z4.number().finite().nonnegative().optional(),
+        follows_count: z4.number().finite().nonnegative().optional(),
+        media_count: z4.number().finite().nonnegative().optional()
+      }).optional()
+    })
+  ).optional()
+});
+async function fetchConnectedInstagramAccount(accessToken, fetchFn = fetch) {
+  const url = new URL(`${GRAPH_BASE}/me/accounts`);
+  url.searchParams.set(
+    "fields",
+    "id,name,instagram_business_account{id,username,name,profile_picture_url,followers_count,follows_count,media_count}"
+  );
+  let result;
+  try {
+    result = await fetchMetaJson(fetchFn, url.toString(), accessToken);
+  } catch {
+    throw new InstagramApiError(
+      "api_unavailable",
+      "Unable to reach Meta Graph API right now.",
+      502
+    );
+  }
+  if (!result.ok) {
+    const err = classifyMetaApiError(result.status, result.data);
+    logSecurityEvent("warn", "youtube_api_error", {
+      platform: "instagram",
+      endpoint: "me_accounts",
+      category: err.code,
+      httpStatus: result.status
+    });
+    throw err;
+  }
+  const parsed = accountsResponseSchema.safeParse(result.data);
+  if (!parsed.success) {
+    throw new InstagramApiError(
+      "api_unavailable",
+      "Unexpected response format from Meta Graph API.",
+      502
+    );
+  }
+  const pageWithIg = (parsed.data.data || []).find((p) => Boolean(p.instagram_business_account?.id));
+  const ig = pageWithIg?.instagram_business_account;
+  if (!pageWithIg || !ig) {
+    throw new InstagramApiError(
+      "account_not_found",
+      "No Instagram Business or Creator account is linked to this Meta account's Facebook Pages.",
+      404
+    );
+  }
+  return {
+    igUserId: ig.id,
+    username: ig.username || ig.id,
+    name: ig.name || ig.username || "Instagram Professional Account",
+    pageId: pageWithIg.id,
+    pageName: pageWithIg.name || "Linked Page",
+    profilePictureUrl: safeHttpsUrl(ig.profile_picture_url),
+    followersCount: typeof ig.followers_count === "number" ? Math.trunc(ig.followers_count) : null,
+    followsCount: typeof ig.follows_count === "number" ? Math.trunc(ig.follows_count) : null,
+    mediaCount: typeof ig.media_count === "number" ? Math.trunc(ig.media_count) : null
+  };
+}
+function validateInstagramDateRange(startDateRaw, endDateRaw) {
+  const today = /* @__PURE__ */ new Date();
+  const defaultEnd = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate()));
+  const defaultStart = new Date(defaultEnd.getTime() - 27 * 24 * 60 * 60 * 1e3);
+  const startDate = typeof startDateRaw === "string" && startDateRaw.trim() ? startDateRaw.trim() : defaultStart.toISOString().slice(0, 10);
+  const endDate = typeof endDateRaw === "string" && endDateRaw.trim() ? endDateRaw.trim() : defaultEnd.toISOString().slice(0, 10);
+  if (!DATE_RE2.test(startDate) || !DATE_RE2.test(endDate)) {
+    throw new InstagramApiError("invalid_date_range", "Dates must use YYYY-MM-DD format.", 400);
+  }
+  const startMs = Date.parse(`${startDate}T00:00:00Z`);
+  const endMs = Date.parse(`${endDate}T00:00:00Z`);
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || startMs > endMs) {
+    throw new InstagramApiError(
+      "invalid_date_range",
+      "startDate must be a valid date on or before endDate.",
+      400
+    );
+  }
+  const requestedDays = Math.floor((endMs - startMs) / (24 * 60 * 60 * 1e3)) + 1;
+  if (requestedDays > MAX_DAILY_RANGE_DAYS) {
+    throw new InstagramApiError(
+      "invalid_date_range",
+      `Meta daily insights requests support up to ${MAX_DAILY_RANGE_DAYS} days per window.`,
+      400
+    );
+  }
+  return {
+    startDate,
+    endDate,
+    sinceUnix: Math.floor(startMs / 1e3),
+    untilUnix: Math.floor((endMs + 24 * 60 * 60 * 1e3) / 1e3),
+    requestedDays
+  };
+}
+var insightsResponseSchema = z4.object({
+  data: z4.array(
+    z4.object({
+      name: z4.string(),
+      values: z4.array(
+        z4.object({
+          value: z4.union([z4.number(), z4.string()]).optional(),
+          end_time: z4.string().optional()
+        })
+      ).optional()
+    })
+  ).optional()
+});
+async function fetchInstagramDailyInsights(accessToken, igUserId, params, fetchFn = fetch) {
+  if (!/^\d{5,32}$/.test(igUserId)) {
+    throw new InstagramApiError("account_not_found", "Invalid Instagram account identifier.", 400);
+  }
+  const range = validateInstagramDateRange(params.startDate, params.endDate);
+  const byDate = /* @__PURE__ */ new Map();
+  const metricGroups = [
+    { metrics: "reach,follower_count", metricType: "time_series" },
+    { metrics: "accounts_engaged,profile_views", metricType: "time_series" }
+  ];
+  let lastError = null;
+  for (const group of metricGroups) {
+    const url = new URL(`${GRAPH_BASE}/${encodeURIComponent(igUserId)}/insights`);
+    url.searchParams.set("metric", group.metrics);
+    url.searchParams.set("period", "day");
+    url.searchParams.set("metric_type", group.metricType);
+    url.searchParams.set("since", String(range.sinceUnix));
+    url.searchParams.set("until", String(range.untilUnix));
+    try {
+      const result = await fetchMetaJson(fetchFn, url.toString(), accessToken);
+      if (!result.ok) {
+        const err = classifyMetaApiError(result.status, result.data);
+        if (err.code === "token_expired" || err.code === "quota_exceeded") {
+          throw err;
+        }
+        lastError = err;
+        continue;
+      }
+      const parsed = insightsResponseSchema.safeParse(result.data);
+      if (!parsed.success) continue;
+      for (const metric of parsed.data.data || []) {
+        for (const entry of metric.values || []) {
+          const date = typeof entry.end_time === "string" ? entry.end_time.slice(0, 10) : "";
+          if (!DATE_RE2.test(date)) continue;
+          const num = typeof entry.value === "number" ? entry.value : Number(entry.value);
+          if (!Number.isFinite(num)) continue;
+          const row = byDate.get(date) || {
+            date,
+            reach: null,
+            followerCount: null,
+            accountsEngaged: null,
+            profileViews: null
+          };
+          if (metric.name === "reach") row.reach = num;
+          if (metric.name === "follower_count") row.followerCount = num;
+          if (metric.name === "accounts_engaged") row.accountsEngaged = num;
+          if (metric.name === "profile_views") row.profileViews = num;
+          byDate.set(date, row);
+        }
+      }
+    } catch (err) {
+      if (err instanceof InstagramApiError) throw err;
+      lastError = new InstagramApiError(
+        "api_unavailable",
+        "Unable to reach Meta Graph API insights endpoint.",
+        502
+      );
+    }
+  }
+  const rows = Array.from(byDate.values()).sort((a, b) => a.date.localeCompare(b.date));
+  if (rows.length === 0 && lastError) {
+    throw lastError;
+  }
+  return {
+    startDate: range.startDate,
+    endDate: range.endDate,
+    requestedDays: range.requestedDays,
+    returnedDays: rows.length,
+    metricsAvailable: rows.length > 0,
+    fetchedAt: (/* @__PURE__ */ new Date()).toISOString(),
+    note: "Instagram daily insights come directly from Meta Graph API v21.0 (UTC) and require an eligible Creator or Business account with approved instagram_manage_insights permission. Missing metrics are reported honestly as unavailable.",
+    rows
+  };
+}
+var mediaResponseSchema = z4.object({
+  data: z4.array(
+    z4.object({
+      id: z4.string(),
+      caption: z4.string().optional(),
+      media_type: z4.string().optional(),
+      permalink: z4.string().optional(),
+      timestamp: z4.string().optional(),
+      thumbnail_url: z4.string().optional(),
+      media_url: z4.string().optional(),
+      like_count: z4.number().finite().nonnegative().optional(),
+      comments_count: z4.number().finite().nonnegative().optional()
+    })
+  ).optional()
+});
+var mediaInsightsSchema = z4.object({
+  data: z4.array(
+    z4.object({
+      name: z4.string(),
+      values: z4.array(
+        z4.object({
+          value: z4.union([z4.number(), z4.string()]).optional()
+        })
+      ).optional()
+    })
+  ).optional()
+});
+async function fetchInstagramMediaWithInsights(accessToken, igUserId, limit = 10, fetchFn = fetch) {
+  if (!/^\d{5,32}$/.test(igUserId)) {
+    throw new InstagramApiError("account_not_found", "Invalid Instagram account identifier.", 400);
+  }
+  const safeLimit = Math.max(1, Math.min(25, Math.trunc(limit)));
+  const url = new URL(`${GRAPH_BASE}/${encodeURIComponent(igUserId)}/media`);
+  url.searchParams.set(
+    "fields",
+    "id,caption,media_type,permalink,timestamp,thumbnail_url,media_url,like_count,comments_count"
+  );
+  url.searchParams.set("limit", String(safeLimit));
+  const result = await fetchMetaJson(fetchFn, url.toString(), accessToken);
+  if (!result.ok) {
+    throw classifyMetaApiError(result.status, result.data);
+  }
+  const parsed = mediaResponseSchema.safeParse(result.data);
+  if (!parsed.success) {
+    throw new InstagramApiError(
+      "api_unavailable",
+      "Unexpected media response from Meta Graph API.",
+      502
+    );
+  }
+  const items = [];
+  for (const media of parsed.data.data || []) {
+    const insights = { reach: null, saved: null, shares: null, views: null };
+    try {
+      const insUrl = new URL(`${GRAPH_BASE}/${encodeURIComponent(media.id)}/insights`);
+      insUrl.searchParams.set("metric", "reach,saved,shares,views");
+      const insRes = await fetchMetaJson(fetchFn, insUrl.toString(), accessToken);
+      if (insRes.ok) {
+        const insParsed = mediaInsightsSchema.safeParse(insRes.data);
+        if (insParsed.success) {
+          for (const entry of insParsed.data.data || []) {
+            const rawVal = entry.values?.[0]?.value;
+            const val = typeof rawVal === "number" ? rawVal : Number(rawVal);
+            if (!Number.isFinite(val)) continue;
+            if (entry.name === "reach") insights.reach = val;
+            if (entry.name === "saved") insights.saved = val;
+            if (entry.name === "shares") insights.shares = val;
+            if (entry.name === "views") insights.views = val;
+          }
+        }
+      }
+    } catch {
+    }
+    items.push({
+      id: media.id,
+      caption: (media.caption || "").slice(0, 240) || "Untitled Instagram media",
+      mediaType: media.media_type || "MEDIA",
+      permalink: safeHttpsUrl(media.permalink),
+      timestamp: media.timestamp || null,
+      thumbnailUrl: safeHttpsUrl(media.thumbnail_url || media.media_url),
+      likeCount: typeof media.like_count === "number" ? Math.trunc(media.like_count) : null,
+      commentsCount: typeof media.comments_count === "number" ? Math.trunc(media.comments_count) : null,
+      insights
+    });
+  }
+  return {
+    items,
+    fetchedAt: (/* @__PURE__ */ new Date()).toISOString()
+  };
+}
+
+// src/server/services/configDiagnosticsService.ts
+function isValidHttpsOrLocalUrl(raw, isProd) {
+  if (!raw) return false;
+  try {
+    const parsed = new URL(raw);
+    if (isProd && parsed.protocol !== "https:") return false;
+    return parsed.protocol === "https:" || parsed.protocol === "http:";
+  } catch {
+    return false;
+  }
+}
+function buildEnvVarAudit(env2 = getServerEnv()) {
+  const keyRing = parseEncryptionKeyRing(
+    env2.tokenEncryptionKeysRaw,
+    env2.tokenEncryptionKey,
+    env2.tokenEncryptionActiveVersion
+  );
+  const keyRingValid = keyRing.entries.length > 0 && keyRing.errors.length === 0;
+  const mongoSchemeValid = !env2.mongodbUri ? null : env2.mongodbUri.startsWith("mongodb://") || env2.mongodbUri.startsWith("mongodb+srv://");
+  const redisSchemeValid = !env2.redisUrl ? null : env2.redisUrl.startsWith("redis://") || env2.redisUrl.startsWith("rediss://");
+  const appUrlValid = env2.appUrl ? isValidHttpsOrLocalUrl(env2.appUrl, env2.isProduction) : null;
+  const hostsValid = env2.allowedHosts.length === 0 ? null : env2.allowedHosts.every((h) => !h.includes("*") && /^[a-z0-9.-]+(:\d{1,5})?$/i.test(h));
+  const originsValid = env2.allowedOrigins.length === 0 ? null : env2.allowedOrigins.every(
+    (o) => !o.includes("*") && isValidHttpsOrLocalUrl(o, env2.isProduction)
+  );
+  const metaRedirectValid = env2.metaRedirectUri ? validateOAuthRedirectUri("instagram", env2.metaRedirectUri).valid : null;
+  const signingValid = env2.signingSecretKey ? hasStrong32ByteKey(env2.signingSecretKey) && env2.signingSecretKey !== env2.tokenEncryptionKey && !keyRing.entries.some((e) => e.key === env2.signingSecretKey) : null;
+  return [
+    // YouTube
+    {
+      name: "YOUTUBE_CLIENT_ID",
+      group: "youtube",
+      configured: Boolean(env2.youtubeClientId),
+      valid: env2.youtubeClientId ? !/\s/.test(env2.youtubeClientId) : null,
+      status: env2.youtubeClientId ? /\s/.test(env2.youtubeClientId) ? "invalid" : "configured" : "missing",
+      message: env2.youtubeClientId ? /\s/.test(env2.youtubeClientId) ? "Configured, but contains unexpected whitespace." : "Google OAuth Client ID is set on the server." : "Google OAuth Client ID is not configured.",
+      actionNeeded: env2.youtubeClientId ? /\s/.test(env2.youtubeClientId) ? "Remove leading/trailing or embedded whitespace in Render Environment Variables." : "No action needed." : "Add YOUTUBE_CLIENT_ID from Google Cloud Console in Render Environment Variables."
+    },
+    {
+      name: "YOUTUBE_CLIENT_SECRET",
+      group: "youtube",
+      configured: Boolean(env2.youtubeClientSecret),
+      valid: env2.youtubeClientSecret ? !/\s/.test(env2.youtubeClientSecret) : null,
+      status: env2.youtubeClientSecret ? /\s/.test(env2.youtubeClientSecret) ? "invalid" : "configured" : "missing",
+      message: env2.youtubeClientSecret ? /\s/.test(env2.youtubeClientSecret) ? "Configured, but contains unexpected whitespace." : "Google OAuth Client Secret is set on the server." : "Google OAuth Client Secret is not configured.",
+      actionNeeded: env2.youtubeClientSecret ? /\s/.test(env2.youtubeClientSecret) ? "Remove unexpected whitespace in Render Environment Variables." : "No action needed." : "Add YOUTUBE_CLIENT_SECRET from Google Cloud Console in Render Environment Variables."
+    },
+    // Instagram / Meta
+    {
+      name: "META_APP_ID",
+      group: "instagram",
+      configured: Boolean(env2.metaAppId),
+      valid: env2.metaAppId ? !/\s/.test(env2.metaAppId) : null,
+      status: env2.metaAppId ? /\s/.test(env2.metaAppId) ? "invalid" : "configured" : "missing",
+      message: env2.metaAppId ? env2.metaAppIdLegacyFallback ? "Loaded via legacy INSTAGRAM_APP_ID fallback." : "Meta App ID is configured on the server." : "Meta App ID is not configured. Instagram OAuth remains disabled.",
+      actionNeeded: env2.metaAppId ? env2.metaAppIdLegacyFallback ? "Optional: set META_APP_ID directly to replace legacy INSTAGRAM_APP_ID." : "No action needed." : "Create a Meta Developer app and add META_APP_ID in Render Environment Variables."
+    },
+    {
+      name: "META_APP_SECRET",
+      group: "instagram",
+      configured: Boolean(env2.metaAppSecret),
+      valid: env2.metaAppSecret ? !/\s/.test(env2.metaAppSecret) : null,
+      status: env2.metaAppSecret ? /\s/.test(env2.metaAppSecret) ? "invalid" : "configured" : "missing",
+      message: env2.metaAppSecret ? env2.metaAppSecretLegacyFallback ? "Loaded via legacy INSTAGRAM_APP_SECRET fallback." : "Meta App Secret is configured on the server." : "Meta App Secret is not configured. Instagram OAuth remains disabled.",
+      actionNeeded: env2.metaAppSecret ? env2.metaAppSecretLegacyFallback ? "Optional: set META_APP_SECRET directly to replace legacy INSTAGRAM_APP_SECRET." : "No action needed." : "Add META_APP_SECRET from Meta Developer Console in Render Environment Variables."
+    },
+    {
+      name: "META_REDIRECT_URI",
+      group: "instagram",
+      configured: Boolean(env2.metaRedirectUri),
+      valid: metaRedirectValid,
+      status: env2.metaRedirectUri ? metaRedirectValid ? "configured" : "invalid" : "optional_unset",
+      message: env2.metaRedirectUri ? metaRedirectValid ? "Explicit Meta OAuth redirect URI matches APP_URL and callback path." : "Configured redirect URI does not match APP_URL origin or /auth/callback/instagram path." : "Not set explicitly. Server derives /auth/callback/instagram automatically from APP_URL.",
+      actionNeeded: env2.metaRedirectUri ? metaRedirectValid ? "Ensure this exact URI is registered in your Meta App Valid OAuth Redirect URIs." : "Set META_REDIRECT_URI to https://<your-domain>/auth/callback/instagram or unset it to derive from APP_URL." : "Register <APP_URL>/auth/callback/instagram in Meta Developer Console when enabling Instagram OAuth."
+    },
+    // Infrastructure
+    {
+      name: "APP_URL",
+      group: "infrastructure",
+      configured: Boolean(env2.appUrl),
+      valid: appUrlValid,
+      status: env2.appUrl ? appUrlValid ? "configured" : "invalid" : "missing",
+      message: env2.appUrl ? appUrlValid ? "Canonical application origin is configured and valid." : "Configured APP_URL failed HTTPS/URL format validation." : "APP_URL is not configured.",
+      actionNeeded: env2.appUrl ? appUrlValid ? "No action needed." : "Set APP_URL to your exact https:// origin with no trailing path." : "Set APP_URL to your exact production HTTPS origin in Render."
+    },
+    {
+      name: "ALLOWED_HOSTS",
+      group: "infrastructure",
+      configured: env2.allowedHosts.length > 0,
+      valid: hostsValid,
+      status: env2.allowedHosts.length > 0 ? hostsValid ? "configured" : "invalid" : env2.isProduction ? "missing" : "optional_unset",
+      message: env2.allowedHosts.length > 0 ? hostsValid ? "Explicit host allowlist is configured without wildcards." : "Host allowlist contains an invalid entry or wildcard." : "Host allowlist is not set.",
+      actionNeeded: env2.allowedHosts.length > 0 ? hostsValid ? "No action needed." : "Remove wildcards and protocols; use exact hostnames separated by commas." : "Set ALLOWED_HOSTS in Render to your exact production hostname."
+    },
+    {
+      name: "ALLOWED_ORIGINS",
+      group: "infrastructure",
+      configured: env2.allowedOrigins.length > 0,
+      valid: originsValid,
+      status: env2.allowedOrigins.length > 0 ? originsValid ? "configured" : "invalid" : env2.isProduction ? "missing" : "optional_unset",
+      message: env2.allowedOrigins.length > 0 ? originsValid ? "Explicit browser Origin allowlist is configured and valid." : "Origin allowlist contains an invalid entry or wildcard." : "Origin allowlist is not set.",
+      actionNeeded: env2.allowedOrigins.length > 0 ? originsValid ? "No action needed." : "Use exact https:// origins without wildcards or trailing paths." : "Set ALLOWED_ORIGINS in Render to your exact production https:// origin."
+    },
+    {
+      name: "TOKEN_ENCRYPTION_KEYS",
+      group: "infrastructure",
+      configured: Boolean(env2.tokenEncryptionKeysRaw || env2.tokenEncryptionKey),
+      valid: keyRingValid,
+      status: keyRingValid ? "configured" : env2.tokenEncryptionKeysRaw || env2.tokenEncryptionKey ? "invalid" : "missing",
+      message: keyRingValid ? env2.tokenEncryptionKeysRaw ? "Versioned AES-256-GCM encryption key ring is configured and valid." : "AES-256-GCM encryption is active via legacy TOKEN_ENCRYPTION_KEY." : env2.tokenEncryptionKeysRaw || env2.tokenEncryptionKey ? "Encryption key configuration failed validation." : "No persistent AES-256-GCM encryption key is configured.",
+      actionNeeded: keyRingValid ? env2.tokenEncryptionKeysRaw ? "No action needed." : "Optional: migrate to versioned TOKEN_ENCRYPTION_KEYS for zero-downtime key rotation." : "Configure a valid 32-byte hex or base64 key via TOKEN_ENCRYPTION_KEYS in Render."
+    },
+    {
+      name: "TOKEN_ENCRYPTION_ACTIVE_VERSION",
+      group: "infrastructure",
+      configured: Boolean(env2.tokenEncryptionActiveVersion),
+      valid: env2.tokenEncryptionActiveVersion ? keyRing.errors.length === 0 : null,
+      status: env2.tokenEncryptionActiveVersion ? keyRing.errors.length === 0 ? "configured" : "invalid" : "optional_unset",
+      message: env2.tokenEncryptionActiveVersion ? keyRing.errors.length === 0 ? "Active encryption key version matches a key in the ring." : "Active version label does not match any valid key entry." : "Not set explicitly; defaults to the first configured key entry.",
+      actionNeeded: env2.tokenEncryptionActiveVersion ? keyRing.errors.length === 0 ? "No action needed." : "Set TOKEN_ENCRYPTION_ACTIVE_VERSION to an existing version label inside TOKEN_ENCRYPTION_KEYS." : "Optional when using a single encryption key; set explicitly during rotation."
+    },
+    {
+      name: "SIGNING_SECRET_KEY",
+      group: "infrastructure",
+      configured: Boolean(env2.signingSecretKey),
+      valid: signingValid,
+      status: env2.signingSecretKey ? signingValid ? "configured" : "invalid" : "optional_unset",
+      message: env2.signingSecretKey ? signingValid ? "Dedicated 32-byte signing key is configured separately from encryption keys." : "Signing key must be a valid 32-byte key distinct from encryption keys." : "Not set separately; using HKDF-derived signing key separated from AES encryption.",
+      actionNeeded: env2.signingSecretKey ? signingValid ? "No action needed." : "Generate a distinct 32-byte hex/base64 key for SIGNING_SECRET_KEY." : "Optional recommended hardening: set a dedicated 32-byte SIGNING_SECRET_KEY in Render."
+    },
+    {
+      name: "MONGODB_URI",
+      group: "infrastructure",
+      configured: Boolean(env2.mongodbUri),
+      valid: mongoSchemeValid,
+      status: env2.mongodbUri ? mongoSchemeValid ? "configured" : "invalid" : "missing",
+      message: env2.mongodbUri ? mongoSchemeValid ? "MongoDB connection string is configured with a valid scheme." : "MONGODB_URI must start with mongodb:// or mongodb+srv://." : "MONGODB_URI is not configured.",
+      actionNeeded: env2.mongodbUri ? mongoSchemeValid ? "No action needed." : "Verify MONGODB_URI uses mongodb+srv:// or mongodb:// format in Render." : "Configure MONGODB_URI pointing to your MongoDB Atlas cluster in Render."
+    },
+    {
+      name: "REDIS_URL",
+      group: "infrastructure",
+      configured: Boolean(env2.redisUrl),
+      valid: redisSchemeValid,
+      status: env2.redisUrl ? redisSchemeValid ? "configured" : "invalid" : "optional_unset",
+      message: env2.redisUrl ? redisSchemeValid ? "Redis connection string is configured with a valid scheme." : "REDIS_URL must start with redis:// or rediss://." : "REDIS_URL is not configured; distributed rate limiting is inactive.",
+      actionNeeded: env2.redisUrl ? redisSchemeValid ? "No action needed." : "Verify REDIS_URL uses rediss:// (TLS) or redis:// format in Render." : "Add a TLS rediss:// REDIS_URL in Render for distributed rate limiting."
+    }
+  ];
+}
+function buildConfigDiagnostics(params) {
+  const env2 = params.env ?? getServerEnv();
+  const mongoStatus = params.mongoStatus ?? getMongoConnectionStatus();
+  const redisStatus = params.redisStatus ?? getRedisConnectionStatus();
+  const envAudit = buildEnvVarAudit(env2);
+  const prodCheck = validateProductionEnv(env2);
+  const encryptionReady = parseEncryptionKeyRing(
+    env2.tokenEncryptionKeysRaw,
+    env2.tokenEncryptionKey,
+    env2.tokenEncryptionActiveVersion
+  ).entries.length > 0 && parseEncryptionKeyRing(
+    env2.tokenEncryptionKeysRaw,
+    env2.tokenEncryptionKey,
+    env2.tokenEncryptionActiveVersion
+  ).errors.length === 0;
+  const ytConn = params.connectedAccounts.find((a) => a.platform === "youtube") || null;
+  const ytCredsOk = Boolean(env2.youtubeClientId && env2.youtubeClientSecret);
+  const ytRequiredScopeOk = ytConn ? ytConn.scopes.includes(ALLOWED_READONLY_SCOPES.youtube[0]) : false;
+  const ytAnalyticsScopeOk = ytConn ? ytConn.scopes.includes(ALLOWED_READONLY_SCOPES.youtube[1]) || Boolean(ytConn.analyticsPermissionGranted) : false;
+  const ytItems = [
+    {
+      id: "yt_oauth",
+      label: "OAuth connection status",
+      status: ytConn ? "connected" : ytCredsOk && encryptionReady && env2.appUrl ? "disconnected" : "missing",
+      summary: ytConn ? `Connected to ${ytConn.accountLabel}.` : ytCredsOk && encryptionReady && env2.appUrl ? "Google OAuth credentials are ready. No YouTube channel connected in this session." : "Missing Google OAuth credentials, APP_URL, or encryption key.",
+      actionNeeded: ytConn ? "No action needed." : ytCredsOk ? "Click Connect YouTube to authorize read-only access." : "Set YOUTUBE_CLIENT_ID and YOUTUBE_CLIENT_SECRET in Render."
+    },
+    {
+      id: "yt_data_api",
+      label: "YouTube Data API v3",
+      status: params.liveYouTubeCheck ? params.liveYouTubeCheck.dataApiStatus : ytConn && ytRequiredScopeOk ? "configured" : ytConn ? "error" : "disconnected",
+      summary: params.liveYouTubeCheck ? params.liveYouTubeCheck.dataApiSummary : ytConn && ytRequiredScopeOk ? "Required read-only channel scope granted. Run Verify live APIs to probe Google live." : ytConn ? "Missing youtube.readonly scope." : "Requires an active YouTube OAuth connection.",
+      actionNeeded: params.liveYouTubeCheck?.dataApiStatus === "error" ? "Ensure YouTube Data API v3 is enabled in Google Cloud Console and reconnect if expired." : ytConn ? "Open YouTube Analytics or click Verify live APIs to confirm live responses." : "Connect a YouTube channel first."
+    },
+    {
+      id: "yt_analytics_api",
+      label: "YouTube Analytics API",
+      status: params.liveYouTubeCheck ? params.liveYouTubeCheck.analyticsApiStatus : ytConn && ytAnalyticsScopeOk ? "configured" : ytConn ? "error" : "disconnected",
+      summary: params.liveYouTubeCheck ? params.liveYouTubeCheck.analyticsApiSummary : ytConn && ytAnalyticsScopeOk ? "Read-only yt-analytics.readonly scope granted. Run Verify live APIs to probe daily reports." : ytConn ? "Analytics permission (yt-analytics.readonly) was not granted during OAuth." : "Requires an active YouTube OAuth connection.",
+      actionNeeded: ytConn && !ytAnalyticsScopeOk ? "Reconnect YouTube and approve the YouTube Analytics read-only permission." : params.liveYouTubeCheck?.analyticsApiStatus === "error" ? "Enable YouTube Analytics API in Google Cloud Console and verify test user access." : "No action needed."
+    },
+    {
+      id: "yt_scopes",
+      label: "Required read-only scopes",
+      status: ytConn ? ytRequiredScopeOk && ytAnalyticsScopeOk ? "configured" : "error" : "disconnected",
+      summary: ytConn ? ytRequiredScopeOk && ytAnalyticsScopeOk ? "Both youtube.readonly and yt-analytics.readonly are granted." : ytRequiredScopeOk ? "Only youtube.readonly is granted; yt-analytics.readonly is missing." : "Required YouTube read-only scopes are missing." : "Scopes are verified once a YouTube channel connects.",
+      actionNeeded: ytConn && (!ytRequiredScopeOk || !ytAnalyticsScopeOk) ? "Reconnect YouTube and accept both read-only permissions." : "No action needed."
+    },
+    {
+      id: "yt_sync",
+      label: "Last successful sync",
+      status: ytConn?.lastSyncedAt ? "configured" : ytConn ? "disconnected" : "missing",
+      summary: ytConn?.lastSyncedAt ? `Last retrieved at ${ytConn.lastSyncedAt.toISOString()}.` : ytConn ? "No completed analytics sync recorded yet for this connection." : "Connect a YouTube channel to record sync timestamps.",
+      actionNeeded: ytConn?.lastSyncedAt ? "No action needed." : "Open YouTube Analytics to trigger a live fetch."
+    }
+  ];
+  const igConn = params.connectedAccounts.find((a) => a.platform === "instagram") || null;
+  const igCredsOk = Boolean(env2.metaAppId && env2.metaAppSecret);
+  const igBasicScopeOk = igConn ? igConn.scopes.includes("instagram_basic") : false;
+  const igInsightsScopeOk = igConn ? igConn.scopes.includes("instagram_manage_insights") || Boolean(igConn.analyticsPermissionGranted) : false;
+  const igItems = [
+    {
+      id: "ig_oauth_config",
+      label: "OAuth configuration status",
+      status: igCredsOk && encryptionReady && env2.appUrl ? "configured" : "missing",
+      summary: igCredsOk && encryptionReady && env2.appUrl ? "Meta OAuth credentials, APP_URL, and encryption are configured." : "Instagram OAuth is not configured on this server yet.",
+      actionNeeded: igCredsOk && encryptionReady && env2.appUrl ? "Register <APP_URL>/auth/callback/instagram in Meta Developer Console." : "Set META_APP_ID and META_APP_SECRET (plus APP_URL and encryption keys) in Render."
+    },
+    {
+      id: "ig_app_id",
+      label: "Meta App ID configuration",
+      status: env2.metaAppId ? "configured" : "missing",
+      summary: env2.metaAppId ? env2.metaAppIdLegacyFallback ? "Configured via legacy INSTAGRAM_APP_ID." : "META_APP_ID is configured." : "META_APP_ID is missing.",
+      actionNeeded: env2.metaAppId ? "No action needed." : "Add META_APP_ID in Render Environment Variables."
+    },
+    {
+      id: "ig_app_secret",
+      label: "Meta App Secret configuration",
+      status: env2.metaAppSecret ? "configured" : "missing",
+      summary: env2.metaAppSecret ? env2.metaAppSecretLegacyFallback ? "Configured via legacy INSTAGRAM_APP_SECRET." : "META_APP_SECRET is configured." : "META_APP_SECRET is missing.",
+      actionNeeded: env2.metaAppSecret ? "No action needed." : "Add META_APP_SECRET in Render Environment Variables."
+    },
+    {
+      id: "ig_permissions",
+      label: "API permission status",
+      status: igConn ? igBasicScopeOk && igInsightsScopeOk ? "configured" : "error" : igCredsOk ? "disconnected" : "missing",
+      summary: igConn ? igBasicScopeOk && igInsightsScopeOk ? "Read-only instagram_basic and instagram_manage_insights scopes granted." : "Basic access present; instagram_manage_insights is missing or pending Meta App Review." : "Requires Meta credentials and an authorized Instagram Professional account.",
+      actionNeeded: igConn && !igInsightsScopeOk ? "Request/approve instagram_manage_insights in Meta Developer Console and reconnect." : igCredsOk ? "Connect an eligible Instagram Creator or Business account linked to a Facebook Page." : "Configure Meta App credentials first."
+    },
+    {
+      id: "ig_connection",
+      label: "Account connection status",
+      status: igConn ? "connected" : "disconnected",
+      summary: igConn ? `Connected to ${igConn.accountLabel}.` : "No Instagram Professional account is connected in this session.",
+      actionNeeded: igConn ? "No action needed." : igCredsOk ? "Click Connect Instagram to authorize." : "Configure Meta credentials in Render first."
+    },
+    {
+      id: "ig_sync",
+      label: "Last successful sync",
+      status: igConn?.lastSyncedAt ? "configured" : "disconnected",
+      summary: igConn?.lastSyncedAt ? `Last retrieved at ${igConn.lastSyncedAt.toISOString()}.` : "No completed Instagram insights sync recorded yet.",
+      actionNeeded: igConn ? "Open Instagram Analytics to fetch live insights." : "Connect an Instagram Professional account first."
+    }
+  ];
+  const infraItems = [
+    {
+      id: "infra_mongo",
+      label: "MongoDB connection status",
+      status: mongoStatus === "connected" ? "connected" : env2.mongodbUri ? "error" : "missing",
+      summary: mongoStatus === "connected" ? "Mongoose connection is active and ready." : env2.mongodbUri ? `MONGODB_URI is set, but database status is "${mongoStatus}".` : "MONGODB_URI is not configured.",
+      actionNeeded: mongoStatus === "connected" ? "No action needed." : "Verify MongoDB Atlas credentials, TLS settings, and Render IP allowlist."
+    },
+    {
+      id: "infra_redis",
+      label: "Redis connection status",
+      status: redisStatus === "connected" ? "connected" : redisStatus === "not_configured" ? "missing" : "error",
+      summary: redisStatus === "connected" ? "Redis client is connected for distributed rate limiting." : redisStatus === "not_configured" ? "REDIS_URL is not configured; distributed rate limiting is inactive." : `REDIS_URL is set, but client status is "${redisStatus}".`,
+      actionNeeded: redisStatus === "connected" ? "No action needed." : "Verify your TLS rediss:// REDIS_URL and firewall settings in Render."
+    },
+    {
+      id: "infra_encryption",
+      label: "Encryption configuration status",
+      status: encryptionReady ? "configured" : "missing",
+      summary: encryptionReady ? "Persistent AES-256-GCM key ring is valid and active for token encryption." : "Persistent AES-256-GCM key ring is missing or invalid.",
+      actionNeeded: encryptionReady ? "No action needed." : "Set a valid 32-byte key in TOKEN_ENCRYPTION_KEYS in Render."
+    },
+    {
+      id: "infra_env",
+      label: "Server environment status",
+      status: !env2.isProduction ? "configured" : prodCheck.valid ? "configured" : "error",
+      summary: !env2.isProduction ? "Running in non-production development mode." : prodCheck.valid ? "All required production environment validations passed." : "One or more production environment checks reported issues.",
+      actionNeeded: !env2.isProduction || prodCheck.valid ? "No action needed." : "Review the flagged variables in the audit table below and update Render."
+    }
+  ];
+  const ytOverall = ytConn ? ytRequiredScopeOk && ytAnalyticsScopeOk && params.liveYouTubeCheck?.dataApiStatus !== "error" && params.liveYouTubeCheck?.analyticsApiStatus !== "error" ? "connected" : "error" : ytCredsOk && encryptionReady && env2.appUrl ? "disconnected" : "missing";
+  const igOverall = igConn ? igBasicScopeOk && igInsightsScopeOk ? "connected" : "error" : igCredsOk && encryptionReady && env2.appUrl ? "disconnected" : "missing";
+  const infraOverall = mongoStatus === "connected" && encryptionReady && (!env2.isProduction || prodCheck.valid) ? redisStatus === "connected" ? "connected" : "configured" : "error";
+  return {
+    ok: true,
+    generatedAt: (/* @__PURE__ */ new Date()).toISOString(),
+    youtube: {
+      overallStatus: ytOverall,
+      connected: Boolean(ytConn),
+      channelLabel: ytConn?.accountLabel || null,
+      lastSyncedAt: ytConn?.lastSyncedAt ? ytConn.lastSyncedAt.toISOString() : null,
+      items: ytItems
+    },
+    instagram: {
+      overallStatus: igOverall,
+      connected: Boolean(igConn),
+      accountLabel: igConn?.accountLabel || null,
+      lastSyncedAt: igConn?.lastSyncedAt ? igConn.lastSyncedAt.toISOString() : null,
+      items: igItems
+    },
+    infrastructure: {
+      overallStatus: infraOverall,
+      items: infraItems
+    },
+    envVariables: envAudit
+  };
+}
+
 // src/server/routes/privateApi.ts
 var privateApiRouter = Router();
 var privateApiLimiter = createRateLimiter({
@@ -2975,7 +4147,7 @@ var privateDestructiveLimiter = createRateLimiter({
   max: 10,
   failClosed: true
 });
-var platformParamSchema = z3.enum(["youtube", "instagram"]);
+var platformParamSchema = z5.enum(["youtube", "instagram"]);
 var PLATFORM_OAUTH_SPECS = {
   youtube: {
     providerName: "Google OAuth for YouTube",
@@ -2997,8 +4169,8 @@ var PLATFORM_OAUTH_SPECS = {
   },
   instagram: {
     providerName: "Meta OAuth for Instagram Professional Accounts",
-    accountRequirement: "Eligible Instagram Creator or Business account linked to a Meta app.",
-    authorizationEndpoint: "https://www.facebook.com/v20.0/dialog/oauth",
+    accountRequirement: "Eligible Instagram Creator or Business account linked to a Facebook Page.",
+    authorizationEndpoint: "https://www.facebook.com/v21.0/dialog/oauth",
     callbackPath: OAUTH_CALLBACK_PATHS.instagram,
     scopes: [
       {
@@ -3009,6 +4181,11 @@ var PLATFORM_OAUTH_SPECS = {
       {
         scope: ALLOWED_READONLY_SCOPES.instagram[1],
         label: "Read reach, saves, shares, and account insights where permitted (read-only).",
+        readOnly: true
+      },
+      {
+        scope: ALLOWED_READONLY_SCOPES.instagram[2],
+        label: "Discover the Facebook Page linked to your Instagram Professional account (read-only).",
         readOnly: true
       }
     ]
@@ -3031,7 +4208,7 @@ async function requireAuthorizedPlatformAccount(req, res, next) {
     return;
   }
   const requestedAccountId = typeof req.params.accountId === "string" ? req.params.accountId.trim() : void 0;
-  if (requestedAccountId && !mongoose4.Types.ObjectId.isValid(requestedAccountId)) {
+  if (requestedAccountId && !mongoose5.Types.ObjectId.isValid(requestedAccountId)) {
     res.status(400).json({ ok: false, error: "Invalid connected account identifier." });
     return;
   }
@@ -3091,7 +4268,7 @@ function requireOwnedPlatformAccount(fixedPlatform) {
       return;
     }
     const requestedAccountId = typeof req.params.accountId === "string" ? req.params.accountId.trim() : void 0;
-    if (requestedAccountId && !mongoose4.Types.ObjectId.isValid(requestedAccountId)) {
+    if (requestedAccountId && !mongoose5.Types.ObjectId.isValid(requestedAccountId)) {
       res.status(400).json({ ok: false, error: "Invalid connected account identifier." });
       return;
     }
@@ -3181,6 +4358,36 @@ function handleYouTubeEndpointError(res, err, pathLabel) {
     error: "Unable to retrieve YouTube analytics right now."
   });
 }
+function handleInstagramEndpointError(res, err, pathLabel) {
+  if (err instanceof InstagramOAuthError) {
+    const status = err.code === "token_revoked" || err.code === "account_not_found" ? 401 : err.code === "not_configured" ? 501 : 502;
+    res.status(status).json({
+      ok: false,
+      accessMode: "connected",
+      errorCode: err.code,
+      error: err.message
+    });
+    return;
+  }
+  if (err instanceof InstagramApiError) {
+    res.status(err.httpStatus).json({
+      ok: false,
+      accessMode: "connected",
+      errorCode: err.code,
+      error: err.message
+    });
+    return;
+  }
+  logSecurityEvent("error", "api_error", {
+    path: pathLabel,
+    errorName: err instanceof Error ? err.name : "UnknownError"
+  });
+  res.status(500).json({
+    ok: false,
+    accessMode: "connected",
+    error: "Unable to retrieve Instagram analytics right now."
+  });
+}
 privateApiRouter.all("/oauth/status", allowMethods(["GET"]), privateApiLimiter, async (req, res) => {
   res.setHeader("Cache-Control", "no-store");
   const env2 = getServerEnv();
@@ -3198,7 +4405,7 @@ privateApiRouter.all("/oauth/status", allowMethods(["GET"]), privateApiLimiter, 
       if (verification.ok) {
         authenticated = true;
         const docs = await ConnectedAccountModel.find({
-          _id: mongoose4.trusted({ $in: verification.session.connectedAccountIds }),
+          _id: mongoose5.trusted({ $in: verification.session.connectedAccountIds }),
           sessionOwnerId: verification.session.sessionOwnerId,
           status: "active"
         }).select({
@@ -3228,7 +4435,7 @@ privateApiRouter.all("/oauth/status", allowMethods(["GET"]), privateApiLimiter, 
     });
   }
   const youtubeConfigured = Boolean(env2.youtubeClientId && env2.youtubeClientSecret);
-  const instagramConfigured = Boolean(env2.instagramAppId && env2.instagramAppSecret);
+  const instagramConfigured = Boolean(env2.metaAppId && env2.metaAppSecret);
   const appUrlConfigured = Boolean(env2.appUrl);
   res.json({
     ok: true,
@@ -3245,7 +4452,7 @@ privateApiRouter.all("/oauth/status", allowMethods(["GET"]), privateApiLimiter, 
       },
       instagram: {
         ...PLATFORM_OAUTH_SPECS.instagram,
-        configured: instagramConfigured && encryptionConfigured,
+        configured: instagramConfigured && encryptionConfigured && appUrlConfigured,
         credentialsPresent: instagramConfigured,
         connected: activeConnections.some((c) => c.platform === "instagram"),
         activeConnection: activeConnections.find((c) => c.platform === "instagram") || null
@@ -3253,6 +4460,102 @@ privateApiRouter.all("/oauth/status", allowMethods(["GET"]), privateApiLimiter, 
     }
   });
 });
+privateApiRouter.all(
+  "/config/status",
+  allowMethods(["GET"]),
+  privateApiLimiter,
+  requirePrivateSession,
+  async (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    const session = req.privateSession;
+    const shouldVerifyLive = req.query.verify === "true";
+    try {
+      const docs = await ConnectedAccountModel.find({
+        _id: mongoose5.trusted({ $in: session.connectedAccountIds }),
+        sessionOwnerId: session.sessionOwnerId,
+        status: "active"
+      }).select({
+        platform: 1,
+        accountLabel: 1,
+        scopes: 1,
+        status: 1,
+        analyticsPermissionGranted: 1,
+        lastRefreshedAt: 1,
+        lastSyncedAt: 1
+      }).lean();
+      let liveYouTubeCheck = null;
+      if (shouldVerifyLive) {
+        const ytDoc = docs.find((d) => d.platform === "youtube");
+        if (ytDoc) {
+          try {
+            const tokenRes = await getValidYouTubeAccessToken({
+              accountId: String(ytDoc._id),
+              sessionOwnerId: session.sessionOwnerId
+            });
+            let dataApiStatus = "connected";
+            let dataApiSummary = "Live probe succeeded.";
+            try {
+              const ch = await fetchAuthenticatedYouTubeChannel(tokenRes.accessToken);
+              dataApiSummary = `Live Data API v3 check succeeded for ${ch.title}.`;
+            } catch (err) {
+              dataApiStatus = "error";
+              dataApiSummary = err instanceof YouTubeApiError ? err.message : "YouTube Data API v3 probe failed.";
+            }
+            let analyticsApiStatus = "error";
+            let analyticsApiSummary = "YouTube Analytics permission (yt-analytics.readonly) was not granted.";
+            if (tokenRes.analyticsPermissionGranted) {
+              try {
+                const probeRange = buildUtcDateRange(7);
+                const rep = await fetchYouTubeChannelAnalytics(tokenRes.accessToken, probeRange);
+                analyticsApiStatus = "connected";
+                analyticsApiSummary = rep.returnedDays > 0 ? `Live Analytics API check succeeded (${rep.returnedDays} daily rows in last 7 days).` : "Live Analytics API check succeeded, but Google returned 0 finalized rows for the last 7 days.";
+              } catch (err) {
+                analyticsApiStatus = "error";
+                analyticsApiSummary = err instanceof YouTubeApiError ? err.message : "YouTube Analytics API probe failed.";
+              }
+            }
+            liveYouTubeCheck = {
+              dataApiStatus,
+              dataApiSummary,
+              analyticsApiStatus,
+              analyticsApiSummary
+            };
+          } catch (err) {
+            const msg = err instanceof YouTubeOAuthError ? err.message : "Unable to refresh or read stored YouTube token.";
+            liveYouTubeCheck = {
+              dataApiStatus: "error",
+              dataApiSummary: msg,
+              analyticsApiStatus: "error",
+              analyticsApiSummary: msg
+            };
+          }
+        }
+      }
+      const payload = buildConfigDiagnostics({
+        connectedAccounts: docs.map((d) => ({
+          platform: d.platform,
+          accountLabel: d.accountLabel,
+          scopes: d.scopes || [],
+          status: d.status,
+          analyticsPermissionGranted: Boolean(d.analyticsPermissionGranted),
+          lastRefreshedAt: d.lastRefreshedAt || null,
+          lastSyncedAt: d.lastSyncedAt || null
+        })),
+        liveYouTubeCheck
+      });
+      res.json(payload);
+    } catch (err) {
+      logSecurityEvent("error", "api_error", {
+        path: "/api/private/config/status",
+        errorName: err instanceof Error ? err.name : "UnknownError"
+      });
+      res.status(500).json({
+        ok: false,
+        error: "Unable to retrieve configuration diagnostics right now."
+      });
+    }
+  }
+);
 privateApiRouter.all("/oauth/:platform/authorize", allowMethods(["POST"]), privateAuthLimiter, async (req, res) => {
   res.setHeader("Cache-Control", "no-store");
   const platformCheck = platformParamSchema.safeParse(req.params.platform);
@@ -3263,7 +4566,7 @@ privateApiRouter.all("/oauth/:platform/authorize", allowMethods(["POST"]), priva
   const platform = platformCheck.data;
   const spec = PLATFORM_OAUTH_SPECS[platform];
   const env2 = getServerEnv();
-  const credentialsPresent = platform === "youtube" ? Boolean(env2.youtubeClientId && env2.youtubeClientSecret) : Boolean(env2.instagramAppId && env2.instagramAppSecret);
+  const credentialsPresent = platform === "youtube" ? Boolean(env2.youtubeClientId && env2.youtubeClientSecret) : Boolean(env2.metaAppId && env2.metaAppSecret);
   const encryptionReady = isPersistentTokenEncryptionConfigured();
   const appUrlReady = Boolean(env2.appUrl);
   logSecurityEvent("info", "oauth_connect_requested", {
@@ -3281,23 +4584,12 @@ privateApiRouter.all("/oauth/:platform/authorize", allowMethods(["POST"]), priva
     });
     return;
   }
-  if (platform === "instagram") {
-    res.status(501).json({
-      ok: false,
-      configured: true,
-      platform,
-      error: "Optional Instagram OAuth callback exchange is not yet activated on this deployment. No authorization session was started.",
-      callbackPath: spec.callbackPath,
-      scopes: spec.scopes
-    });
-    return;
-  }
   if (!appUrlReady) {
     res.status(501).json({
       ok: false,
       configured: false,
       platform,
-      error: "APP_URL must be configured on the server before starting Google OAuth.",
+      error: "APP_URL must be configured on the server before starting OAuth.",
       callbackPath: spec.callbackPath,
       scopes: spec.scopes
     });
@@ -3316,7 +4608,6 @@ privateApiRouter.all("/oauth/:platform/authorize", allowMethods(["POST"]), priva
       });
       return;
     }
-    const redirectUri = resolveYouTubeRedirectUri();
     let sessionOwnerId = generateSessionOwnerId();
     let existingSessionTokenHash;
     const rawExistingToken = readPrivateSessionTokenFromCookies(req);
@@ -3327,9 +4618,14 @@ privateApiRouter.all("/oauth/:platform/authorize", allowMethods(["POST"]), priva
         existingSessionTokenHash = existing.session.tokenHash;
       }
     }
-    const auth = await createYouTubeAuthorizationRequest({
+    const auth = platform === "youtube" ? await createYouTubeAuthorizationRequest({
       clientId: env2.youtubeClientId,
-      redirectUri,
+      redirectUri: resolveYouTubeRedirectUri(),
+      sessionOwnerId,
+      existingSessionTokenHash
+    }) : await createInstagramAuthorizationRequest({
+      appId: env2.metaAppId,
+      redirectUri: resolveInstagramRedirectUri(),
       sessionOwnerId,
       existingSessionTokenHash
     });
@@ -3343,13 +4639,17 @@ privateApiRouter.all("/oauth/:platform/authorize", allowMethods(["POST"]), priva
     );
     res.json({
       ok: true,
-      platform: "youtube",
+      platform,
       authorizationUrl: auth.authorizationUrl,
       redirectUri: auth.redirectUri,
       scopes: spec.scopes,
       expiresAt: auth.expiresAt.toISOString()
     });
   } catch (err) {
+    if (platform === "instagram") {
+      handleInstagramEndpointError(res, err, "/api/private/oauth/instagram/authorize");
+      return;
+    }
     handleYouTubeEndpointError(res, err, "/api/private/oauth/youtube/authorize");
   }
 });
@@ -3369,9 +4669,30 @@ privateApiRouter.all(
     const session = req.privateSession;
     try {
       let providerRevoked = false;
+      if (platform === "instagram") {
+        const ownedIgDocs = await ConnectedAccountModel.find({
+          _id: mongoose5.trusted({ $in: session.connectedAccountIds }),
+          sessionOwnerId: session.sessionOwnerId,
+          platform: "instagram",
+          status: "active"
+        }).select("+accessTokenEncrypted sessionOwnerId").lean();
+        const revokeTasks = ownedIgDocs.map(async (doc) => {
+          if (!doc.accessTokenEncrypted) return false;
+          try {
+            const token = decryptSecret(doc.accessTokenEncrypted, instagramTokenAad(doc.sessionOwnerId));
+            return await revokeMetaPermissions(token);
+          } catch {
+            return false;
+          }
+        });
+        const settled = await Promise.allSettled(revokeTasks);
+        providerRevoked = settled.some(
+          (entry) => entry.status === "fulfilled" && entry.value === true
+        );
+      }
       if (platform === "youtube") {
         const ownedDocs = await ConnectedAccountModel.find({
-          _id: mongoose4.trusted({ $in: session.connectedAccountIds }),
+          _id: mongoose5.trusted({ $in: session.connectedAccountIds }),
           sessionOwnerId: session.sessionOwnerId,
           platform: "youtube",
           status: "active"
@@ -3407,7 +4728,7 @@ privateApiRouter.all(
       }
       const result = await ConnectedAccountModel.updateMany(
         {
-          _id: mongoose4.trusted({ $in: session.connectedAccountIds }),
+          _id: mongoose5.trusted({ $in: session.connectedAccountIds }),
           sessionOwnerId: session.sessionOwnerId,
           platform,
           status: "active"
@@ -3418,7 +4739,7 @@ privateApiRouter.all(
         }
       );
       const remainingActive = await ConnectedAccountModel.countDocuments({
-        _id: mongoose4.trusted({ $in: session.connectedAccountIds }),
+        _id: mongoose5.trusted({ $in: session.connectedAccountIds }),
         sessionOwnerId: session.sessionOwnerId,
         status: "active"
       });
@@ -3504,12 +4825,13 @@ privateApiRouter.all(
         sessionOwnerId: account.sessionOwnerId
       });
       const channel = await fetchAuthenticatedYouTubeChannel(tokenResult.accessToken);
+      const fetchedAt = /* @__PURE__ */ new Date();
       await ConnectedAccountModel.updateOne(
         { _id: account.id, sessionOwnerId: account.sessionOwnerId, platform: "youtube" },
         {
           $set: {
             accountLabel: channel.title.slice(0, 160),
-            lastSyncedAt: /* @__PURE__ */ new Date()
+            lastSyncedAt: fetchedAt
           }
         }
       ).catch(() => void 0);
@@ -3519,6 +4841,7 @@ privateApiRouter.all(
         platform: "youtube",
         accountId: account.id,
         analyticsPermissionGranted: tokenResult.analyticsPermissionGranted,
+        lastSyncedAt: fetchedAt.toISOString(),
         channel
       });
     } catch (err) {
@@ -3576,6 +4899,117 @@ privateApiRouter.all(
   }
 );
 privateApiRouter.all(
+  "/analytics/instagram/account",
+  allowMethods(["GET"]),
+  privateApiLimiter,
+  requirePrivateSession,
+  requireOwnedPlatformAccount("instagram"),
+  async (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    const account = req.authorizedAccount;
+    try {
+      const tokenResult = await getValidInstagramAccessToken({
+        accountId: account.id,
+        sessionOwnerId: account.sessionOwnerId
+      });
+      const igAccount = await fetchConnectedInstagramAccount(tokenResult.accessToken);
+      const fetchedAt = /* @__PURE__ */ new Date();
+      await ConnectedAccountModel.updateOne(
+        { _id: account.id, sessionOwnerId: account.sessionOwnerId, platform: "instagram" },
+        { $set: { accountLabel: `@${igAccount.username}`.slice(0, 160), lastSyncedAt: fetchedAt } }
+      ).catch(() => void 0);
+      res.json({
+        ok: true,
+        accessMode: "connected",
+        platform: "instagram",
+        accountId: account.id,
+        insightsPermissionGranted: tokenResult.insightsPermissionGranted,
+        lastSyncedAt: fetchedAt.toISOString(),
+        account: igAccount
+      });
+    } catch (err) {
+      handleInstagramEndpointError(res, err, "/api/private/analytics/instagram/account");
+    }
+  }
+);
+privateApiRouter.all(
+  "/analytics/instagram/daily",
+  allowMethods(["GET"]),
+  privateApiLimiter,
+  requirePrivateSession,
+  requireOwnedPlatformAccount("instagram"),
+  async (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    const account = req.authorizedAccount;
+    try {
+      const tokenResult = await getValidInstagramAccessToken({
+        accountId: account.id,
+        sessionOwnerId: account.sessionOwnerId
+      });
+      if (!tokenResult.insightsPermissionGranted) {
+        res.status(403).json({
+          ok: false,
+          accessMode: "connected",
+          errorCode: "missing_permission",
+          error: "Instagram insights permission (instagram_manage_insights) was not granted or is pending Meta App Review."
+        });
+        return;
+      }
+      const report = await fetchInstagramDailyInsights(
+        tokenResult.accessToken,
+        tokenResult.externalAccountId,
+        { startDate: req.query.startDate, endDate: req.query.endDate }
+      );
+      await ConnectedAccountModel.updateOne(
+        { _id: account.id, sessionOwnerId: account.sessionOwnerId, platform: "instagram" },
+        { $set: { lastSyncedAt: /* @__PURE__ */ new Date() } }
+      ).catch(() => void 0);
+      res.json({
+        ok: true,
+        accessMode: "connected",
+        platform: "instagram",
+        accountId: account.id,
+        ...report
+      });
+    } catch (err) {
+      handleInstagramEndpointError(res, err, "/api/private/analytics/instagram/daily");
+    }
+  }
+);
+privateApiRouter.all(
+  "/analytics/instagram/media",
+  allowMethods(["GET"]),
+  privateApiLimiter,
+  requirePrivateSession,
+  requireOwnedPlatformAccount("instagram"),
+  async (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    const account = req.authorizedAccount;
+    try {
+      const tokenResult = await getValidInstagramAccessToken({
+        accountId: account.id,
+        sessionOwnerId: account.sessionOwnerId
+      });
+      const rawLimit = Number(req.query.limit ?? 10);
+      const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(25, Math.trunc(rawLimit))) : 10;
+      const result = await fetchInstagramMediaWithInsights(
+        tokenResult.accessToken,
+        tokenResult.externalAccountId,
+        limit
+      );
+      res.json({
+        ok: true,
+        accessMode: "connected",
+        platform: "instagram",
+        accountId: account.id,
+        ...result
+      });
+    } catch (err) {
+      handleInstagramEndpointError(res, err, "/api/private/analytics/instagram/media");
+    }
+  }
+);
+privateApiRouter.all(
   "/analytics/:platform",
   allowMethods(["GET"]),
   privateApiLimiter,
@@ -3616,14 +5050,29 @@ privateApiRouter.all(
       }
       return;
     }
-    res.json({
-      ok: true,
-      accessMode: "connected",
-      platform: account.platform,
-      accountLabel: account.accountLabel,
-      metricsAvailable: false,
-      note: "Private session verified, but live Instagram insights syncing is not yet activated."
-    });
+    try {
+      const tokenResult = await getValidInstagramAccessToken({
+        accountId: account.id,
+        sessionOwnerId: account.sessionOwnerId
+      });
+      const igAccount = await fetchConnectedInstagramAccount(tokenResult.accessToken);
+      await ConnectedAccountModel.updateOne(
+        { _id: account.id, sessionOwnerId: account.sessionOwnerId, platform: "instagram" },
+        { $set: { accountLabel: `@${igAccount.username}`.slice(0, 160), lastSyncedAt: /* @__PURE__ */ new Date() } }
+      ).catch(() => void 0);
+      res.json({
+        ok: true,
+        accessMode: "connected",
+        platform: "instagram",
+        accountId: account.id,
+        accountLabel: `@${igAccount.username}`,
+        insightsPermissionGranted: tokenResult.insightsPermissionGranted,
+        metricsAvailable: true,
+        account: igAccount
+      });
+    } catch (err) {
+      handleInstagramEndpointError(res, err, "/api/private/analytics/instagram");
+    }
   }
 );
 privateApiRouter.all(
@@ -3667,22 +5116,36 @@ privateApiRouter.all(
       }
       return;
     }
-    res.json({
-      ok: true,
-      accessMode: "connected",
-      platform: account.platform,
-      accountId: account.id,
-      accountLabel: account.accountLabel,
-      metricsAvailable: false,
-      note: "Private session and account ownership verified, but live Instagram insights syncing is not yet activated."
-    });
+    try {
+      const tokenResult = await getValidInstagramAccessToken({
+        accountId: account.id,
+        sessionOwnerId: account.sessionOwnerId
+      });
+      const igAccount = await fetchConnectedInstagramAccount(tokenResult.accessToken);
+      await ConnectedAccountModel.updateOne(
+        { _id: account.id, sessionOwnerId: account.sessionOwnerId, platform: "instagram" },
+        { $set: { accountLabel: `@${igAccount.username}`.slice(0, 160), lastSyncedAt: /* @__PURE__ */ new Date() } }
+      ).catch(() => void 0);
+      res.json({
+        ok: true,
+        accessMode: "connected",
+        platform: "instagram",
+        accountId: account.id,
+        accountLabel: `@${igAccount.username}`,
+        insightsPermissionGranted: tokenResult.insightsPermissionGranted,
+        metricsAvailable: true,
+        account: igAccount
+      });
+    } catch (err) {
+      handleInstagramEndpointError(res, err, "/api/private/analytics/instagram/accounts");
+    }
   }
 );
 
 // src/server/routes/publicApi.ts
 import { Router as Router2 } from "express";
-import mongoose6 from "mongoose";
-import { z as z4 } from "zod";
+import mongoose7 from "mongoose";
+import { z as z6 } from "zod";
 
 // src/shared/channelInput.ts
 var YOUTUBE_HOSTS = /* @__PURE__ */ new Set([
@@ -3879,9 +5342,9 @@ function isValidTrackingIdFormat(value) {
 }
 
 // src/server/db/transactions.ts
-import mongoose5 from "mongoose";
+import mongoose6 from "mongoose";
 var defaultMongooseDeps = {
-  startSession: async () => mongoose5.startSession(),
+  startSession: async () => mongoose6.startSession(),
   async deleteChannel(channelId, ownerHash, session) {
     const removed = await TrackedChannelModel.findOneAndDelete(
       { _id: channelId, trackingOwnerHash: ownerHash },
@@ -3978,9 +5441,9 @@ var sessionCreateLimiter = createRateLimiter({
   max: 10,
   failClosed: true
 });
-var trackChannelSchema = z4.strictObject({
-  platform: z4.enum(["youtube", "instagram"]),
-  input: z4.string().trim().min(1, "Enter a channel URL, handle, or username.").max(240)
+var trackChannelSchema = z6.strictObject({
+  platform: z6.enum(["youtube", "instagram"]),
+  input: z6.string().trim().min(1, "Enter a channel URL, handle, or username.").max(240)
 });
 function readTrackingIdFromHeader(req) {
   const headerVal = req.headers["x-tracking-id"];
@@ -4263,7 +5726,7 @@ publicApiRouter.all("/channels/:channelId", allowMethods(["DELETE"]), destructiv
       res.json({ ok: true, removedFrom: "browser_only", channelId });
       return;
     }
-    if (!mongoose6.Types.ObjectId.isValid(channelId)) {
+    if (!mongoose7.Types.ObjectId.isValid(channelId)) {
       res.status(400).json({ ok: false, error: "Invalid channel identifier format." });
       return;
     }
@@ -4309,12 +5772,12 @@ var contactLimiter = createRateLimiter({
 apiRouter.use(globalApiLimiter);
 apiRouter.use(rejectUnsafeKeys);
 apiRouter.use(verifyRequestOrigin);
-var contactSchema = z5.strictObject({
-  name: z5.string().trim().min(2, "Please enter your name.").max(100),
-  email: z5.string().trim().email("Please enter a valid email address.").max(160),
-  company: z5.string().trim().max(120).optional().default(""),
-  topic: z5.enum(["early_access", "studio_plan", "technical", "general"]).default("general"),
-  message: z5.string().trim().min(10, "Message must be at least 10 characters.").max(2e3)
+var contactSchema = z7.strictObject({
+  name: z7.string().trim().min(2, "Please enter your name.").max(100),
+  email: z7.string().trim().email("Please enter a valid email address.").max(160),
+  company: z7.string().trim().max(120).optional().default(""),
+  topic: z7.enum(["early_access", "studio_plan", "technical", "general"]).default("general"),
+  message: z7.string().trim().min(10, "Message must be at least 10 characters.").max(2e3)
 });
 var previewInquiries = [];
 apiRouter.use("/public", publicApiRouter);
@@ -4423,7 +5886,7 @@ function sendCallbackHtml(res, status, params) {
   res.status(status).send(
     renderOAuthCallbackHtml({
       success: params.success,
-      platform: "youtube",
+      platform: params.platform || "youtube",
       nonce,
       errorCode: params.errorCode,
       message: params.message
@@ -4690,9 +6153,255 @@ oauthCallbackRouter.all(
         logIpKey
       );
       sendCallbackHtml(res, 500, {
+        platform: "youtube",
         success: false,
         errorCode: "auth_failed",
         message: "Unable to complete YouTube authorization right now. Please try again."
+      });
+    }
+  }
+);
+oauthCallbackRouter.all(
+  [OAUTH_CALLBACK_PATHS.instagram, `${OAUTH_CALLBACK_PATHS.instagram}/`],
+  allowMethods(["GET"]),
+  oauthCallbackLimiter,
+  async (req, res) => {
+    clearNonceCookie(res, req);
+    const env2 = getServerEnv();
+    const logIpKey = clientLogKey(req);
+    const providerError = typeof req.query.error === "string" ? req.query.error.trim() : "";
+    if (providerError) {
+      const denied = providerError === "access_denied";
+      await AuditLogModel.create({
+        action: "oauth_state_invalid",
+        platform: "instagram",
+        outcome: "denied",
+        metadata: { reason: denied ? "access_denied" : "provider_error" }
+      }).catch(() => void 0);
+      logSecurityEvent(
+        "info",
+        "oauth_callback_failed",
+        { platform: "instagram", stage: "provider_redirect", reason: denied ? "access_denied" : "provider_error" },
+        logIpKey
+      );
+      sendCallbackHtml(res, 400, {
+        platform: "instagram",
+        success: false,
+        errorCode: denied ? "access_denied" : "provider_error",
+        message: denied ? "Meta authorization was cancelled. You can continue using Public Analytics without connecting." : "Meta could not complete authorization. Please try again."
+      });
+      return;
+    }
+    const code = typeof req.query.code === "string" ? req.query.code.trim() : "";
+    const state = typeof req.query.state === "string" ? req.query.state.trim() : "";
+    if (!code || code.length > 2048 || !state || state.length > 128) {
+      logSecurityEvent(
+        "warn",
+        "oauth_callback_failed",
+        { platform: "instagram", stage: "param_validation", reason: "missing_or_invalid_params" },
+        logIpKey
+      );
+      sendCallbackHtml(res, 400, {
+        platform: "instagram",
+        success: false,
+        errorCode: "invalid_callback",
+        message: "Invalid authorization callback parameters. Please restart the connection."
+      });
+      return;
+    }
+    if (!env2.metaAppId || !env2.metaAppSecret || !isPersistentTokenEncryptionConfigured()) {
+      sendCallbackHtml(res, 400, {
+        platform: "instagram",
+        success: false,
+        errorCode: "not_configured",
+        message: "Meta OAuth is not configured on this server yet."
+      });
+      return;
+    }
+    const cookies = parseCookieHeader(req.headers.cookie);
+    const cookieNonce = cookies[OAUTH_NONCE_COOKIE_SECURE] ?? cookies[OAUTH_NONCE_COOKIE_LOCAL] ?? null;
+    const existingSessionRaw = readPrivateSessionTokenFromCookies(req);
+    const currentSessionTokenHash = existingSessionRaw && isValidPrivateSessionTokenFormat(existingSessionRaw) ? hashPrivateSessionToken(existingSessionRaw) : null;
+    try {
+      const db = await connectMongoDB();
+      if (!db) {
+        sendCallbackHtml(res, 500, {
+          platform: "instagram",
+          success: false,
+          errorCode: "server_unavailable",
+          message: "Unable to store your connection securely right now. Please try again shortly."
+        });
+        return;
+      }
+      const consumed = await consumeInstagramOAuthState({
+        receivedState: state,
+        cookieNonce,
+        currentSessionTokenHash
+      });
+      const tokens = await exchangeMetaAuthCode({
+        code,
+        codeVerifier: consumed.codeVerifier,
+        redirectUri: consumed.redirectUri,
+        appId: env2.metaAppId,
+        appSecret: env2.metaAppSecret
+      });
+      let igAccount;
+      try {
+        igAccount = await fetchConnectedInstagramAccount(tokens.accessToken);
+      } catch (acctErr) {
+        if (acctErr instanceof InstagramApiError && acctErr.code === "account_not_found") {
+          await revokeMetaPermissions(tokens.accessToken);
+          sendCallbackHtml(res, 400, {
+            platform: "instagram",
+            success: false,
+            errorCode: "instagram_account_not_found",
+            message: "No Instagram Creator or Business account linked to a Facebook Page was found."
+          });
+          return;
+        }
+        throw acctErr;
+      }
+      const aad = instagramTokenAad(consumed.sessionOwnerId);
+      const accessTokenEncrypted = encryptSecret(tokens.accessToken, aad);
+      const now = /* @__PURE__ */ new Date();
+      const accountDoc = await ConnectedAccountModel.findOneAndUpdate(
+        {
+          sessionOwnerId: consumed.sessionOwnerId,
+          platform: "instagram",
+          externalAccountId: igAccount.igUserId
+        },
+        {
+          $set: {
+            accountLabel: `@${igAccount.username}`.slice(0, 160),
+            accountType: "business",
+            scopes: tokens.grantedScopes,
+            accessTokenEncrypted,
+            tokenType: tokens.tokenType,
+            tokenExpiresAt: tokens.expiresAt,
+            analyticsPermissionGranted: tokens.insightsPermissionGranted,
+            status: "active",
+            lastRefreshedAt: now
+          },
+          $unset: { revokedAt: 1 },
+          $setOnInsert: {
+            sessionOwnerId: consumed.sessionOwnerId,
+            platform: "instagram",
+            externalAccountId: igAccount.igUserId
+          }
+        },
+        { new: true, upsert: true }
+      ).select({ _id: 1 }).lean();
+      const connectedAccountId = String(accountDoc._id);
+      let issued;
+      if (consumed.existingSessionTokenHash) {
+        const existingSession = await mongoPrivateSessionStore.findSessionByTokenHash(
+          consumed.existingSessionTokenHash
+        );
+        if (existingSession && existingSession.status === "active" && !existingSession.revokedAt && existingSession.sessionOwnerId === consumed.sessionOwnerId) {
+          issued = await rotatePrivateSession(
+            {
+              ...existingSession,
+              connectedAccountIds: Array.from(
+                /* @__PURE__ */ new Set([...existingSession.connectedAccountIds, connectedAccountId])
+              ),
+              platforms: Array.from(/* @__PURE__ */ new Set([...existingSession.platforms, "instagram"]))
+            },
+            mongoPrivateSessionStore
+          );
+        } else {
+          issued = await issuePrivateSession(
+            {
+              sessionOwnerId: consumed.sessionOwnerId,
+              connectedAccountIds: [connectedAccountId],
+              platforms: ["instagram"]
+            },
+            mongoPrivateSessionStore
+          );
+        }
+      } else {
+        issued = await issuePrivateSession(
+          {
+            sessionOwnerId: consumed.sessionOwnerId,
+            connectedAccountIds: [connectedAccountId],
+            platforms: ["instagram"]
+          },
+          mongoPrivateSessionStore
+        );
+      }
+      setPrivateSessionCookie(res, issued.rawToken, req);
+      await AuditLogModel.create({
+        action: "oauth_connected",
+        platform: "instagram",
+        outcome: "success",
+        metadata: {
+          insightsPermissionGranted: tokens.insightsPermissionGranted
+        }
+      }).catch(() => void 0);
+      logSecurityEvent(
+        "info",
+        "oauth_callback_succeeded",
+        {
+          platform: "instagram",
+          insightsPermissionGranted: tokens.insightsPermissionGranted
+        },
+        logIpKey
+      );
+      sendCallbackHtml(res, 200, { platform: "instagram", success: true });
+    } catch (err) {
+      if (err instanceof InstagramOAuthError) {
+        const isStateRejection = err.code === "invalid_state" || err.code === "state_replayed_or_expired" || err.code === "nonce_mismatch" || err.code === "session_mismatch";
+        logSecurityEvent(
+          "warn",
+          "oauth_callback_failed",
+          {
+            platform: "instagram",
+            stage: isStateRejection ? "state_validation" : "token_exchange",
+            reason: err.code,
+            hasBrowserBinding: Boolean(cookieNonce),
+            hasExistingSession: Boolean(currentSessionTokenHash)
+          },
+          logIpKey
+        );
+        sendCallbackHtml(res, 400, {
+          platform: "instagram",
+          success: false,
+          errorCode: err.code,
+          message: err.message
+        });
+        return;
+      }
+      if (err instanceof InstagramApiError) {
+        logSecurityEvent(
+          "warn",
+          "oauth_callback_failed",
+          { platform: "instagram", stage: "account_lookup", reason: err.code },
+          logIpKey
+        );
+        sendCallbackHtml(res, err.httpStatus >= 500 ? 500 : 400, {
+          platform: "instagram",
+          success: false,
+          errorCode: err.code,
+          message: err.message
+        });
+        return;
+      }
+      logSecurityEvent(
+        "error",
+        "oauth_callback_failed",
+        {
+          platform: "instagram",
+          stage: "unexpected",
+          errorName: err instanceof Error ? err.name : "UnknownError",
+          hasBrowserBinding: Boolean(cookieNonce),
+          hasExistingSession: Boolean(currentSessionTokenHash)
+        },
+        logIpKey
+      );
+      sendCallbackHtml(res, 500, {
+        platform: "instagram",
+        success: false,
+        errorCode: "auth_failed",
+        message: "Unable to complete Instagram authorization right now. Please try again."
       });
     }
   }

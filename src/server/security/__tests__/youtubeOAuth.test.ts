@@ -14,7 +14,9 @@ import {
   renderOAuthCallbackHtml,
 } from '../oauth.js';
 import {
+  YOUTUBE_REPORTING_TIMEZONE,
   YouTubeApiError,
+  buildUtcDateRange,
   fetchAuthenticatedYouTubeChannel,
   fetchYouTubeChannelAnalytics,
   validateAnalyticsDateRange,
@@ -722,16 +724,80 @@ async function runTests() {
   assert.ok(mapOAuthErrorCodeToMessage('token_exchange_failed').includes('redirect URI'));
   assert.strictEqual(
     mapOAuthErrorCodeToMessage('untrusted_raw_error<script>'),
-    'Google authorization could not be completed safely. Please try again.'
+    'Authorization could not be completed safely. Please try again.'
   );
   assert.strictEqual(
     mapOAuthErrorCodeToMessage('toString'),
-    'Google authorization could not be completed safely. Please try again.'
+    'Authorization could not be completed safely. Please try again.'
   );
   assert.strictEqual(
     mapOAuthErrorCodeToMessage('constructor'),
-    'Google authorization could not be completed safely. Please try again.'
+    'Authorization could not be completed safely. Please try again.'
   );
+  assert.ok(mapOAuthErrorCodeToMessage('instagram_account_not_found').includes('Facebook Page'));
+  passed++;
+
+  // 13. Daily YouTube analytics metadata, 7/28/90-day windows, sorting, and no fabricated missing days
+  const refDate = new Date('2025-04-10T12:00:00Z');
+  const r7 = buildUtcDateRange(7, refDate);
+  const r28 = buildUtcDateRange(28, refDate);
+  const r90 = buildUtcDateRange(90, refDate);
+  assert.deepStrictEqual(r7, { startDate: '2025-04-03', endDate: '2025-04-09' });
+  assert.deepStrictEqual(r28, { startDate: '2025-03-13', endDate: '2025-04-09' });
+  assert.deepStrictEqual(r90, { startDate: '2025-01-10', endDate: '2025-04-09' });
+
+  const unsortedReport = await fetchYouTubeChannelAnalytics(
+    'ya29.tok',
+    { startDate: '2025-01-01', endDate: '2025-01-05' },
+    async (url) => {
+      const u = new URL(String(url));
+      assert.strictEqual(u.searchParams.get('dimensions'), 'day');
+      return jsonResponse({
+        columnHeaders: [
+          { name: 'views' },
+          { name: 'day' },
+          { name: 'estimatedMinutesWatched' },
+          { name: 'averageViewDuration' },
+          { name: 'likes' },
+          { name: 'comments' },
+          { name: 'subscribersGained' },
+          { name: 'subscribersLost' },
+        ],
+        // Out of order with 3 days omitted by Google
+        rows: [
+          [200, '2025-01-04', 600, 180, 12, 3, 4, 1],
+          [100, '2025-01-01', 300, 150, 8, 1, 2, 0],
+        ],
+      });
+    }
+  );
+  assert.strictEqual(unsortedReport.requestedDays, 5);
+  assert.strictEqual(unsortedReport.returnedDays, 2);
+  assert.strictEqual(unsortedReport.missingDays, 3);
+  assert.strictEqual(unsortedReport.reportingTimezone, YOUTUBE_REPORTING_TIMEZONE);
+  assert.ok(typeof unsortedReport.fetchedAt === 'string' && unsortedReport.fetchedAt.length > 0);
+  assert.ok(unsortedReport.reportingDelayNote.includes('24–72 hours'));
+  assert.deepStrictEqual(
+    unsortedReport.rows.map((r) => r.date),
+    ['2025-01-01', '2025-01-04'],
+    'Missing dates must never be fabricated and rows must sort ascending'
+  );
+  assert.strictEqual(unsortedReport.rows[0].views, 100);
+  assert.strictEqual(unsortedReport.rows[1].views, 200);
+
+  // Missing `day` column header returns empty rows honestly instead of corrupting dates
+  const noDayHeaderReport = await fetchYouTubeChannelAnalytics(
+    'ya29.tok',
+    { startDate: '2025-01-01', endDate: '2025-01-03' },
+    async () =>
+      jsonResponse({
+        columnHeaders: [{ name: 'views' }],
+        rows: [[999]],
+      })
+  );
+  assert.strictEqual(noDayHeaderReport.metricsAvailable, false);
+  assert.strictEqual(noDayHeaderReport.returnedDays, 0);
+  assert.strictEqual(noDayHeaderReport.missingDays, 3);
   passed++;
 
   console.log(`PASS | YOUTUBE_OAUTH_UNIT_SUITE | ${passed}/${passed} checks passed`);
