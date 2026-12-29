@@ -34,6 +34,11 @@ export type SecurityEventType =
   | 'oauth_revoked'
   | 'suspicious_activity_threshold'
   | 'api_error'
+  | 'mongodb_connecting'
+  | 'mongodb_connected'
+  | 'mongodb_disconnected'
+  | 'mongodb_connection_failed'
+  | 'mongodb_not_configured'
   | 'server_started'
   | 'server_config_warning';
 

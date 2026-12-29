@@ -5,7 +5,11 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { assertProductionEnv, getServerEnv, validateProductionEnv } from './src/server/config/env.js';
-import { disconnectMongoDB } from './src/server/db/mongoose.js';
+import {
+  disconnectMongoDB,
+  getMongoConnectionStatus,
+  initializeMongoDBForStartup,
+} from './src/server/db/mongoose.js';
 import { apiRouter } from './src/server/routes/api.js';
 import { logSecurityEvent } from './src/server/security/logger.js';
 import { disconnectRedis } from './src/server/security/redis.js';
@@ -124,6 +128,9 @@ function injectSeoIntoHtml(
 }
 
 async function createServer() {
+  // Connect MongoDB before listening so production never boots silently disconnected.
+  await initializeMongoDBForStartup();
+
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', env.trustProxy);
@@ -294,6 +301,7 @@ async function createServer() {
       nodeEnv: env.nodeEnv,
       trustProxy: String(env.trustProxy),
       trustCloudflareHeaders: env.trustCloudflareHeaders,
+      mongoStatus: getMongoConnectionStatus(),
     });
   });
 

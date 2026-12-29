@@ -271,10 +271,118 @@ function getIntegrationReadiness() {
 
 // src/server/db/mongoose.ts
 import mongoose from "mongoose";
+
+// src/server/security/logger.ts
+var REDACTED_KEY_RE = /password|passcode|secret|token|authorization|cookie|set-cookie|api[_-]?key|tracking[_-]?id|x-tracking-id|session[_-]?id|cp_session|mongodb|redis|encryption[_-]?key|email|message/i;
+var SENSITIVE_VALUE_PATTERNS = [
+  /cps_[A-Za-z0-9_-]{20,}/g,
+  /cp_[A-Za-z0-9_-]{20,}/g,
+  /Bearer\s+[A-Za-z0-9._~+/-]+=*/gi,
+  /mongodb(\+srv)?:\/\/[^\s"']+/gi,
+  /rediss?:\/\/[^\s"']+/gi,
+  /AIza[0-9A-Za-z_-]{30,}/g,
+  /sk-[0-9A-Za-z]{20,}/g,
+  /ghp_[0-9A-Za-z]{20,}/g
+];
+function redactString(input) {
+  let out = input;
+  for (const pattern of SENSITIVE_VALUE_PATTERNS) {
+    out = out.replace(pattern, "[REDACTED]");
+  }
+  return out.length > 300 ? `${out.slice(0, 300)}...` : out;
+}
+function sanitizeLogMeta(meta) {
+  if (!meta) return void 0;
+  const clean = {};
+  for (const [key, value] of Object.entries(meta)) {
+    if (REDACTED_KEY_RE.test(key)) {
+      clean[key] = "[REDACTED]";
+      continue;
+    }
+    if (value === null || value === void 0) {
+      clean[key] = value;
+    } else if (typeof value === "string") {
+      clean[key] = redactString(value);
+    } else if (typeof value === "number" || typeof value === "boolean") {
+      clean[key] = value;
+    } else if (Array.isArray(value)) {
+      clean[key] = value.slice(0, 10).map(
+        (item) => typeof item === "string" ? redactString(item) : typeof item === "number" || typeof item === "boolean" ? item : "[COMPLEX]"
+      );
+    } else {
+      clean[key] = "[OBJECT]";
+    }
+  }
+  return clean;
+}
+var ANOMALY_WINDOW_MS = 5 * 6e4;
+var ANOMALY_THRESHOLD = 12;
+var MAX_ANOMALY_BUCKETS = 2e3;
+var anomalyBuckets = /* @__PURE__ */ new Map();
+var MONITORED_EVENTS = /* @__PURE__ */ new Set([
+  "rate_limit_exceeded",
+  "nosql_injection_blocked",
+  "csrf_origin_rejected",
+  "unauthorized_private_access",
+  "invalid_tracking_id",
+  "oauth_state_invalid",
+  "oauth_redirect_rejected"
+]);
+function recordAnomaly(event, clientKey) {
+  if (!clientKey || !MONITORED_EVENTS.has(event)) return;
+  const now = Date.now();
+  if (anomalyBuckets.size >= MAX_ANOMALY_BUCKETS) {
+    for (const [k, b] of anomalyBuckets.entries()) {
+      if (b.resetAt <= now) anomalyBuckets.delete(k);
+    }
+    if (anomalyBuckets.size >= MAX_ANOMALY_BUCKETS) {
+      const firstKey = anomalyBuckets.keys().next().value;
+      if (firstKey) anomalyBuckets.delete(firstKey);
+    }
+  }
+  const existing = anomalyBuckets.get(clientKey);
+  if (!existing || existing.resetAt <= now) {
+    anomalyBuckets.set(clientKey, { count: 1, resetAt: now + ANOMALY_WINDOW_MS, alerted: false });
+    return;
+  }
+  existing.count += 1;
+  if (existing.count >= ANOMALY_THRESHOLD && !existing.alerted) {
+    existing.alerted = true;
+    emitStructuredLog("warn", "suspicious_activity_threshold", {
+      triggerEvent: event,
+      countInWindow: existing.count,
+      windowSeconds: Math.floor(ANOMALY_WINDOW_MS / 1e3)
+    });
+  }
+}
+function emitStructuredLog(severity, event, meta) {
+  const entry = {
+    ts: (/* @__PURE__ */ new Date()).toISOString(),
+    level: severity,
+    category: "security",
+    event,
+    ...meta ? { meta: sanitizeLogMeta(meta) } : {}
+  };
+  const line = JSON.stringify(entry);
+  if (severity === "error") {
+    console.error(line);
+  } else if (severity === "warn") {
+    console.warn(line);
+  } else {
+    console.log(line);
+  }
+}
+function logSecurityEvent(severity, event, meta, clientKey) {
+  emitStructuredLog(severity, event, meta);
+  recordAnomaly(event, clientKey);
+}
+
+// src/server/db/mongoose.ts
 var globalForMongoose = globalThis;
 var cached = globalForMongoose.__creatorAnalyticsMongoose ?? {
   conn: null,
-  promise: null
+  promise: null,
+  listenersAttached: false
 };
 globalForMongoose.__creatorAnalyticsMongoose = cached;
 mongoose.set("strictQuery", true);
@@ -282,19 +390,82 @@ mongoose.set("sanitizeFilter", true);
 function isValidMongoUri(uri) {
   return uri.startsWith("mongodb://") || uri.startsWith("mongodb+srv://");
 }
+function sanitizeMongoError(err) {
+  const errObj = err && typeof err === "object" ? err : {};
+  const rawName = typeof errObj.name === "string" && /^[A-Za-z0-9_]{1,64}$/.test(errObj.name) ? errObj.name : "Error";
+  const rawCode = typeof errObj.code === "number" || typeof errObj.code === "string" && /^[A-Z0-9_]{1,32}$/i.test(errObj.code) ? errObj.code : void 0;
+  const rawCodeName = typeof errObj.codeName === "string" && /^[A-Za-z0-9_]{1,48}$/.test(errObj.codeName) ? errObj.codeName : void 0;
+  const rawMsg = err instanceof Error ? err.message : "";
+  let category = "connection_error";
+  if (rawName === "InvalidMongoUriError" || rawName === "MongoParseError" || /invalid .*uri|scheme/i.test(rawMsg)) {
+    category = "invalid_uri";
+  } else if (rawCode === 18 || rawCode === 8e3 || rawCodeName === "AuthenticationFailed" || /authentication failed|bad auth/i.test(rawMsg)) {
+    category = "authentication_failed";
+  } else if (rawCode === "ENOTFOUND" || rawCode === "EAI_AGAIN" || /querySrv|ENOTFOUND|getaddrinfo/i.test(rawMsg)) {
+    category = "dns_resolution_failed";
+  } else if (rawCode === "ECONNREFUSED" || /ECONNREFUSED|connection refused/i.test(rawMsg)) {
+    category = "connection_refused";
+  } else if (/whitelist|allowlist|ip.*not.*authorized|ssl.*alert.*internal error/i.test(rawMsg)) {
+    category = "ip_not_allowlisted";
+  } else if (/tls|ssl|certificate|handshake/i.test(rawMsg)) {
+    category = "tls_handshake_failed";
+  } else if (rawCode === "ETIMEDOUT" || /timed out|timeout/i.test(rawMsg)) {
+    category = "network_timeout";
+  } else if (rawName === "MongooseServerSelectionError" || rawName === "MongoServerSelectionError") {
+    category = "server_selection_failed";
+  }
+  return {
+    errorName: rawName,
+    ...rawCode !== void 0 ? { errorCode: rawCode } : {},
+    ...rawCodeName ? { codeName: rawCodeName } : {},
+    category
+  };
+}
+function attachMongoConnectionListeners() {
+  if (cached.listenersAttached) return;
+  cached.listenersAttached = true;
+  mongoose.connection.on("connected", () => {
+    logSecurityEvent("info", "mongodb_connected", {
+      readyState: mongoose.connection.readyState
+    });
+  });
+  mongoose.connection.on("disconnected", () => {
+    logSecurityEvent("warn", "mongodb_disconnected", {
+      readyState: mongoose.connection.readyState
+    });
+  });
+  mongoose.connection.on("error", (err) => {
+    logSecurityEvent("error", "mongodb_connection_failed", {
+      phase: "runtime",
+      ...sanitizeMongoError(err)
+    });
+  });
+}
 async function connectMongoDB() {
   const { mongodbUri, isProduction } = getServerEnv();
   if (!mongodbUri) {
     return null;
   }
   if (!isValidMongoUri(mongodbUri)) {
-    throw new Error("Invalid MONGODB_URI scheme. Expected mongodb:// or mongodb+srv://.");
+    logSecurityEvent("error", "mongodb_connection_failed", {
+      phase: "config",
+      errorName: "InvalidMongoUriError",
+      category: "invalid_uri"
+    });
+    const invalidErr = new Error("Invalid MONGODB_URI scheme. Expected mongodb:// or mongodb+srv://.");
+    invalidErr.name = "InvalidMongoUriError";
+    throw invalidErr;
   }
-  if (cached.conn) {
+  if (cached.conn && mongoose.connection.readyState === 1) {
     return cached.conn;
   }
+  attachMongoConnectionListeners();
   const isSrv = mongodbUri.startsWith("mongodb+srv://");
   if (!cached.promise) {
+    logSecurityEvent("info", "mongodb_connecting", {
+      scheme: isSrv ? "srv" : "standard",
+      tlsExplicit: isSrv || isProduction
+    });
     cached.promise = mongoose.connect(mongodbUri, {
       bufferCommands: false,
       maxPoolSize: 10,
@@ -309,8 +480,35 @@ async function connectMongoDB() {
     return cached.conn;
   } catch (err) {
     cached.promise = null;
-    throw err;
+    cached.conn = null;
+    const safeInfo = sanitizeMongoError(err);
+    logSecurityEvent("error", "mongodb_connection_failed", {
+      phase: "connect",
+      ...safeInfo
+    });
+    const wrapped = new Error(`MongoDB connection failed (${safeInfo.category}).`);
+    wrapped.name = "MongoConnectionError";
+    throw wrapped;
   }
+}
+async function initializeMongoDBForStartup(deps = {}) {
+  const env2 = deps.env ?? getServerEnv();
+  const connectFn = deps.connectFn ?? connectMongoDB;
+  if (!env2.mongodbUri) {
+    if (env2.isProduction && !env2.allowLocalProdTest) {
+      logSecurityEvent("error", "mongodb_not_configured", {
+        requiredInProduction: true
+      });
+      const err = new Error("MONGODB_URI is required in production.");
+      err.name = "MissingMongoUriError";
+      throw err;
+    }
+    logSecurityEvent("warn", "mongodb_not_configured", {
+      mode: env2.isProduction ? "local_prod_test" : "development_preview"
+    });
+    return null;
+  }
+  return await connectFn();
 }
 async function disconnectMongoDB() {
   if (cached.conn) {
@@ -658,111 +856,6 @@ var ContactInquiryModel = getOrCreateModel(
   "ContactInquiry",
   ContactInquirySchema
 );
-
-// src/server/security/logger.ts
-var REDACTED_KEY_RE = /password|passcode|secret|token|authorization|cookie|set-cookie|api[_-]?key|tracking[_-]?id|x-tracking-id|session[_-]?id|cp_session|mongodb|redis|encryption[_-]?key|email|message/i;
-var SENSITIVE_VALUE_PATTERNS = [
-  /cps_[A-Za-z0-9_-]{20,}/g,
-  /cp_[A-Za-z0-9_-]{20,}/g,
-  /Bearer\s+[A-Za-z0-9._~+/-]+=*/gi,
-  /mongodb(\+srv)?:\/\/[^\s"']+/gi,
-  /rediss?:\/\/[^\s"']+/gi,
-  /AIza[0-9A-Za-z_-]{30,}/g,
-  /sk-[0-9A-Za-z]{20,}/g,
-  /ghp_[0-9A-Za-z]{20,}/g
-];
-function redactString(input) {
-  let out = input;
-  for (const pattern of SENSITIVE_VALUE_PATTERNS) {
-    out = out.replace(pattern, "[REDACTED]");
-  }
-  return out.length > 300 ? `${out.slice(0, 300)}...` : out;
-}
-function sanitizeLogMeta(meta) {
-  if (!meta) return void 0;
-  const clean = {};
-  for (const [key, value] of Object.entries(meta)) {
-    if (REDACTED_KEY_RE.test(key)) {
-      clean[key] = "[REDACTED]";
-      continue;
-    }
-    if (value === null || value === void 0) {
-      clean[key] = value;
-    } else if (typeof value === "string") {
-      clean[key] = redactString(value);
-    } else if (typeof value === "number" || typeof value === "boolean") {
-      clean[key] = value;
-    } else if (Array.isArray(value)) {
-      clean[key] = value.slice(0, 10).map(
-        (item) => typeof item === "string" ? redactString(item) : typeof item === "number" || typeof item === "boolean" ? item : "[COMPLEX]"
-      );
-    } else {
-      clean[key] = "[OBJECT]";
-    }
-  }
-  return clean;
-}
-var ANOMALY_WINDOW_MS = 5 * 6e4;
-var ANOMALY_THRESHOLD = 12;
-var MAX_ANOMALY_BUCKETS = 2e3;
-var anomalyBuckets = /* @__PURE__ */ new Map();
-var MONITORED_EVENTS = /* @__PURE__ */ new Set([
-  "rate_limit_exceeded",
-  "nosql_injection_blocked",
-  "csrf_origin_rejected",
-  "unauthorized_private_access",
-  "invalid_tracking_id",
-  "oauth_state_invalid",
-  "oauth_redirect_rejected"
-]);
-function recordAnomaly(event, clientKey) {
-  if (!clientKey || !MONITORED_EVENTS.has(event)) return;
-  const now = Date.now();
-  if (anomalyBuckets.size >= MAX_ANOMALY_BUCKETS) {
-    for (const [k, b] of anomalyBuckets.entries()) {
-      if (b.resetAt <= now) anomalyBuckets.delete(k);
-    }
-    if (anomalyBuckets.size >= MAX_ANOMALY_BUCKETS) {
-      const firstKey = anomalyBuckets.keys().next().value;
-      if (firstKey) anomalyBuckets.delete(firstKey);
-    }
-  }
-  const existing = anomalyBuckets.get(clientKey);
-  if (!existing || existing.resetAt <= now) {
-    anomalyBuckets.set(clientKey, { count: 1, resetAt: now + ANOMALY_WINDOW_MS, alerted: false });
-    return;
-  }
-  existing.count += 1;
-  if (existing.count >= ANOMALY_THRESHOLD && !existing.alerted) {
-    existing.alerted = true;
-    emitStructuredLog("warn", "suspicious_activity_threshold", {
-      triggerEvent: event,
-      countInWindow: existing.count,
-      windowSeconds: Math.floor(ANOMALY_WINDOW_MS / 1e3)
-    });
-  }
-}
-function emitStructuredLog(severity, event, meta) {
-  const entry = {
-    ts: (/* @__PURE__ */ new Date()).toISOString(),
-    level: severity,
-    category: "security",
-    event,
-    ...meta ? { meta: sanitizeLogMeta(meta) } : {}
-  };
-  const line = JSON.stringify(entry);
-  if (severity === "error") {
-    console.error(line);
-  } else if (severity === "warn") {
-    console.warn(line);
-  } else {
-    console.log(line);
-  }
-}
-function logSecurityEvent(severity, event, meta, clientKey) {
-  emitStructuredLog(severity, event, meta);
-  recordAnomaly(event, clientKey);
-}
 
 // src/server/security/redis.ts
 import { Redis } from "ioredis";
@@ -2808,6 +2901,7 @@ function injectSeoIntoHtml(template, pathname, origin, nonce) {
   return stripped.replace("<!--SEO_HEAD_SLOT-->", dynamicHead);
 }
 async function createServer() {
+  await initializeMongoDBForStartup();
   const app = express();
   app.disable("x-powered-by");
   app.set("trust proxy", env.trustProxy);
@@ -2952,7 +3046,8 @@ async function createServer() {
       port: env.port,
       nodeEnv: env.nodeEnv,
       trustProxy: String(env.trustProxy),
-      trustCloudflareHeaders: env.trustCloudflareHeaders
+      trustCloudflareHeaders: env.trustCloudflareHeaders,
+      mongoStatus: getMongoConnectionStatus()
     });
   });
   server.requestTimeout = env.requestTimeoutMs;
