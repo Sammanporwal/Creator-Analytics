@@ -19,6 +19,11 @@ export type SecurityEventType =
   | 'tracking_limit_reached'
   | 'channel_track_added'
   | 'channel_track_removed'
+  | 'private_session_created'
+  | 'private_session_rotated'
+  | 'private_session_revoked'
+  | 'private_session_rejected'
+  | 'cross_account_access_denied'
   | 'oauth_state_invalid'
   | 'oauth_redirect_rejected'
   | 'oauth_connect_requested'
@@ -29,9 +34,10 @@ export type SecurityEventType =
   | 'server_config_warning';
 
 const REDACTED_KEY_RE =
-  /password|passcode|secret|token|authorization|cookie|set-cookie|api[_-]?key|tracking[_-]?id|x-tracking-id|mongodb|redis|encryption[_-]?key|email|message/i;
+  /password|passcode|secret|token|authorization|cookie|set-cookie|api[_-]?key|tracking[_-]?id|x-tracking-id|session[_-]?id|cp_session|mongodb|redis|encryption[_-]?key|email|message/i;
 
 const SENSITIVE_VALUE_PATTERNS: RegExp[] = [
+  /cps_[A-Za-z0-9_-]{20,}/g,
   /cp_[A-Za-z0-9_-]{20,}/g,
   /Bearer\s+[A-Za-z0-9._~+/-]+=*/gi,
   /mongodb(\+srv)?:\/\/[^\s"']+/gi,

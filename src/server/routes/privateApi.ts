@@ -1,19 +1,28 @@
-import { Router, type Request, type Response, type NextFunction } from 'express';
+import { Router, type Response, type NextFunction } from 'express';
+import mongoose from 'mongoose';
 import { z } from 'zod';
-import { isValidTrackingIdFormat } from '../../shared/channelInput.js';
 import { getServerEnv } from '../config/env.js';
 import { connectMongoDB } from '../db/mongoose.js';
 import { AuditLogModel, ConnectedAccountModel } from '../models/index.js';
 import {
+  hashPrivateSessionToken,
   isPersistentTokenEncryptionConfigured,
-  sha256Hex,
 } from '../security/crypto.js';
 import { logSecurityEvent } from '../security/logger.js';
 import {
   ALLOWED_READONLY_SCOPES,
   OAUTH_CALLBACK_PATHS,
-  isTokenExpired,
 } from '../security/oauth.js';
+import {
+  type AuthenticatedPrivateRequest,
+  authorizeAccountAccess,
+  clearPrivateSessionCookie,
+  mongoPrivateSessionStore,
+  readPrivateSessionTokenFromCookies,
+  requireCsrfHeaderForCookieAuth,
+  requirePrivateSession,
+  verifyPrivateSessionToken,
+} from '../security/privateSession.js';
 import { createRateLimiter } from '../security/rateLimit.js';
 import { allowMethods, clientLogKey } from '../security/requestGuard.js';
 
@@ -81,95 +90,85 @@ const PLATFORM_OAUTH_SPECS: Record<
   },
 };
 
-function readTrackingOwnerHash(req: Request): string | null {
-  const headerVal = req.headers['x-tracking-id'];
-  if (typeof headerVal !== 'string') return null;
-  const trimmed = headerVal.trim();
-  return isValidTrackingIdFormat(trimmed) ? sha256Hex(trimmed) : null;
-}
+// Apply CSRF protection for cookie-authenticated state-changing requests across all private routes.
+privateApiRouter.use(requireCsrfHeaderForCookieAuth);
 
 /**
- * Authorization guard protecting all Connected Analytics endpoints.
- * Private analytics MUST NEVER be returned without a verified, active, non-expired OAuth grant.
+ * Resource-level authorization guard protecting Connected Analytics routes.
+ * Requires a verified independent private session (via `requirePrivateSession`).
+ * NEVER accepts guest `X-Tracking-Id` keys.
  */
-async function requireActiveConnectedGrant(req: Request, res: Response, next: NextFunction) {
+async function requireAuthorizedPlatformAccount(
+  req: AuthenticatedPrivateRequest,
+  res: Response,
+  next: NextFunction
+) {
   const platformCheck = platformParamSchema.safeParse(req.params.platform);
   if (!platformCheck.success) {
     res.status(400).json({ ok: false, error: 'Unsupported platform.' });
     return;
   }
 
-  const ownerHash = readTrackingOwnerHash(req);
-  if (!ownerHash) {
-    logSecurityEvent(
-      'warn',
-      'unauthorized_private_access',
-      { platform: platformCheck.data, reason: 'missing_authorization' },
-      clientLogKey(req)
-    );
+  const session = req.privateSession;
+  if (!session) {
     res.status(401).json({
       ok: false,
-      error: 'Valid authorization is required to access Connected Analytics.',
+      error: 'Valid private OAuth session is required.',
       accessMode: 'connected',
     });
     return;
   }
 
+  const requestedAccountId =
+    typeof req.params.accountId === 'string' ? req.params.accountId.trim() : undefined;
+  if (requestedAccountId && !mongoose.Types.ObjectId.isValid(requestedAccountId)) {
+    res.status(400).json({ ok: false, error: 'Invalid connected account identifier.' });
+    return;
+  }
+
   try {
-    const db = await connectMongoDB();
-    if (!db) {
-      logSecurityEvent(
-        'info',
-        'unauthorized_private_access',
-        { platform: platformCheck.data, reason: 'no_active_grant_store' },
-        clientLogKey(req)
-      );
-      res.status(401).json({
-        ok: false,
-        error: 'No authorized OAuth connection is active. Connected Analytics are unavailable without authorization.',
-        accessMode: 'connected',
-      });
-      return;
-    }
+    const authResult = await authorizeAccountAccess(
+      session,
+      platformCheck.data,
+      requestedAccountId,
+      mongoPrivateSessionStore
+    );
 
-    const account = await ConnectedAccountModel.findOne({
-      trackingOwnerHash: ownerHash,
-      platform: platformCheck.data,
-      status: 'active',
-    })
-      .select({ _id: 1, status: 1, tokenExpiresAt: 1 })
-      .lean();
-
-    const expired = account ? isTokenExpired(account.tokenExpiresAt) : false;
-
-    if (!account || expired) {
+    if (!authResult.ok) {
+      const isCrossAccount =
+        authResult.reason === 'cross_account_denied' ||
+        authResult.reason === 'platform_not_authorized';
       await AuditLogModel.create({
-        trackingOwnerHash: ownerHash,
-        action: 'private_access_denied',
+        action: isCrossAccount ? 'cross_account_access_denied' : 'private_access_denied',
         platform: platformCheck.data,
         outcome: 'denied',
-        metadata: { reason: expired ? 'token_expired' : 'no_active_grant' },
-      });
+        metadata: { reason: authResult.reason },
+      }).catch(() => undefined);
+
       logSecurityEvent(
         'warn',
-        'unauthorized_private_access',
-        { platform: platformCheck.data, reason: expired ? 'token_expired' : 'no_active_grant' },
+        isCrossAccount ? 'cross_account_access_denied' : 'unauthorized_private_access',
+        { platform: platformCheck.data, reason: authResult.reason },
         clientLogKey(req)
       );
-      res.status(401).json({
+
+      res.status(authResult.status).json({
         ok: false,
-        error: expired
-          ? 'Your OAuth authorization has expired. Reconnect your account for Connected Analytics.'
-          : 'No active OAuth authorization found for this platform.',
+        error: isCrossAccount
+          ? 'You are not authorized to access this connected account resource.'
+          : authResult.reason === 'token_expired'
+            ? 'Your OAuth authorization has expired. Reconnect your account for Connected Analytics.'
+            : 'No active OAuth authorization found for this platform.',
         accessMode: 'connected',
       });
       return;
     }
 
+    req.authorizedAccount = authResult.account;
     next();
   } catch (err) {
     logSecurityEvent('error', 'api_error', {
-      path: '/api/private/analytics/:platform',
+      path: req.originalUrl.split('?')[0],
       errorName: err instanceof Error ? err.name : 'UnknownError',
     });
     res.status(500).json({ ok: false, error: 'Unable to verify authorization status.' });
@@ -177,15 +176,16 @@ async function requireActiveConnectedGrant(req: Request, res: Response, next: Ne
 }
 
 /**
- * Returns optional OAuth readiness, read-only scopes, and active connection status.
- * Never returns client secrets, access tokens, refresh tokens, or server env var names.
+ * Returns optional OAuth readiness and read-only scopes.
+ * Returns active connection details ONLY when a valid independent private session cookie
+ * is present. `X-Tracking-Id` guest keys are completely ignored.
  */
 privateApiRouter.all('/oauth/status', allowMethods(['GET']), privateApiLimiter, async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   const env = getServerEnv();
-  const ownerHash = readTrackingOwnerHash(req);
   const encryptionConfigured = isPersistentTokenEncryptionConfigured();
 
+  let authenticated = false;
   let activeConnections: Array<{
     platform: 'youtube' | 'instagram';
     accountLabel: string;
@@ -194,20 +194,29 @@ privateApiRouter.all('/oauth/status', allowMethods(['GET']), privateApiLimiter, 
   }> = [];
 
   try {
+    const rawSessionToken = readPrivateSessionTokenFromCookies(req);
     const db = await connectMongoDB();
-    if (db && ownerHash) {
-      const docs = await ConnectedAccountModel.find({
-        trackingOwnerHash: ownerHash,
-        status: 'active',
-      })
-        .select({ platform: 1, accountLabel: 1, scopes: 1, status: 1 })
-        .lean();
-      activeConnections = docs.map((d) => ({
-        platform: d.platform,
-        accountLabel: d.accountLabel,
-        scopes: d.scopes,
-        status: d.status,
-      }));
+    if (db && rawSessionToken) {
+      const verification = await verifyPrivateSessionToken(
+        rawSessionToken,
+        mongoPrivateSessionStore
+      );
+      if (verification.ok) {
+        authenticated = true;
+        const docs = await ConnectedAccountModel.find({
+          _id: { $in: verification.session.connectedAccountIds },
+          sessionOwnerId: verification.session.sessionOwnerId,
+          status: 'active',
+        })
+          .select({ platform: 1, accountLabel: 1, scopes: 1, status: 1 })
+          .lean();
+        activeConnections = docs.map((d) => ({
+          platform: d.platform,
+          accountLabel: d.accountLabel,
+          scopes: d.scopes,
+          status: d.status,
+        }));
+      }
     }
   } catch (err) {
     logSecurityEvent('error', 'api_error', {
@@ -222,6 +231,7 @@ privateApiRouter.all('/oauth/status', allowMethods(['GET']), privateApiLimiter, 
   res.json({
     ok: true,
     optional: true,
+    authenticated,
     tokenEncryptionConfigured: encryptionConfigured,
     platforms: {
       youtube: {
@@ -244,7 +254,8 @@ privateApiRouter.all('/oauth/status', allowMethods(['GET']), privateApiLimiter, 
 
 /**
  * Initiates optional OAuth authorization ONLY when official credentials and token encryption
- * are configured on the server. Never fakes authorization or collects passwords.
+ * are configured on the server. Never fakes authorization, never creates mock sessions,
+ * and never accepts guest tracking IDs as credentials.
  */
 privateApiRouter.all('/oauth/:platform/authorize', allowMethods(['POST']), privateApiLimiter, async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
@@ -262,25 +273,6 @@ privateApiRouter.all('/oauth/:platform/authorize', allowMethods(['POST']), priva
       ? Boolean(env.youtubeClientId && env.youtubeClientSecret)
       : Boolean(env.instagramAppId && env.instagramAppSecret);
   const encryptionReady = isPersistentTokenEncryptionConfigured();
-
-  const ownerHash = readTrackingOwnerHash(req);
-  try {
-    const db = await connectMongoDB();
-    if (db && ownerHash) {
-      await AuditLogModel.create({
-        trackingOwnerHash: ownerHash,
-        action: 'oauth_connect_requested',
-        platform,
-        outcome: credentialsPresent && encryptionReady ? 'success' : 'failed',
-        metadata: {
-          credentialsPresent,
-          encryptionReady,
-        },
-      });
-    }
-  } catch {
-    // Non-fatal audit write failure
-  }
 
   logSecurityEvent('info', 'oauth_connect_requested', {
     platform,
@@ -311,89 +303,162 @@ privateApiRouter.all('/oauth/:platform/authorize', allowMethods(['POST']), priva
 });
 
 /**
- * Disconnects and marks any optional OAuth grant as revoked for the caller's tracking key.
- * Clears encrypted token payloads on revocation so stale secrets cannot linger.
+ * Disconnects and revokes an optional OAuth grant strictly for the authenticated private session.
+ * Unsets BOTH access and refresh encrypted token payloads. Rejects unauthenticated or guest requests.
  */
-privateApiRouter.all('/oauth/:platform/disconnect', allowMethods(['POST']), privateApiLimiter, async (req, res) => {
-  res.setHeader('Cache-Control', 'no-store');
-  const platformCheck = platformParamSchema.safeParse(req.params.platform);
-  if (!platformCheck.success) {
-    res.status(400).json({ ok: false, error: 'Unsupported OAuth platform.' });
-    return;
-  }
-
-  const platform = platformCheck.data;
-  const ownerHash = readTrackingOwnerHash(req);
-
-  try {
-    const db = await connectMongoDB();
-    if (!db || !ownerHash) {
-      res.json({
-        ok: true,
-        platform,
-        status: 'disconnected',
-        note: 'No server-side OAuth tokens are active for this browser.',
-      });
+privateApiRouter.all(
+  '/oauth/:platform/disconnect',
+  allowMethods(['POST']),
+  privateApiLimiter,
+  requirePrivateSession,
+  async (req: AuthenticatedPrivateRequest, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const platformCheck = platformParamSchema.safeParse(req.params.platform);
+    if (!platformCheck.success) {
+      res.status(400).json({ ok: false, error: 'Unsupported OAuth platform.' });
       return;
     }
 
-    const result = await ConnectedAccountModel.updateMany(
-      { trackingOwnerHash: ownerHash, platform, status: 'active' },
-      {
-        $set: { status: 'revoked', revokedAt: new Date() },
-        $unset: { refreshTokenEncrypted: 1 },
+    const platform = platformCheck.data;
+    const session = req.privateSession!;
+
+    try {
+      const result = await ConnectedAccountModel.updateMany(
+        {
+          _id: { $in: session.connectedAccountIds },
+          sessionOwnerId: session.sessionOwnerId,
+          platform,
+          status: 'active',
+        },
+        {
+          $set: { status: 'revoked', revokedAt: new Date() },
+          $unset: { accessTokenEncrypted: 1, refreshTokenEncrypted: 1 },
+        }
+      );
+
+      // Revoke the current session when disconnecting if no active connected accounts remain.
+      const remainingActive = await ConnectedAccountModel.countDocuments({
+        _id: { $in: session.connectedAccountIds },
+        sessionOwnerId: session.sessionOwnerId,
+        status: 'active',
+      });
+      if (remainingActive === 0) {
+        await mongoPrivateSessionStore.revokeSessionByTokenHash(session.tokenHash, new Date());
+        clearPrivateSessionCookie(res, req);
       }
-    );
 
-    await AuditLogModel.create({
-      trackingOwnerHash: ownerHash,
-      action: 'oauth_revoked',
-      platform,
-      outcome: 'success',
-      metadata: { revokedCount: result.modifiedCount },
-    });
-    logSecurityEvent('info', 'oauth_revoked', {
-      platform,
-      revokedCount: result.modifiedCount,
-    });
+      await AuditLogModel.create({
+        action: 'oauth_revoked',
+        platform,
+        outcome: 'success',
+        metadata: { revokedCount: result.modifiedCount },
+      }).catch(() => undefined);
 
-    res.json({
-      ok: true,
-      platform,
-      status: 'revoked',
-      revokedCount: result.modifiedCount,
-      note: 'Local access revoked. To remove the grant completely on the provider side, also revoke CreatorPulse in your Google or Meta account security settings.',
-    });
+      logSecurityEvent('info', 'oauth_revoked', {
+        platform,
+        revokedCount: result.modifiedCount,
+        sessionEnded: remainingActive === 0,
+      });
+
+      res.json({
+        ok: true,
+        platform,
+        status: 'revoked',
+        revokedCount: result.modifiedCount,
+        note: 'Local access revoked and encrypted tokens cleared. To remove the grant completely on the provider side, also revoke CreatorPulse in your Google or Meta account security settings.',
+      });
+    } catch (err) {
+      logSecurityEvent('error', 'api_error', {
+        path: '/api/private/oauth/disconnect',
+        errorName: err instanceof Error ? err.name : 'UnknownError',
+      });
+      res.status(500).json({
+        ok: false,
+        error: 'Unable to revoke OAuth connection right now.',
+      });
+    }
+  }
+);
+
+/**
+ * Revokes the caller's private session cookie immediately and marks the hashed session revoked in DB.
+ */
+privateApiRouter.all('/session/logout', allowMethods(['POST']), privateApiLimiter, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const rawToken = readPrivateSessionTokenFromCookies(req);
+  try {
+    if (rawToken) {
+      const db = await connectMongoDB();
+      if (db && rawToken.startsWith('cps_')) {
+        const tokenHash = hashPrivateSessionToken(rawToken);
+        const revoked = await mongoPrivateSessionStore.revokeSessionByTokenHash(
+          tokenHash,
+          new Date()
+        );
+        if (revoked) {
+          await AuditLogModel.create({
+            action: 'private_session_revoked',
+            outcome: 'success',
+          }).catch(() => undefined);
+          logSecurityEvent('info', 'private_session_revoked', { reason: 'user_logout' });
+        }
+      }
+    }
   } catch (err) {
     logSecurityEvent('error', 'api_error', {
-      path: '/api/private/oauth/disconnect',
+      path: '/api/private/session/logout',
       errorName: err instanceof Error ? err.name : 'UnknownError',
     });
-    res.status(500).json({
-      ok: false,
-      error: 'Unable to revoke OAuth connection right now.',
-    });
+  } finally {
+    clearPrivateSessionCookie(res, req);
   }
+
+  res.json({ ok: true, status: 'logged_out' });
 });
 
 /**
- * Protected Connected Analytics endpoint.
- * Always rejects unauthorized requests with 401 — never returns private or simulated metrics.
+ * Protected Connected Analytics endpoint (platform-scoped).
+ * Always rejects missing/invalid/expired/revoked sessions and guest `X-Tracking-Id` keys with 401.
  */
 privateApiRouter.all(
   '/analytics/:platform',
   allowMethods(['GET']),
   privateApiLimiter,
-  requireActiveConnectedGrant,
-  (req, res) => {
-    const platform = req.params.platform;
+  requirePrivateSession,
+  requireAuthorizedPlatformAccount,
+  (req: AuthenticatedPrivateRequest, res) => {
     res.setHeader('Cache-Control', 'no-store');
     res.json({
       ok: true,
       accessMode: 'connected',
-      platform,
+      platform: req.authorizedAccount!.platform,
+      accountLabel: req.authorizedAccount!.accountLabel,
       metricsAvailable: false,
-      note: 'Authorization verified, but live platform insights syncing is not yet activated.',
+      note: 'Private session verified, but live platform insights syncing is not yet activated.',
+    });
+  }
+);
+
+/**
+ * Protected Connected Analytics endpoint (resource-scoped by connected account ID).
+ * Rejects cross-account access attempts with 403.
+ */
+privateApiRouter.all(
+  '/analytics/:platform/accounts/:accountId',
+  allowMethods(['GET']),
+  privateApiLimiter,
+  requirePrivateSession,
+  requireAuthorizedPlatformAccount,
+  (req: AuthenticatedPrivateRequest, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      accessMode: 'connected',
+      platform: req.authorizedAccount!.platform,
+      accountId: req.authorizedAccount!.id,
+      accountLabel: req.authorizedAccount!.accountLabel,
+      metricsAvailable: false,
+      note: 'Private session and account ownership verified, but live platform insights syncing is not yet activated.',
     });
   }
 );

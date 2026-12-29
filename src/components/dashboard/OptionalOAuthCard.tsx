@@ -1,6 +1,5 @@
 import { useEffect, useState } from 'react';
 import { Instagram, Lock, ShieldCheck, Unplug, Youtube } from 'lucide-react';
-import { useTracking } from '../../context/TrackingContext';
 
 interface ScopeDescriptor {
   scope: string;
@@ -26,6 +25,7 @@ interface PlatformOAuthStatus {
 interface OAuthStatusPayload {
   ok: boolean;
   optional: boolean;
+  authenticated?: boolean;
   tokenEncryptionConfigured: boolean;
   platforms: {
     youtube: PlatformOAuthStatus;
@@ -34,7 +34,6 @@ interface OAuthStatusPayload {
 }
 
 export function OptionalOAuthCard() {
-  const { trackingId } = useTracking();
   const [status, setStatus] = useState<OAuthStatusPayload | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [busyPlatform, setBusyPlatform] = useState<'youtube' | 'instagram' | null>(null);
@@ -42,10 +41,8 @@ export function OptionalOAuthCard() {
 
   useEffect(() => {
     let cancelled = false;
-    const headers: Record<string, string> = {};
-    if (trackingId) headers['X-Tracking-Id'] = trackingId;
 
-    fetch('/api/private/oauth/status', { headers })
+    fetch('/api/private/oauth/status', { credentials: 'same-origin' })
       .then((r) => (r.ok ? r.json() : Promise.reject(new Error('status failed'))))
       .then((data: OAuthStatusPayload) => {
         if (!cancelled && data.ok) setStatus(data);
@@ -57,17 +54,16 @@ export function OptionalOAuthCard() {
     return () => {
       cancelled = true;
     };
-  }, [trackingId]);
+  }, []);
 
   async function handleAuthorize(platform: 'youtube' | 'instagram') {
     setBusyPlatform(platform);
     setFeedback(null);
     try {
-      const headers: Record<string, string> = {};
-      if (trackingId) headers['X-Tracking-Id'] = trackingId;
       const res = await fetch(`/api/private/oauth/${platform}/authorize`, {
         method: 'POST',
-        headers,
+        credentials: 'same-origin',
+        headers: { 'X-Requested-With': 'CreatorPulse' },
       });
       const data = (await res.json()) as { ok: boolean; error?: string };
       setFeedback(
@@ -85,11 +81,10 @@ export function OptionalOAuthCard() {
     setBusyPlatform(platform);
     setFeedback(null);
     try {
-      const headers: Record<string, string> = {};
-      if (trackingId) headers['X-Tracking-Id'] = trackingId;
       const res = await fetch(`/api/private/oauth/${platform}/disconnect`, {
         method: 'POST',
-        headers,
+        credentials: 'same-origin',
+        headers: { 'X-Requested-With': 'CreatorPulse' },
       });
       const data = (await res.json()) as { ok: boolean; note?: string; error?: string };
       setFeedback(data.note || data.error || 'Disconnected.');

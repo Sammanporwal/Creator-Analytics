@@ -86,15 +86,18 @@ TrackedChannelSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
 /**
  * 2. connectedAccounts
  * Optional OAuth connections storing strictly read-only scopes and AES-256-GCM encrypted tokens.
+ * Ownership is scoped strictly to an independent private `sessionOwnerId` — NEVER to a guest
+ * `trackingOwnerHash` (`X-Tracking-Id` cannot authorize private account access).
  */
 export interface IConnectedAccount extends Document {
-  trackingOwnerHash: string;
+  sessionOwnerId: string;
+  trackingOwnerHash?: string; // Legacy metadata only; never accepted for private authentication
   platform: SocialPlatform;
   externalAccountId: string;
   accountLabel: string;
   accountType?: 'personal' | 'creator' | 'business' | 'channel';
   scopes: string[];
-  accessTokenEncrypted: IEncryptedToken;
+  accessTokenEncrypted?: IEncryptedToken;
   refreshTokenEncrypted?: IEncryptedToken;
   tokenExpiresAt?: Date;
   status: 'active' | 'revoked' | 'expired' | 'error';
@@ -105,7 +108,8 @@ export interface IConnectedAccount extends Document {
 
 const ConnectedAccountSchema = new Schema<IConnectedAccount>(
   {
-    trackingOwnerHash: { type: String, required: true, index: true },
+    sessionOwnerId: { type: String, required: true, index: true },
+    trackingOwnerHash: { type: String, index: true },
     platform: { type: String, enum: ['youtube', 'instagram'], required: true },
     externalAccountId: { type: String, required: true, trim: true },
     accountLabel: { type: String, required: true, trim: true },
@@ -114,7 +118,8 @@ const ConnectedAccountSchema = new Schema<IConnectedAccount>(
       enum: ['personal', 'creator', 'business', 'channel'],
     },
     scopes: { type: [String], default: [] },
-    accessTokenEncrypted: { type: EncryptedTokenSchema, required: true },
+    // Optional so revocation can $unset both access and refresh tokens cleanly.
+    accessTokenEncrypted: { type: EncryptedTokenSchema },
     refreshTokenEncrypted: { type: EncryptedTokenSchema },
     tokenExpiresAt: { type: Date },
     status: {
@@ -127,10 +132,57 @@ const ConnectedAccountSchema = new Schema<IConnectedAccount>(
   { timestamps: true, collection: 'connectedAccounts' }
 );
 ConnectedAccountSchema.index(
-  { trackingOwnerHash: 1, platform: 1, externalAccountId: 1 },
+  { sessionOwnerId: 1, platform: 1, externalAccountId: 1 },
   { unique: true }
 );
-ConnectedAccountSchema.index({ trackingOwnerHash: 1, platform: 1, status: 1 });
+ConnectedAccountSchema.index({ sessionOwnerId: 1, platform: 1, status: 1 });
+
+/**
+ * 2b. privateSessions
+ * Independent private sessions created ONLY after legitimate OAuth callback completion.
+ * Stores SHA-256 digests of `cps_...` tokens — raw session tokens are NEVER persisted.
+ */
+export interface IPrivateSession extends Document {
+  tokenHash: string;
+  sessionOwnerId: string;
+  connectedAccountIds: mongoose.Types.ObjectId[];
+  platforms: SocialPlatform[];
+  status: 'active' | 'revoked' | 'expired';
+  rotationGeneration: number;
+  lastRotatedAt: Date;
+  expiresAt: Date;
+  revokedAt?: Date;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+const PrivateSessionSchema = new Schema<IPrivateSession>(
+  {
+    tokenHash: { type: String, required: true, unique: true, maxlength: 64 },
+    sessionOwnerId: { type: String, required: true, index: true, maxlength: 120 },
+    connectedAccountIds: {
+      type: [{ type: Schema.Types.ObjectId, ref: 'ConnectedAccount' }],
+      default: [],
+    },
+    platforms: {
+      type: [{ type: String, enum: ['youtube', 'instagram'] }],
+      default: [],
+    },
+    status: {
+      type: String,
+      enum: ['active', 'revoked', 'expired'],
+      default: 'active',
+      index: true,
+    },
+    rotationGeneration: { type: Number, default: 0, min: 0 },
+    lastRotatedAt: { type: Date, default: () => new Date() },
+    expiresAt: { type: Date, required: true },
+    revokedAt: { type: Date },
+  },
+  { timestamps: true, collection: 'privateSessions' }
+);
+PrivateSessionSchema.index({ sessionOwnerId: 1, status: 1 });
+PrivateSessionSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
 
 /**
  * 3. channelSnapshots
@@ -383,6 +435,8 @@ export interface IAuditLog extends Document {
     | 'oauth_disconnected'
     | 'oauth_revoked'
     | 'private_access_denied'
+    | 'private_session_revoked'
+    | 'cross_account_access_denied'
     | 'contact_inquiry_submitted';
   platform?: SocialPlatform;
   outcome: 'success' | 'denied' | 'failed';
@@ -403,6 +457,8 @@ const AuditLogSchema = new Schema<IAuditLog>(
         'oauth_disconnected',
         'oauth_revoked',
         'private_access_denied',
+        'private_session_revoked',
+        'cross_account_access_denied',
         'contact_inquiry_submitted',
       ],
       required: true,
@@ -455,6 +511,10 @@ export const TrackedChannelModel = getOrCreateModel<ITrackedChannel>(
 export const ConnectedAccountModel = getOrCreateModel<IConnectedAccount>(
   'ConnectedAccount',
   ConnectedAccountSchema
+);
+export const PrivateSessionModel = getOrCreateModel<IPrivateSession>(
+  'PrivateSession',
+  PrivateSessionSchema
 );
 export const ChannelSnapshotModel = getOrCreateModel<IChannelSnapshot>(
   'ChannelSnapshot',

@@ -67,6 +67,16 @@ export function generateOpaqueTrackingId(): string {
   return `cp_${crypto.randomBytes(32).toString('base64url')}`;
 }
 
+export function generatePrivateSessionToken(): string {
+  // Distinct `cps_` prefix + 32 CSPRNG bytes (256 bits) so private session tokens
+  // are structurally incompatible with guest `cp_` tracking IDs.
+  return `cps_${crypto.randomBytes(32).toString('base64url')}`;
+}
+
+export function isValidPrivateSessionTokenFormat(value: unknown): value is string {
+  return typeof value === 'string' && /^cps_[A-Za-z0-9_-]{43}$/.test(value);
+}
+
 export function generateOAuthToken(): string {
   return crypto.randomBytes(32).toString('base64url');
 }
@@ -75,9 +85,18 @@ export function sha256Hex(value: string): string {
   return crypto.createHash('sha256').update(value, 'utf8').digest('hex');
 }
 
-export function hmacSha256Hex(value: string): string {
+export function hashPrivateSessionToken(token: string): string {
+  return sha256Hex(`cp_private_session_v1:${token}`);
+}
+
+function derivePurposeKey(purpose: string): Buffer {
   const { key } = resolveEncryptionKey();
-  return crypto.createHmac('sha256', key).update(value, 'utf8').digest('hex');
+  return Buffer.from(crypto.hkdfSync('sha256', key, 'creatorpulse-v1', purpose, 32));
+}
+
+export function hmacSha256Hex(value: string, purpose = 'oauth-state'): string {
+  const derivedKey = derivePurposeKey(purpose);
+  return crypto.createHmac('sha256', derivedKey).update(value, 'utf8').digest('hex');
 }
 
 export function timingSafeEqualHex(a: string, b: string): boolean {
