@@ -466,7 +466,27 @@ const AuditLogSchema = new Schema<IAuditLog>(
     },
     platform: { type: String, enum: ['youtube', 'instagram'] },
     outcome: { type: String, enum: ['success', 'denied', 'failed'], required: true },
-    metadata: { type: Schema.Types.Mixed },
+    metadata: {
+      type: Schema.Types.Mixed,
+      validate: {
+        validator(val: unknown) {
+          if (val === undefined || val === null) return true;
+          if (typeof val !== 'object' || Array.isArray(val)) return false;
+          const entries = Object.entries(val as Record<string, unknown>);
+          if (entries.length > 16) return false;
+          return entries.every(([k, v]) => {
+            if (!k || k.startsWith('$') || k.includes('.')) return false;
+            return (
+              v === null ||
+              typeof v === 'boolean' ||
+              typeof v === 'number' ||
+              (typeof v === 'string' && v.length <= 200)
+            );
+          });
+        },
+        message: 'Audit log metadata must be a flat map of primitive values.',
+      },
+    },
   },
   { timestamps: { createdAt: true, updatedAt: false }, collection: 'auditLogs' }
 );
@@ -486,18 +506,19 @@ export interface IContactInquiry extends Document {
 
 const ContactInquirySchema = new Schema<IContactInquiry>(
   {
-    name: { type: String, required: true, trim: true },
-    email: { type: String, required: true, lowercase: true, trim: true },
-    company: { type: String, trim: true },
+    name: { type: String, required: true, trim: true, maxlength: 100 },
+    email: { type: String, required: true, lowercase: true, trim: true, maxlength: 160 },
+    company: { type: String, trim: true, maxlength: 120 },
     topic: {
       type: String,
       enum: ['early_access', 'studio_plan', 'technical', 'general'],
       default: 'general',
     },
-    message: { type: String, required: true, trim: true },
+    message: { type: String, required: true, trim: true, maxlength: 2000 },
   },
   { timestamps: true, collection: 'contactInquiries' }
 );
+ContactInquirySchema.index({ createdAt: 1 }, { expireAfterSeconds: 180 * 24 * 60 * 60 }); // 180-day inquiry retention
 
 function getOrCreateModel<T extends Document>(name: string, schema: Schema<T>): Model<T> {
   return (mongoose.models[name] as Model<T> | undefined) || mongoose.model<T>(name, schema);

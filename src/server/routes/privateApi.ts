@@ -32,6 +32,21 @@ const privateApiLimiter = createRateLimiter({
   name: 'private_api',
   windowMs: 60_000,
   max: 30,
+  failClosed: true,
+});
+
+const privateAuthLimiter = createRateLimiter({
+  name: 'private_auth_sensitive',
+  windowMs: 60_000,
+  max: 10,
+  failClosed: true,
+});
+
+const privateDestructiveLimiter = createRateLimiter({
+  name: 'private_destructive_ops',
+  windowMs: 60_000,
+  max: 10,
+  failClosed: true,
 });
 
 const platformParamSchema = z.enum(['youtube', 'instagram']);
@@ -257,7 +272,7 @@ privateApiRouter.all('/oauth/status', allowMethods(['GET']), privateApiLimiter, 
  * are configured on the server. Never fakes authorization, never creates mock sessions,
  * and never accepts guest tracking IDs as credentials.
  */
-privateApiRouter.all('/oauth/:platform/authorize', allowMethods(['POST']), privateApiLimiter, async (req, res) => {
+privateApiRouter.all('/oauth/:platform/authorize', allowMethods(['POST']), privateAuthLimiter, async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   const platformCheck = platformParamSchema.safeParse(req.params.platform);
   if (!platformCheck.success) {
@@ -309,7 +324,7 @@ privateApiRouter.all('/oauth/:platform/authorize', allowMethods(['POST']), priva
 privateApiRouter.all(
   '/oauth/:platform/disconnect',
   allowMethods(['POST']),
-  privateApiLimiter,
+  privateDestructiveLimiter,
   requirePrivateSession,
   async (req: AuthenticatedPrivateRequest, res) => {
     res.setHeader('Cache-Control', 'no-store');
@@ -383,7 +398,7 @@ privateApiRouter.all(
 /**
  * Revokes the caller's private session cookie immediately and marks the hashed session revoked in DB.
  */
-privateApiRouter.all('/session/logout', allowMethods(['POST']), privateApiLimiter, async (req, res) => {
+privateApiRouter.all('/session/logout', allowMethods(['POST']), privateAuthLimiter, async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   const rawToken = readPrivateSessionTokenFromCookies(req);
   try {

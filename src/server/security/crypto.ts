@@ -1,43 +1,73 @@
 import crypto from 'crypto';
-import { getServerEnv, hasStrongTokenEncryptionKey } from '../config/env.js';
+import {
+  getServerEnv,
+  hasStrong32ByteKey,
+  parseEncryptionKeyRing,
+} from '../config/env.js';
 
 /**
  * Server-side cryptographic utilities for:
- * - Opaque guest tracking identifier generation & SHA-256 hashing (plaintext never persisted in DB)
- * - AES-256-GCM authenticated encryption for OAuth access/refresh tokens at rest (with optional AAD binding)
- * - HMAC-SHA256 signing for OAuth state / CSRF tokens
+ * - Opaque guest tracking identifier generation & SHA-256 hashing
+ * - Distinct private session token (`cps_...`) generation & hashing
+ * - Versioned AES-256-GCM authenticated encryption for OAuth tokens at rest (with optional AAD)
+ * - Zero-downtime encryption key rotation (`reencryptSecret`)
+ * - Purpose-separated signing key (SIGNING_SECRET_KEY or HKDF-derived) for HMAC-SHA256
  * - Constant-time digest comparison
+ *
+ * Security rule: NEVER log raw keys, key material, or decrypted plaintext.
  */
 
 const EPHEMERAL_DEV_KEY = crypto.randomBytes(32);
 let warnedAboutEphemeralKey = false;
 
-function resolveEncryptionKey(): { key: Buffer; persistent: boolean; version: string } {
-  const { tokenEncryptionKey, isProduction } = getServerEnv();
-  if (tokenEncryptionKey) {
-    if (/^[0-9a-fA-F]{64}$/.test(tokenEncryptionKey)) {
-      return {
-        key: Buffer.from(tokenEncryptionKey, 'hex'),
-        persistent: true,
-        version: 'env-v1',
-      };
-    }
-    const asBase64 = Buffer.from(tokenEncryptionKey, 'base64');
-    if (asBase64.length === 32) {
-      return {
-        key: asBase64,
-        persistent: true,
-        version: 'env-v1',
-      };
-    }
-    if (isProduction) {
-      throw new Error('TOKEN_ENCRYPTION_KEY must be a 32-byte hex (64 chars) or base64 value in production.');
+export interface ResolvedKeyRing {
+  keys: Map<string, Buffer>;
+  activeVersion: string;
+  persistent: boolean;
+}
+
+function decode32ByteKey(rawKey: string): Buffer {
+  if (/^[0-9a-fA-F]{64}$/.test(rawKey)) {
+    return Buffer.from(rawKey, 'hex');
+  }
+  const asBase64 = Buffer.from(rawKey, 'base64');
+  if (asBase64.length === 32) {
+    return asBase64;
+  }
+  throw new Error('Encryption key must be a 32-byte hex (64 chars) or base64 value.');
+}
+
+function resolveKeyRing(override?: ResolvedKeyRing): ResolvedKeyRing {
+  if (override) return override;
+
+  const env = getServerEnv();
+  const parsed = parseEncryptionKeyRing(
+    env.tokenEncryptionKeysRaw,
+    env.tokenEncryptionKey,
+    env.tokenEncryptionActiveVersion
+  );
+
+  if (parsed.errors.length > 0) {
+    throw new Error(`Invalid encryption key configuration: ${parsed.errors[0]}`);
+  }
+
+  if (parsed.entries.length > 0 && parsed.activeVersion) {
+    const keys = new Map<string, Buffer>();
+    for (const entry of parsed.entries) {
+      keys.set(entry.version, decode32ByteKey(entry.key));
     }
     return {
-      key: crypto.createHash('sha256').update(tokenEncryptionKey, 'utf8').digest(),
-      persistent: false,
-      version: 'dev-derived',
+      keys,
+      activeVersion: parsed.activeVersion,
+      persistent: true,
     };
+  }
+
+  // Never allow insecure ephemeral fallback in production.
+  if (env.isProduction) {
+    throw new Error(
+      'TOKEN_ENCRYPTION_KEY (or TOKEN_ENCRYPTION_KEYS) is required in production. Refusing to use ephemeral key.'
+    );
   }
 
   if (!warnedAboutEphemeralKey) {
@@ -50,26 +80,60 @@ function resolveEncryptionKey(): { key: Buffer; persistent: boolean; version: st
         event: 'server_config_warning',
         meta: {
           message:
-            'TOKEN_ENCRYPTION_KEY is not configured; using ephemeral in-memory key. Persistent OAuth token storage remains disabled.',
+            'TOKEN_ENCRYPTION_KEY is not configured; using ephemeral in-memory dev key. Persistent OAuth token storage remains disabled.',
         },
       })
     );
   }
-  return { key: EPHEMERAL_DEV_KEY, persistent: false, version: 'ephemeral-dev' };
+
+  return {
+    keys: new Map([['ephemeral-dev', EPHEMERAL_DEV_KEY]]),
+    activeVersion: 'ephemeral-dev',
+    persistent: false,
+  };
+}
+
+function resolveSigningMasterKey(override?: ResolvedKeyRing): Buffer {
+  const env = getServerEnv();
+  if (!override && env.signingSecretKey) {
+    if (!hasStrong32ByteKey(env.signingSecretKey)) {
+      throw new Error('SIGNING_SECRET_KEY must be a valid 32-byte hex or base64 value.');
+    }
+    return decode32ByteKey(env.signingSecretKey);
+  }
+
+  if (!override && env.isProduction && !env.tokenEncryptionKey && !env.tokenEncryptionKeysRaw) {
+    throw new Error('Signing key material is unavailable in production.');
+  }
+
+  const ring = resolveKeyRing(override);
+  const activeKey = ring.keys.get(ring.activeVersion);
+  if (!activeKey) {
+    throw new Error('Active key not found for signing key derivation.');
+  }
+  // Cryptographically distinct from the AES encryption key via HKDF.
+  return Buffer.from(crypto.hkdfSync('sha256', activeKey, 'creatorpulse-signing-v1', 'hmac-master', 32));
 }
 
 export function isPersistentTokenEncryptionConfigured(): boolean {
-  return hasStrongTokenEncryptionKey(getServerEnv().tokenEncryptionKey);
+  const env = getServerEnv();
+  const parsed = parseEncryptionKeyRing(
+    env.tokenEncryptionKeysRaw,
+    env.tokenEncryptionKey,
+    env.tokenEncryptionActiveVersion
+  );
+  return parsed.entries.length > 0 && parsed.errors.length === 0;
+}
+
+export function getActiveEncryptionKeyVersion(override?: ResolvedKeyRing): string {
+  return resolveKeyRing(override).activeVersion;
 }
 
 export function generateOpaqueTrackingId(): string {
-  // 32 CSPRNG bytes -> 43 base64url chars (256 bits of entropy).
   return `cp_${crypto.randomBytes(32).toString('base64url')}`;
 }
 
 export function generatePrivateSessionToken(): string {
-  // Distinct `cps_` prefix + 32 CSPRNG bytes (256 bits) so private session tokens
-  // are structurally incompatible with guest `cp_` tracking IDs.
   return `cps_${crypto.randomBytes(32).toString('base64url')}`;
 }
 
@@ -89,13 +153,15 @@ export function hashPrivateSessionToken(token: string): string {
   return sha256Hex(`cp_private_session_v1:${token}`);
 }
 
-function derivePurposeKey(purpose: string): Buffer {
-  const { key } = resolveEncryptionKey();
-  return Buffer.from(crypto.hkdfSync('sha256', key, 'creatorpulse-v1', purpose, 32));
-}
-
-export function hmacSha256Hex(value: string, purpose = 'oauth-state'): string {
-  const derivedKey = derivePurposeKey(purpose);
+export function hmacSha256Hex(
+  value: string,
+  purpose = 'oauth-state',
+  override?: ResolvedKeyRing
+): string {
+  const masterSigningKey = resolveSigningMasterKey(override);
+  const derivedKey = Buffer.from(
+    crypto.hkdfSync('sha256', masterSigningKey, 'creatorpulse-v1', purpose, 32)
+  );
   return crypto.createHmac('sha256', derivedKey).update(value, 'utf8').digest('hex');
 }
 
@@ -117,17 +183,25 @@ export interface EncryptedSecretPayload {
 }
 
 /**
- * Encrypts a secret using AES-256-GCM.
- * Pass `aad` (e.g. `${trackingOwnerHash}:${platform}`) to bind the ciphertext to its owner & provider,
- * preventing cross-record ciphertext substitution attacks.
+ * Encrypts a secret using the active AES-256-GCM key version.
+ * Pass `aad` (e.g. `${sessionOwnerId}:${platform}`) to prevent cross-record ciphertext substitution.
  */
-export function encryptSecret(plaintext: string, aad?: string): EncryptedSecretPayload {
+export function encryptSecret(
+  plaintext: string,
+  aad?: string,
+  override?: ResolvedKeyRing
+): EncryptedSecretPayload {
   if (!plaintext) {
     throw new Error('Cannot encrypt empty secret.');
   }
-  const { key, version } = resolveEncryptionKey();
+  const ring = resolveKeyRing(override);
+  const activeKey = ring.keys.get(ring.activeVersion);
+  if (!activeKey) {
+    throw new Error('Active encryption key version is missing from key ring.');
+  }
+
   const iv = crypto.randomBytes(12);
-  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const cipher = crypto.createCipheriv('aes-256-gcm', activeKey, iv);
   if (aad) {
     cipher.setAAD(Buffer.from(aad, 'utf8'));
   }
@@ -138,17 +212,31 @@ export function encryptSecret(plaintext: string, aad?: string): EncryptedSecretP
     ciphertext: encrypted.toString('base64'),
     iv: iv.toString('base64'),
     authTag: authTag.toString('base64'),
-    keyVersion: version,
+    keyVersion: ring.activeVersion,
   };
 }
 
-export function decryptSecret(payload: EncryptedSecretPayload, aad?: string): string {
-  const { key } = resolveEncryptionKey();
+/**
+ * Decrypts a secret by selecting the exact key matching `payload.keyVersion`.
+ * Safely rejects unknown key versions, tampered tags, or mismatched AAD.
+ */
+export function decryptSecret(
+  payload: EncryptedSecretPayload,
+  aad?: string,
+  override?: ResolvedKeyRing
+): string {
+  const ring = resolveKeyRing(override);
+  const key = ring.keys.get(payload.keyVersion);
+  if (!key) {
+    throw new Error(`Encryption key version "${payload.keyVersion}" is unavailable for decryption.`);
+  }
+
   const iv = Buffer.from(payload.iv, 'base64');
   const authTag = Buffer.from(payload.authTag, 'base64');
   if (iv.length !== 12 || authTag.length !== 16) {
     throw new Error('Invalid encrypted payload metadata.');
   }
+
   const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
   if (aad) {
     decipher.setAAD(Buffer.from(aad, 'utf8'));
@@ -159,4 +247,22 @@ export function decryptSecret(payload: EncryptedSecretPayload, aad?: string): st
     decipher.final(),
   ]);
   return decrypted.toString('utf8');
+}
+
+/**
+ * Safely rotates an encrypted secret payload from an older key version to the active key version
+ * without exposing plaintext outside this function.
+ */
+export function reencryptSecret(
+  payload: EncryptedSecretPayload,
+  aad?: string,
+  override?: ResolvedKeyRing
+): { payload: EncryptedSecretPayload; rotated: boolean } {
+  const ring = resolveKeyRing(override);
+  if (payload.keyVersion === ring.activeVersion) {
+    return { payload, rotated: false };
+  }
+  const plaintext = decryptSecret(payload, aad, ring);
+  const nextPayload = encryptSecret(plaintext, aad, ring);
+  return { payload: nextPayload, rotated: true };
 }

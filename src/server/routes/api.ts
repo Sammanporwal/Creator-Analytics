@@ -26,12 +26,14 @@ const globalApiLimiter = createRateLimiter({
   name: 'api_global',
   windowMs: 60_000,
   max: 120,
+  failClosed: false,
 });
 
 const contactLimiter = createRateLimiter({
   name: 'contact_form',
   windowMs: 60_000,
   max: 5,
+  failClosed: true,
 });
 
 apiRouter.use(globalApiLimiter);

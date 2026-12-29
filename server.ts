@@ -4,10 +4,11 @@ import express, { type Request, type Response, type NextFunction } from 'express
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { getServerEnv } from './src/server/config/env.js';
+import { assertProductionEnv, getServerEnv, validateProductionEnv } from './src/server/config/env.js';
 import { disconnectMongoDB } from './src/server/db/mongoose.js';
 import { apiRouter } from './src/server/routes/api.js';
 import { logSecurityEvent } from './src/server/security/logger.js';
+import { disconnectRedis } from './src/server/security/redis.js';
 import {
   clientLogKey,
   resolveSafeOrigin,
@@ -25,6 +26,13 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const env = getServerEnv();
+
+// Fail fast in production if required security/environment variables are missing or invalid.
+assertProductionEnv(env);
+const envCheck = validateProductionEnv(env);
+for (const warning of envCheck.warnings) {
+  logSecurityEvent('warn', 'server_config_warning', { message: warning });
+}
 
 function escapeHtml(value: string): string {
   return value
@@ -294,20 +302,45 @@ async function createServer() {
   server.headersTimeout = Math.min(env.requestTimeoutMs + 2000, 20_000);
   server.keepAliveTimeout = 5000;
 
-  const shutdown = (signal: string) => {
-    console.log(JSON.stringify({ ts: new Date().toISOString(), level: 'info', event: 'shutdown', signal }));
+  let shuttingDown = false;
+  const shutdown = (signal: string, exitCode = 0) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(
+      JSON.stringify({
+        ts: new Date().toISOString(),
+        level: exitCode === 0 ? 'info' : 'error',
+        category: 'security',
+        event: 'shutdown',
+        signal,
+      })
+    );
     server.close(async () => {
-      await disconnectMongoDB().catch(() => undefined);
-      process.exit(0);
+      await Promise.allSettled([disconnectMongoDB(), disconnectRedis()]);
+      process.exit(exitCode);
     });
-    setTimeout(() => process.exit(1), 5000).unref();
+    setTimeout(() => process.exit(exitCode === 0 ? 1 : exitCode), 5000).unref();
   };
 
-  process.on('SIGTERM', () => shutdown('SIGTERM'));
-  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('SIGTERM', () => shutdown('SIGTERM', 0));
+  process.on('SIGINT', () => shutdown('SIGINT', 0));
+  process.on('unhandledRejection', (reason) => {
+    logSecurityEvent('error', 'api_error', {
+      source: 'unhandledRejection',
+      errorName: reason instanceof Error ? reason.name : 'UnhandledRejection',
+    });
+    shutdown('unhandledRejection', 1);
+  });
+  process.on('uncaughtException', (err) => {
+    logSecurityEvent('error', 'api_error', {
+      source: 'uncaughtException',
+      errorName: err?.name || 'UncaughtException',
+    });
+    shutdown('uncaughtException', 1);
+  });
 }
 
 createServer().catch((err) => {
-  console.error('Failed to start server:', err instanceof Error ? err.name : 'StartupError');
+  console.error('Failed to start server:', err instanceof Error ? `${err.name}: ${err.message}` : 'StartupError');
   process.exit(1);
 });

@@ -1,6 +1,6 @@
 # CreatorPulse Security & Production Hardening Guide
 
-This document describes the production architecture, Cloudflare WAF readiness, MongoDB Atlas configuration, secret management, OAuth security controls, and deployment checklist for **CreatorPulse** (privacy-first public YouTube & Instagram analytics with **No Mandatory Login + Optional OAuth**).
+This document describes the production architecture, environment configuration, encryption key rotation, Redis distributed rate limiting, MongoDB Atlas security/transactions, Cloudflare WAF readiness, and deployment checklist for **CreatorPulse** (privacy-first public YouTube & Instagram analytics with **No Mandatory Login + Optional OAuth**).
 
 > No application is completely invulnerable. Security requires layered controls across edge, origin, database, secrets, and ongoing monitoring.
 
@@ -8,143 +8,134 @@ This document describes the production architecture, Cloudflare WAF readiness, M
 
 ## 1. Architecture Summary
 
-- **Frontend:** React 19 + Vite SPA (zero secrets bundled; strict `no-store` on API responses)
-- **Backend:** Express 4 Node.js server (`server.ts`, port `3000`)
-- **Database:** MongoDB Atlas via Mongoose (`strictQuery`, `sanitizeFilter`, TLS enforced for SRV/production)
-- **Access Model:**
-  - **Guest Public Tracking:** Cryptographically random opaque tracking keys (`cp_<32-byte-base64url>`). Only the SHA-256 hash (`trackingOwnerHash`) is stored server-side. Tracking keys are sent via `X-Tracking-Id` request header (or `#track=` hash fragment on restore links, never query strings).
-  - **Optional OAuth:** Separate `/api/private/*` router requiring an active, non-expired encrypted OAuth grant. Read-only scopes only. Zero social media passwords collected.
+- **Frontend:** React 19 + Vite 8 SPA (zero secrets bundled; `Cache-Control: no-store` on API responses)
+- **Backend:** Node.js + Express 4 server (`server.ts` compiled to `server.js` via `npm run build:server` for `node server.js`)
+- **Database:** MongoDB Atlas via Mongoose (`strictQuery`, `sanitizeFilter`, TLS enforced for SRV/production, atomic multi-document transactions for cascade deletes)
+- **Distributed Rate Limiting:** Redis (`ioredis`) with atomic Lua fixed-window counters and fail-closed outage handling for sensitive operations
+- **Access Model (Phase 1 isolated):**
+  - **Guest Public Tracking (`/api/public/*`):** Opaque `cp_...` keys sent via `X-Tracking-Id` (SHA-256 hashed server-side; never valid for private routes).
+  - **Private OAuth Sessions (`/api/private/*`):** Independent `cps_...` 256-bit tokens delivered exclusively via `HttpOnly` cookies (`__Host-cp_session` with `Secure; SameSite=None; Partitioned; Path=/` in production/HTTPS), hashed in `privateSessions`, with rotation and revocation. **Live Google/Meta OAuth callbacks are not yet implemented.**
 
 ---
 
-## 2. Cloudflare WAF & Reverse-Proxy Readiness
+## 2. Environment Variable Configuration Guide
 
-### Required Cloudflare Settings
-1. **DNS & Proxy Mode:**
-   - Proxy public web records (`@`, `www`) through Cloudflare (**Orange Cloud**).
-   - Never expose the raw origin IP in public DNS records (`A`/`AAAA`/`TXT`).
-   - Add **CAA** records restricting certificate issuance to your chosen CA (e.g., Let's Encrypt / Google Trust Services).
-   - Enable **DNSSEC**.
-2. **SSL/TLS & HTTPS:**
-   - Set SSL/TLS encryption mode to **Full (strict)**.
-   - Install a **Cloudflare Origin CA certificate** on the origin / load balancer (do not use Flexible mode).
-   - Enable **Always Use HTTPS** and **Automatic HTTPS Rewrites**.
-   - Minimum TLS version: **TLS 1.2** (prefer **TLS 1.3** enabled).
-   - Enable **HSTS** in Cloudflare once HTTPS is confirmed across all subdomains (`max-age=31536000; includeSubDomains; preload`).
-3. **WAF Managed Rules & Bot Protection:**
-   - Enable **Cloudflare Managed Ruleset** and **OWASP Core Ruleset**.
-   - Enable **Bot Fight Mode** (or **Super Bot Fight Mode** on Pro/Business plans).
-   - Configure custom WAF rule blocking requests with suspicious traversal/operator payloads (`$gt`, `$where`, `__proto__`, `../`) hitting `/api/*`.
-4. **Edge Rate Limiting Rules (in addition to origin rate limits):**
-   - `/api/public/tracking/session` (`POST`): max **10 req / min / IP**
-   - `/api/public/channels/track` (`POST`): max **15 req / min / IP**
-   - `/api/contact` (`POST`): max **5 req / min / IP**
-   - `/api/private/*`: max **30 req / min / IP**
-5. **Origin Firewall & Trusted Headers:**
-   - Restrict origin inbound firewall rules on port `80`/`443` exclusively to published Cloudflare IPv4/IPv6 ranges (or Cloudflare Tunnel `cloudflared`).
-   - Set `TRUST_CLOUDFLARE_HEADERS=true` **only** after origin traffic is locked strictly behind Cloudflare. Otherwise keep `TRUST_CLOUDFLARE_HEADERS=false`.
-   - Set `TRUST_PROXY=1` (or exact hop count) **when** running behind a trusted single-hop reverse proxy (defaults to `false` / fail-closed when unset so direct callers cannot spoof `X-Forwarded-For`), and set `ALLOWED_HOSTS` / `ALLOWED_ORIGINS` to your production domain(s).
+Required in `NODE_ENV=production` (startup fails fast if missing or invalid):
 
----
+| Variable | Requirement | Purpose |
+|---|---|---|
+| `NODE_ENV` | `production` | Enables strict startup validation, production CSP, HSTS, Secure cookies, and TLS checks. |
+| `APP_URL` | Exact `https://` origin (no path, no localhost) | Canonical SEO tags, `sitemap.xml`, `robots.txt`, CSRF checks, and OAuth redirect URI validation. |
+| `ALLOWED_HOSTS` | Comma-separated exact hostnames (no `*`) | Prevents `Host` header poisoning. |
+| `ALLOWED_ORIGINS` | Comma-separated exact `https://` origins (no `*`) | Strict browser CSRF `Origin` allowlist for state-changing API requests. |
+| `TOKEN_ENCRYPTION_KEY` | 32-byte hex (64 chars) or base64 | Required unless `TOKEN_ENCRYPTION_KEYS` is set. No ephemeral fallback in production. |
 
-## 3. Security Headers (Origin-Level)
+Recommended / Optional:
 
-Configured in `server.ts`:
-- `Content-Security-Policy` with **per-request cryptographic nonce** on scripts (`script-src 'self' 'nonce-<nonce>'` in production — zero `unsafe-eval`, zero script `unsafe-inline`). Note: `style-src` includes `'unsafe-inline'` and `https://fonts.googleapis.com` solely for Tailwind/Recharts runtime style attributes and Google Fonts.
-- `Strict-Transport-Security: max-age=31536000; includeSubDomains; preload` (production HTTPS only).
-- `X-Content-Type-Options: nosniff`.
-- `Referrer-Policy: strict-origin-when-cross-origin`.
-- `Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=(), interest-cohort=()`.
-- `Cross-Origin-Opener-Policy: same-origin-allow-popups`.
-- `Cross-Origin-Resource-Policy: same-origin`.
-- `frame-ancestors 'self'` in production (configurable via `CSP_FRAME_ANCESTORS`).
-- `X-Robots-Tag: noindex, nofollow` on `/app`, `/app/*`, `/login`, `/register`, and `/api/*`.
-- `Cache-Control: no-store` on all `/api/*` responses.
-- `X-Powered-By` disabled.
+| Variable | Purpose |
+|---|---|
+| `TOKEN_ENCRYPTION_KEYS` | Multi-version key ring (`v2:<key>,v1:<key>` or JSON `{"v2":"<key>","v1":"<key>"}`) for zero-downtime key rotation. |
+| `TOKEN_ENCRYPTION_ACTIVE_VERSION` | Active key version label used for all new encryptions. |
+| `SIGNING_SECRET_KEY` | Separate 32-byte key for HMAC-SHA256 signing (must differ from encryption keys). |
+| `MONGODB_URI` | MongoDB Atlas SRV URI (`mongodb+srv://...`) using a least-privilege database user. |
+| `REDIS_URL` | Redis TLS URI (`rediss://...`) for distributed rate limiting (and future BullMQ). |
+| `TRUST_PROXY` | Set to exact hop count (`1`) behind a reverse proxy. Defaults to `false` (fail-closed). |
+| `TRUST_CLOUDFLARE_HEADERS` | Set `true` **only** when origin inbound ports are strictly locked to Cloudflare IP ranges. |
+| `CSP_FRAME_ANCESTORS` | Optional override for CSP `frame-ancestors` (defaults to `'self'` in production). |
+| `REQUEST_TIMEOUT_MS` | HTTP request timeout (`3000`–`60000`, default `15000`). |
+| `YOUTUBE_API_KEY` | Server-side YouTube Data API v3 key (optional). |
+| `YOUTUBE_CLIENT_ID` / `YOUTUBE_CLIENT_SECRET` | Optional Google OAuth credentials (future Phase 3). |
+| `INSTAGRAM_APP_ID` / `INSTAGRAM_APP_SECRET` | Optional Meta OAuth credentials (future Phase 3). |
 
 ---
 
-## 4. Guest Tracking & Data Retention
+## 3. Encryption Key Rotation Guide
 
-- Tracking IDs use 256 bits of CSPRNG entropy (`crypto.randomBytes(32)`).
-- Only the SHA-256 digest (`trackingOwnerHash`) is persisted in MongoDB.
-- Guest tracking IDs are never accepted in URL query parameters.
-- Per-owner cap: **25 tracked channels** maximum (`MAX_TRACKED_CHANNELS_PER_OWNER`).
-- Removing a tracked channel cascades deletion of associated `channelSnapshots`, `contentSnapshots`, `contentItems`, and `syncJobs`.
-- Automatic MongoDB TTL retention indexes:
-  - `trackedChannels`: rolling **180 days** (`expiresAt`)
-  - `auditLogs`: **90 days** (`createdAt`)
-  - `syncJobs`: **30 days** (`createdAt`)
-- Public channel handles are **not** secrets and never unlock private OAuth metrics.
+`src/server/security/crypto.ts` supports versioned AES-256-GCM key rings with optional AAD binding (`${sessionOwnerId}:${platform}`). Encryption and signing keys are always distinct (dedicated `SIGNING_SECRET_KEY` or HKDF-derived signing key).
 
----
+### Generate a 32-byte key
+```bash
+node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
+```
 
-## 5. MongoDB Atlas Security & Recovery
+### Zero-Downtime Rotation Steps
+1. Generate a new 32-byte key (`v2`).
+2. Update server secrets keeping the old key (`v1`) for decryption:
+   - `TOKEN_ENCRYPTION_KEYS="v2:<NEW_KEY>,v1:<OLD_KEY>"`
+   - `TOKEN_ENCRYPTION_ACTIVE_VERSION="v2"`
+3. Deploy/restart. All **new** encryptions use `v2`; existing `v1` tokens continue decrypting seamlessly.
+4. Run a background maintenance job calling `reencryptSecret(payload, aad)` on each stored `connectedAccounts` token document and persisting the returned `v2` payload.
+5. Verify zero remaining documents reference `keyVersion: "v1"`.
+6. Remove `v1` from `TOKEN_ENCRYPTION_KEYS` and redeploy.
 
-1. **Network Access:** Use IP Allowlist containing only your app server static egress IPs, or PrivateLink / VPC Peering. **Never** leave `0.0.0.0/0` enabled in production.
-2. **Database User (Least Privilege):**
-   - Create a dedicated app user with `readWrite` strictly on the CreatorPulse database only (no `atlasAdmin`, no `dbAdminAnyDatabase`).
-   - Use a long random password stored exclusively in your secrets manager (`MONGODB_URI`).
-3. **Encryption & TLS:**
-   - MongoDB Atlas enforces TLS 1.2+ and encryption at rest by default; `src/server/db/mongoose.ts` also enforces `tls: true` for `mongodb+srv://` and production.
-4. **Automated Backups & Recovery Procedure:**
-   - Enable **Atlas Cloud Backups** with daily snapshots and continuous point-in-time recovery (PITR) for production clusters.
-   - Retain daily snapshots for at least 30 days and weekly snapshots for 12 weeks.
-   - **Recovery Drill (run quarterly):**
-     1. Restore the latest snapshot into an isolated staging cluster.
-     2. Run integrity checks verifying indexes (`trackedChannels`, `connectedAccounts`, `channelSnapshots`, `contentItems`, `contentSnapshots`, `syncJobs`, `auditLogs`).
-     3. Verify application startup against the staging URI and confirm `/api/health` returns `200`.
-     4. Document Recovery Time Objective (RTO) and Recovery Point Objective (RPO) results.
+**Signing key rotation:** Update `SIGNING_SECRET_KEY` during a low-traffic window; short-lived OAuth `state` parameters expire within 10 minutes. Never reuse an encryption key as `SIGNING_SECRET_KEY`.
 
 ---
 
-## 6. OAuth Security Readiness (Google & Meta)
+## 4. Redis Security Configuration Guide
 
-Shared primitives live in `src/server/security/oauth.ts`:
-- Official authorization endpoints only (no password collection).
-- **PKCE (`S256`)** code verifier and challenge generation.
-- **HMAC-SHA256 signed `state`** parameter bound to platform and `trackingOwnerHash` with 10-minute expiration.
-- Exact **redirect URI** allowlist matching `APP_URL` + exact callback path (`/auth/callback/youtube` or `/auth/callback/instagram`) with HTTPS required in production.
-- **Minimum read-only scopes** enforced by `ALLOWED_READONLY_SCOPES`.
-- **AES-256-GCM authenticated encryption** with optional AAD binding (`encryptSecret(token, `${ownerHash}:${platform}`)`) for tokens at rest.
-- **Revocation / Disconnect** clears `refreshTokenEncrypted` and marks the connection `revoked`.
-- Tokens, secrets, and `X-Tracking-Id` values are automatically redacted from structured security logs.
-
----
-
-## 7. Secret Management & Rotation Procedure
-
-- Keep secrets strictly in your hosting platform's secret manager (never commit `.env` files or prefix private secrets with `VITE_`).
-- Use `.env.example` with placeholders only.
-- **Generate a strong `TOKEN_ENCRYPTION_KEY`:**
-  ```bash
-  node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
-  ```
-- **Rotation Procedure:**
-  1. **`MONGODB_URI`:** Create a second Atlas DB user with identical `readWrite` permissions, update `MONGODB_URI`, redeploy/restart, confirm connectivity, then delete the old Atlas DB user.
-  2. **`YOUTUBE_API_KEY`:** Create a new restricted API key (YouTube Data API v3 only, egress IP restricted), update env var, redeploy, verify, then revoke old key.
-  3. **OAuth Client Secrets:** Generate a new secret in Google Cloud / Meta App Dashboard, update env var, redeploy, verify, then remove the old secret.
-  4. **`TOKEN_ENCRYPTION_KEY`:** Introduce a new key version (`env-v2`), re-encrypt stored `connectedAccounts` payloads (verifying AAD), update active key version, then retire `env-v1`.
+- Use **TLS (`rediss://`)** in production (plain `redis://` triggers a startup warning in production).
+- Enable Redis **AUTH / ACL** with a dedicated least-privilege app user restricted to key prefix `cp:rl:*` (and queue prefixes when BullMQ is enabled).
+- Place Redis inside a private VPC / subnet — never expose port `6379`/`6380` to the public internet.
+- **Rate-Limit Policies & Outage Handling:**
+  - `api_global`: 120/min (`failClosed: false` — degrades to bounded non-evicting local limiter)
+  - `public_read`: 60/min (`failClosed: false`)
+  - `public_write`: 15/min (`failClosed: true` -> `503` on Redis outage)
+  - `public_session_create`: 10/min (`failClosed: true` -> `503`)
+  - `contact_form`: 5/min (`failClosed: true` -> `503`)
+  - `private_api`: 30/min (`failClosed: true` -> `503`)
+  - `private_auth_sensitive` (authorize/logout): 10/min (`failClosed: true` -> `503`)
+  - `destructive_ops` / `private_destructive_ops`: 10/min (`failClosed: true` -> `503`)
+- Raw Redis errors, hosts, and credentials are never logged or returned to clients.
 
 ---
 
-## 8. Monitoring & Structured Logging
+## 5. MongoDB Atlas Security & Integrity Guide
 
-- `src/server/security/logger.ts` emits single-line JSON security events with automatic redaction of tokens, secrets, cookies, API keys, tracking keys, emails, and message bodies.
-- Events tracked: `rate_limit_exceeded`, `nosql_injection_blocked`, `csrf_origin_rejected`, `method_not_allowed`, `malformed_json`, `unauthorized_private_access`, `invalid_tracking_id`, `tracking_limit_reached`, `oauth_state_invalid`, `oauth_redirect_rejected`, `oauth_revoked`, `api_error`, and `suspicious_activity_threshold`.
-- Route container stdout/stderr to a log aggregator (e.g., Cloud Logging, Datadog, Grafana Loki) with alerts on spikes in `rate_limit_exceeded`, `nosql_injection_blocked`, `csrf_origin_rejected`, and `suspicious_activity_threshold`.
+1. **Network Access:** Restrict IP Allowlist strictly to server egress IPs or VPC Peering / PrivateLink. Never allow `0.0.0.0/0` in production.
+2. **Least-Privilege User:** Grant `readWrite` strictly on the CreatorPulse database only.
+3. **TLS & Query Safety:** `src/server/db/mongoose.ts` enforces `strictQuery: true`, `sanitizeFilter: true`, URI scheme checks, and `tls: true` for `mongodb+srv://` and production.
+4. **Transactions:** `src/server/db/transactions.ts` executes tracked-channel removal and cascading deletes of `channelSnapshots`, `contentSnapshots`, `contentItems`, `syncJobs`, and `auditLogs` inside a multi-document MongoDB transaction (requires replica set / Atlas).
+5. **Ownership Isolation:** `trackedChannels` use `trackingOwnerHash`; `connectedAccounts` and `privateSessions` use independent `sessionOwnerId`.
+6. **TTL Retention Indexes:**
+   - `privateSessions.expiresAt` (`expireAfterSeconds: 0`)
+   - `trackedChannels.expiresAt` (`expireAfterSeconds: 0`, 180-day rolling)
+   - `contactInquiries.createdAt` (180 days)
+   - `auditLogs.createdAt` (90 days)
+   - `syncJobs.createdAt` (30 days)
+7. **Automated Backups & Recovery Drill:** Enable Atlas Cloud Backups + continuous point-in-time recovery (PITR). Run quarterly restore drills into an isolated staging cluster and verify indexes + `/api/health`.
 
 ---
 
-## 9. Production Deployment Checklist
+## 6. Cloudflare WAF & Reverse-Proxy Readiness
 
-- [ ] `NODE_ENV=production` and `APP_URL=https://<your-domain>` configured.
-- [ ] `ALLOWED_HOSTS` and `ALLOWED_ORIGINS` set strictly to production domain(s).
-- [ ] `TRUST_PROXY` matches exact reverse-proxy hop count.
-- [ ] `TRUST_CLOUDFLARE_HEADERS=true` set **only** when origin firewall restricts traffic to Cloudflare IP ranges.
-- [ ] `TOKEN_ENCRYPTION_KEY` set to a 32-byte random hex/base64 secret.
-- [ ] MongoDB Atlas IP allowlist restricted, least-privilege user active, Cloud Backups + PITR enabled.
-- [ ] Redis TLS (`rediss://`) configured and BullMQ rate limiter upgraded to Redis-backed store before scaling horizontally.
-- [ ] Cloudflare SSL/TLS set to **Full (strict)**, Origin CA installed, Managed WAF + OWASP + Bot Fight Mode + Edge Rate Limits enabled.
-- [ ] `bun audit` / dependency scan clean in CI.
-- [ ] Security headers, rate limits, 401 private guards, 405 method guards, and 400 NoSQLi/CSRF guards verified in staging.
+1. Proxy `@` and `www` through Cloudflare (Orange Cloud); hide raw origin IP; add **CAA** records; enable **DNSSEC**.
+2. SSL/TLS mode: **Full (strict)** with a Cloudflare Origin CA certificate, TLS 1.2+, Always Use HTTPS, and HSTS.
+3. Enable **Cloudflare Managed Ruleset**, **OWASP Core Ruleset**, and **Bot Fight Mode**.
+4. Mirror edge rate-limit rules for `/api/public/tracking/session`, `/api/public/channels/track`, `/api/contact`, and `/api/private/*`.
+5. Lock origin firewall ports `80`/`443` strictly to published Cloudflare IP ranges (or Cloudflare Tunnel) **before** enabling `TRUST_CLOUDFLARE_HEADERS=true`.
+
+---
+
+## 7. Production Build & Startup
+
+```bash
+npm run build:all   # Builds Vite frontend (dist/) + bundles server.ts -> server.js
+npm run start       # Runs: node server.js (strict env check + graceful shutdown)
+```
+
+`server.ts` attaches `SIGTERM`, `SIGINT`, `unhandledRejection`, and `uncaughtException` handlers to close HTTP, MongoDB, and Redis connections cleanly.
+
+---
+
+## 8. Production Deployment Checklist
+
+- [ ] `NODE_ENV=production`, `APP_URL=https://<domain>`, `ALLOWED_HOSTS`, and `ALLOWED_ORIGINS` configured.
+- [ ] `TOKEN_ENCRYPTION_KEYS` / `TOKEN_ENCRYPTION_KEY` (32-byte) and separate `SIGNING_SECRET_KEY` set in secrets manager.
+- [ ] `TRUST_PROXY` matches exact reverse-proxy hop count (`1` for single proxy/Cloud Run).
+- [ ] `TRUST_CLOUDFLARE_HEADERS=true` set **only** after origin firewall restricts traffic to Cloudflare IP ranges.
+- [ ] `MONGODB_URI` points to Atlas replica set with IP allowlist, least-privilege user, TLS, and PITR backups enabled.
+- [ ] `REDIS_URL` uses TLS (`rediss://`) with ACL auth inside private networking.
+- [ ] Cloudflare SSL/TLS **Full (strict)**, Managed WAF, OWASP ruleset, Bot Fight Mode, and edge rate limits active.
+- [ ] CI runs `npm run lint`, `npm run build:all`, `bun audit`, and security test suites (`privateSession.test.ts` and `phase2.test.ts`).
+- [ ] External log aggregation & alerting configured for `rate_limit_exceeded`, `redis_outage_fail_closed`, `cross_account_access_denied`, `nosql_injection_blocked`, and `suspicious_activity_threshold`.

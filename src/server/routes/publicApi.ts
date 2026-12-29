@@ -7,14 +7,8 @@ import {
 } from '../../shared/channelInput.js';
 import { getIntegrationReadiness } from '../config/env.js';
 import { connectMongoDB } from '../db/mongoose.js';
-import {
-  AuditLogModel,
-  ChannelSnapshotModel,
-  ContentItemModel,
-  ContentSnapshotModel,
-  SyncJobModel,
-  TrackedChannelModel,
-} from '../models/index.js';
+import { deleteTrackedChannelAtomically } from '../db/transactions.js';
+import { AuditLogModel, TrackedChannelModel } from '../models/index.js';
 import { generateOpaqueTrackingId, sha256Hex } from '../security/crypto.js';
 import { logSecurityEvent } from '../security/logger.js';
 import { createRateLimiter } from '../security/rateLimit.js';
@@ -29,18 +23,28 @@ const publicReadLimiter = createRateLimiter({
   name: 'public_read',
   windowMs: 60_000,
   max: 60,
+  failClosed: false,
 });
 
 const publicWriteLimiter = createRateLimiter({
   name: 'public_write',
   windowMs: 60_000,
   max: 15,
+  failClosed: true,
+});
+
+const destructiveOpLimiter = createRateLimiter({
+  name: 'destructive_ops',
+  windowMs: 60_000,
+  max: 10,
+  failClosed: true,
 });
 
 const sessionCreateLimiter = createRateLimiter({
   name: 'public_session_create',
   windowMs: 60_000,
   max: 10,
+  failClosed: true,
 });
 
 const trackChannelSchema = z.strictObject({
@@ -347,7 +351,7 @@ publicApiRouter.all('/channels/track', allowMethods(['POST']), publicWriteLimite
  * Removes a tracked channel and cascades removal of its snapshots, content items, and sync jobs,
  * strictly scoped to the caller's tracking owner hash.
  */
-publicApiRouter.all('/channels/:channelId', allowMethods(['DELETE']), publicWriteLimiter, async (req, res) => {
+publicApiRouter.all('/channels/:channelId', allowMethods(['DELETE']), destructiveOpLimiter, async (req, res) => {
   const trackingId = readTrackingIdFromHeader(req);
   if (!trackingId) {
     logSecurityEvent(
@@ -384,32 +388,13 @@ publicApiRouter.all('/channels/:channelId', allowMethods(['DELETE']), publicWrit
       return;
     }
 
-    const removed = await TrackedChannelModel.findOneAndDelete({
-      _id: channelId,
-      trackingOwnerHash: ownerHash,
-    }).lean();
-
-    if (!removed) {
+    const result = await deleteTrackedChannelAtomically({ channelId, ownerHash });
+    if (!result.deleted) {
       res.status(404).json({ ok: false, error: 'Tracked channel not found for this tracking key.' });
       return;
     }
 
-    // Cascade deletion to prevent orphaned records belonging to the removed channel.
-    await Promise.all([
-      ChannelSnapshotModel.deleteMany({ trackedChannelId: removed._id }),
-      ContentSnapshotModel.deleteMany({ trackedChannelId: removed._id }),
-      ContentItemModel.deleteMany({ trackedChannelId: removed._id }),
-      SyncJobModel.deleteMany({ trackedChannelId: removed._id }),
-    ]);
-
-    await AuditLogModel.create({
-      trackingOwnerHash: ownerHash,
-      action: 'channel_track_removed',
-      platform: removed.platform,
-      outcome: 'success',
-    });
-    logSecurityEvent('info', 'channel_track_removed', { platform: removed.platform });
-
+    logSecurityEvent('info', 'channel_track_removed', { platform: result.platform });
     res.json({ ok: true, removedFrom: 'mongodb', channelId });
   } catch (err) {
     logSecurityEvent('error', 'api_error', {
