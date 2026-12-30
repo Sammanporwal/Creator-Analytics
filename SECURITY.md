@@ -14,7 +14,7 @@ This document describes the production architecture, environment configuration, 
 - **Distributed Rate Limiting:** Redis (`ioredis`) with atomic Lua fixed-window counters and fail-closed outage handling for sensitive operations
 - **Access Model (Phase 1 isolated):**
   - **Guest Public Tracking (`/api/public/*`):** Opaque `cp_...` keys sent via `X-Tracking-Id` (SHA-256 hashed server-side; never valid for private routes).
-  - **Private OAuth Sessions (`/api/private/*`):** Independent `cps_...` 256-bit tokens delivered exclusively via `HttpOnly` cookies (`__Host-cp_session` with `Secure; SameSite=None; Partitioned; Path=/` in production/HTTPS), hashed in `privateSessions`, with rotation and revocation. **Live Google/Meta OAuth callbacks are not yet implemented.**
+  - **Private OAuth Sessions (`/api/private/*`):** Independent `cps_...` 256-bit tokens delivered exclusively via `HttpOnly` cookies (`__Host-cp_session` with `Secure; SameSite=None; Partitioned; Path=/` in production/HTTPS), hashed in `privateSessions`, with rotation and revocation. Google YouTube OAuth is implemented and live-ready; Meta Instagram OAuth is implemented and activates when `META_APP_ID` and `META_APP_SECRET` are configured.
 
 ---
 
@@ -44,8 +44,9 @@ Recommended / Optional:
 | `CSP_FRAME_ANCESTORS` | Optional override for CSP `frame-ancestors` (defaults to `'self'` in production). |
 | `REQUEST_TIMEOUT_MS` | HTTP request timeout (`3000`–`60000`, default `15000`). |
 | `YOUTUBE_API_KEY` | Server-side YouTube Data API v3 key (optional). |
-| `YOUTUBE_CLIENT_ID` / `YOUTUBE_CLIENT_SECRET` | Optional Google OAuth credentials (future Phase 3). |
-| `INSTAGRAM_APP_ID` / `INSTAGRAM_APP_SECRET` | Optional Meta OAuth credentials (future Phase 3). |
+| `YOUTUBE_CLIENT_ID` / `YOUTUBE_CLIENT_SECRET` | Optional Google OAuth credentials for YouTube Connected Analytics (`youtube.readonly`, `yt-analytics.readonly`). |
+| `META_APP_ID` / `META_APP_SECRET` | Preferred Meta OAuth credentials for Instagram Professional Analytics (`INSTAGRAM_APP_ID` / `INSTAGRAM_APP_SECRET` supported as legacy fallbacks). |
+| `META_REDIRECT_URI` | Optional explicit Meta OAuth callback URL override; defaults to `${APP_URL}/auth/callback/instagram`. |
 
 ---
 
@@ -75,7 +76,7 @@ node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
 ## 4. Redis Security Configuration Guide
 
 - Use **TLS (`rediss://`)** in production (plain `redis://` triggers a startup warning in production).
-- Enable Redis **AUTH / ACL** with a dedicated least-privilege app user restricted to key prefix `cp:rl:*` (and queue prefixes when BullMQ is enabled).
+- Enable Redis **AUTH / ACL** with a dedicated least-privilege app user restricted to key prefixes `cp:rl:*` (rate limiting), `cp:yt:v1:*` (hashed owner-scoped YouTube cache), and `cp:ig:v1:*` (hashed owner-scoped Instagram cache).
 - Place Redis inside a private VPC / subnet — never expose port `6379`/`6380` to the public internet.
 - **Rate-Limit Policies & Outage Handling:**
   - `api_global`: 120/min (`failClosed: false` — degrades to bounded non-evicting local limiter)
@@ -137,5 +138,5 @@ npm run start       # Runs: node server.js (strict env check + graceful shutdown
 - [ ] `MONGODB_URI` points to Atlas replica set with IP allowlist, least-privilege user, TLS, and PITR backups enabled.
 - [ ] `REDIS_URL` uses TLS (`rediss://`) with ACL auth inside private networking.
 - [ ] Cloudflare SSL/TLS **Full (strict)**, Managed WAF, OWASP ruleset, Bot Fight Mode, and edge rate limits active.
-- [ ] CI runs `npm run lint`, `npm run build:all`, `bun audit`, and security test suites (`privateSession.test.ts` and `phase2.test.ts`).
+- [ ] CI runs `npm run lint`, `npm run build:all`, dependency audit (once lockfile is committed), and all 12 test suites under `src/server/security/__tests__/*.test.ts`.
 - [ ] External log aggregation & alerting configured for `rate_limit_exceeded`, `redis_outage_fail_closed`, `cross_account_access_denied`, `nosql_injection_blocked`, and `suspicious_activity_threshold`.

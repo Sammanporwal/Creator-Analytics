@@ -616,6 +616,99 @@ export async function incrementRedisRateLimit(
   }
 }
 
+export interface RedisCacheClient {
+  status: string;
+  get: (key: string) => Promise<string | null>;
+  set: (key: string, value: string, mode: 'PX', ttlMs: number) => Promise<unknown>;
+  del: (...keys: string[]) => Promise<number>;
+}
+
+const REDIS_CACHE_OP_TIMEOUT_MS = 1_500;
+
+function withRedisCacheTimeout<T>(promise: Promise<T>, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return new Promise<T>((resolve, reject) => {
+    timer = setTimeout(() => {
+      const err = new Error(`Redis ${label} timed out`);
+      err.name = 'RedisCacheTimeoutError';
+      reject(err);
+    }, REDIS_CACHE_OP_TIMEOUT_MS);
+    promise.then(
+      (val) => {
+        if (timer) clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        if (timer) clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
+export async function getRedisJson<T>(
+  key: string,
+  injectedClient?: RedisCacheClient | null
+): Promise<T | null> {
+  const client = injectedClient !== undefined ? injectedClient : getRedisClient();
+  if (!client || client.status !== 'ready') return null;
+
+  try {
+    const raw = await withRedisCacheTimeout(client.get(key), 'get');
+    if (!raw || typeof raw !== 'string') return null;
+    return JSON.parse(raw) as T;
+  } catch (err) {
+    logSecurityEvent('warn', 'redis_error', {
+      phase: 'cache_get',
+      ...sanitizeRedisError(err),
+    });
+    return null;
+  }
+}
+
+export async function setRedisJson(
+  key: string,
+  value: unknown,
+  ttlMs: number,
+  injectedClient?: RedisCacheClient | null
+): Promise<boolean> {
+  const client = injectedClient !== undefined ? injectedClient : getRedisClient();
+  if (!client || client.status !== 'ready') return false;
+  const safeTtlMs = Math.max(1_000, Math.trunc(ttlMs));
+
+  try {
+    const serialized = JSON.stringify(value);
+    if (serialized.length > 512_000) return false;
+    await withRedisCacheTimeout(client.set(key, serialized, 'PX', safeTtlMs), 'set');
+    return true;
+  } catch (err) {
+    logSecurityEvent('warn', 'redis_error', {
+      phase: 'cache_set',
+      ...sanitizeRedisError(err),
+    });
+    return false;
+  }
+}
+
+export async function delRedisKeys(
+  keys: string[],
+  injectedClient?: RedisCacheClient | null
+): Promise<number> {
+  if (keys.length === 0) return 0;
+  const client = injectedClient !== undefined ? injectedClient : getRedisClient();
+  if (!client || client.status !== 'ready') return 0;
+
+  try {
+    return await withRedisCacheTimeout(client.del(...keys), 'del');
+  } catch (err) {
+    logSecurityEvent('warn', 'redis_error', {
+      phase: 'cache_del',
+      ...sanitizeRedisError(err),
+    });
+    return 0;
+  }
+}
+
 export async function disconnectRedis(): Promise<void> {
   if (!redisClient) return;
   const current = redisClient;

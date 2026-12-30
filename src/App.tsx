@@ -1,3 +1,4 @@
+import { MotionConfig } from 'framer-motion';
 import { BrowserRouter, Route, Routes } from 'react-router-dom';
 import { DashboardLayout } from './components/layouts/DashboardLayout';
 import { PublicLayout } from './components/layouts/PublicLayout';
@@ -31,6 +32,7 @@ import { YouTubeAnalyticsPage } from './pages/public/YouTubeAnalyticsPage';
 
 export default function App() {
   return (
+    <MotionConfig reducedMotion="user">
     <ThemeProvider>
       <TrackingProvider>
         <BrowserRouter>
@@ -225,5 +227,6 @@ export default function App() {
       </BrowserRouter>
       </TrackingProvider>
     </ThemeProvider>
+    </MotionConfig>
   );
 }

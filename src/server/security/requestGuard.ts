@@ -150,8 +150,20 @@ export function verifyRequestOrigin(req: Request, res: Response, next: NextFunct
     allowedOrigins.add(env.appUrl.toLowerCase());
   }
 
-  const requestHost = (req.get('host') || '').trim().toLowerCase();
-  if (requestHost) allowedHosts.add(requestHost);
+  if (!env.isProduction) {
+    const requestHost = (req.get('host') || '').trim().toLowerCase();
+    if (requestHost) allowedHosts.add(requestHost);
+  } else if (allowedHosts.size === 0 && allowedOrigins.size === 0) {
+    // Defense-in-depth: fail closed if production origin allowlists are somehow empty.
+    logSecurityEvent(
+      'warn',
+      'csrf_origin_rejected',
+      { path: req.originalUrl.split('?')[0], method: req.method, reason: 'missing_allowlist' },
+      clientLogKey(req)
+    );
+    res.status(403).json({ ok: false, error: 'Cross-origin request rejected.' });
+    return;
+  }
 
   const normalizedOrigin = `${parsedOrigin.protocol}//${parsedOrigin.host}`;
   if (allowedOrigins.has(normalizedOrigin) || allowedHosts.has(parsedOrigin.host)) {

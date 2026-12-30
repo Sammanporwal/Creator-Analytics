@@ -408,6 +408,12 @@ export function buildConfigDiagnostics(params: {
     analyticsApiStatus: DiagnosticStatus;
     analyticsApiSummary: string;
   } | null;
+  liveInstagramCheck?: {
+    accountStatus: DiagnosticStatus;
+    accountSummary: string;
+    insightsStatus: DiagnosticStatus;
+    insightsSummary: string;
+  } | null;
 }): ConfigDiagnosticsPayload {
   const env = params.env ?? getServerEnv();
   const mongoStatus = params.mongoStatus ?? getMongoConnectionStatus();
@@ -580,32 +586,51 @@ export function buildConfigDiagnostics(params: {
     {
       id: 'ig_permissions',
       label: 'API permission status',
-      status: igConn
-        ? igBasicScopeOk && igInsightsScopeOk
-          ? 'configured'
-          : 'error'
-        : igCredsOk
-          ? 'disconnected'
-          : 'missing',
-      summary: igConn
-        ? igBasicScopeOk && igInsightsScopeOk
-          ? 'Read-only instagram_basic and instagram_manage_insights scopes granted.'
-          : 'Basic access present; instagram_manage_insights is missing or pending Meta App Review.'
-        : 'Requires Meta credentials and an authorized Instagram Professional account.',
+      status: params.liveInstagramCheck
+        ? params.liveInstagramCheck.insightsStatus
+        : igConn
+          ? igBasicScopeOk && igInsightsScopeOk
+            ? 'configured'
+            : 'error'
+          : igCredsOk
+            ? 'disconnected'
+            : 'missing',
+      summary: params.liveInstagramCheck
+        ? params.liveInstagramCheck.insightsSummary
+        : igConn
+          ? igBasicScopeOk && igInsightsScopeOk
+            ? 'Read-only instagram_basic and instagram_manage_insights scopes granted.'
+            : 'Basic access present; instagram_manage_insights is missing or pending Meta App Review.'
+          : 'Requires Meta credentials and an authorized Instagram Professional account.',
       actionNeeded: igConn && !igInsightsScopeOk
         ? 'Request/approve instagram_manage_insights in Meta Developer Console and reconnect.'
-        : igCredsOk
-          ? 'Connect an eligible Instagram Creator or Business account linked to a Facebook Page.'
-          : 'Configure Meta App credentials first.',
+        : params.liveInstagramCheck?.insightsStatus === 'error'
+          ? 'Verify Meta App Review approval and linked Facebook Page permissions.'
+          : igCredsOk
+            ? 'Connect an eligible Instagram Creator or Business account linked to a Facebook Page.'
+            : 'Configure Meta App credentials first.',
     },
     {
       id: 'ig_connection',
       label: 'Account connection status',
-      status: igConn ? 'connected' : 'disconnected',
-      summary: igConn
-        ? `Connected to ${igConn.accountLabel}.`
-        : 'No Instagram Professional account is connected in this session.',
-      actionNeeded: igConn ? 'No action needed.' : igCredsOk ? 'Click Connect Instagram to authorize.' : 'Configure Meta credentials in Render first.',
+      status: params.liveInstagramCheck
+        ? params.liveInstagramCheck.accountStatus
+        : igConn
+          ? 'connected'
+          : 'disconnected',
+      summary: params.liveInstagramCheck
+        ? params.liveInstagramCheck.accountSummary
+        : igConn
+          ? `Connected to ${igConn.accountLabel}.`
+          : 'No Instagram Professional account is connected in this session.',
+      actionNeeded:
+        params.liveInstagramCheck?.accountStatus === 'error'
+          ? 'Reconnect your Instagram Professional account and verify its Facebook Page link.'
+          : igConn
+            ? 'No action needed.'
+            : igCredsOk
+              ? 'Click Connect Instagram to authorize.'
+              : 'Configure Meta credentials in Render first.',
     },
     {
       id: 'ig_sync',
@@ -694,7 +719,10 @@ export function buildConfigDiagnostics(params: {
       : 'missing';
 
   const igOverall: DiagnosticStatus = igConn
-    ? igBasicScopeOk && igInsightsScopeOk
+    ? igBasicScopeOk &&
+      igInsightsScopeOk &&
+      params.liveInstagramCheck?.accountStatus !== 'error' &&
+      params.liveInstagramCheck?.insightsStatus !== 'error'
       ? 'connected'
       : 'error'
     : igCredsOk && encryptionReady && env.appUrl

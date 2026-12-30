@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
+import { motion } from 'framer-motion';
 import {
   AlertCircle,
   ArrowRight,
@@ -14,6 +15,7 @@ import {
   Youtube,
 } from 'lucide-react';
 import { MultiSeriesAreaChart, MultiSeriesBarChart } from '../charts/AnalyticsCharts';
+import { AnimatedBanner, SPRING_CRISP } from '../motion/MotionPrimitives';
 import {
   ChartCardSkeleton,
   KpiGridSkeleton,
@@ -22,16 +24,21 @@ import {
 import { KpiCard } from './KpiCard';
 import {
   type DailyPeriodTotals,
+  aggregateDailyToMonthly,
+  aggregateDailyToWeekly,
+  computeChannelAverages,
   computeLikeCommentRatio,
   computePeriodComparison,
   computeTopVideos,
   formatPctDelta,
+  identifyBestDay,
   shortenVideoLabel,
   sliceLatestDailyPreview,
   sumDailyTotals,
 } from '../../utils/youtubeAnalyticsHelpers';
 
 type CacheStatus = 'fresh' | 'cache_hit' | 'stale_fallback' | 'throttled';
+type ViewGranularity = 'daily' | 'weekly' | 'monthly';
 
 interface ObservedCounterChanges {
   previousFetchedAt: string;
@@ -76,6 +83,8 @@ interface LatestMeta {
   latestPublishedVideoAt: string | null;
   cacheAgeSeconds: number | null;
   cacheStatus: CacheStatus;
+  cacheLayer?: 'upstream' | 'memory' | 'redis';
+  backgroundRefreshTriggered?: boolean;
   stale: boolean;
   throttled: boolean;
   retryAfterSeconds: number;
@@ -224,6 +233,7 @@ export function LiveYouTubeAnalyticsPanel({
   disconnectBusy = false,
 }: LiveYouTubeAnalyticsPanelProps) {
   const [rangeDays, setRangeDays] = useState<RangeDays>(28);
+  const [granularity, setGranularity] = useState<ViewGranularity>('daily');
   const [latestLoading, setLatestLoading] = useState(true);
   const [dailyLoading, setDailyLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -280,6 +290,8 @@ export function LiveYouTubeAnalyticsPanel({
           ttlSeconds: number;
         };
         cacheStatus?: CacheStatus;
+        cacheLayer?: 'upstream' | 'memory' | 'redis';
+        backgroundRefreshTriggered?: boolean;
         stale?: boolean;
         throttled?: boolean;
         retryAfterSeconds?: number;
@@ -327,6 +339,8 @@ export function LiveYouTubeAnalyticsPanel({
             ? data.freshness.cacheAgeSeconds
             : null,
         cacheStatus: data.cacheStatus || 'fresh',
+        cacheLayer: data.cacheLayer,
+        backgroundRefreshTriggered: Boolean(data.backgroundRefreshTriggered),
         stale: Boolean(data.stale),
         throttled: Boolean(data.throttled),
         retryAfterSeconds: data.retryAfterSeconds || 0,
@@ -499,6 +513,23 @@ export function LiveYouTubeAnalyticsPanel({
     void fetchDailyReport(rangeDays, false);
   }, [channel, analyticsPermissionGranted, rangeDays, fetchDailyReport]);
 
+  // Safe one-shot auto-revalidation when cached snapshot expires (never a tight polling loop).
+  useEffect(() => {
+    if (!latestMeta?.expiresAt || !channel) return;
+    const expiresMs = Date.parse(latestMeta.expiresAt);
+    if (!Number.isFinite(expiresMs)) return;
+    const delayMs = Math.max(15_000, expiresMs - Date.now() + 2_000);
+    if (delayMs > 60 * 60 * 1000) return;
+
+    const timer = window.setTimeout(() => {
+      if (document.visibilityState === 'visible') {
+        void fetchLatestSnapshot(false);
+      }
+    }, delayMs);
+
+    return () => window.clearTimeout(timer);
+  }, [latestMeta?.expiresAt, channel, fetchLatestSnapshot]);
+
   const handleManualRefresh = useCallback(async () => {
     const hasScope = await fetchLatestSnapshot(true);
     if (hasScope) {
@@ -537,17 +568,38 @@ export function LiveYouTubeAnalyticsPanel({
     [topVideos]
   );
 
-  const chartData = useMemo(
-    () =>
-      rows.map((r) => ({
-        label: r.date.slice(5),
-        views: r.views,
-        watchHours: Number((r.estimatedMinutesWatched / 60).toFixed(2)),
-        subscribersGained: r.subscribersGained,
-        subscribersLost: r.subscribersLost,
-      })),
-    [rows]
-  );
+  const weeklyBuckets = useMemo(() => aggregateDailyToWeekly(rows), [rows]);
+  const monthlyBuckets = useMemo(() => aggregateDailyToMonthly(rows), [rows]);
+  const channelAverages = useMemo(() => computeChannelAverages(rows, videos), [rows, videos]);
+  const bestDay = useMemo(() => identifyBestDay(rows), [rows]);
+
+  const chartData = useMemo(() => {
+    if (granularity === 'weekly') {
+      return weeklyBuckets.map((b) => ({
+        label: b.label,
+        views: b.views,
+        watchHours: Number((b.estimatedMinutesWatched / 60).toFixed(2)),
+        subscribersGained: b.subscribersGained,
+        subscribersLost: b.subscribersLost,
+      }));
+    }
+    if (granularity === 'monthly') {
+      return monthlyBuckets.map((b) => ({
+        label: b.label,
+        views: b.views,
+        watchHours: Number((b.estimatedMinutesWatched / 60).toFixed(2)),
+        subscribersGained: b.subscribersGained,
+        subscribersLost: b.subscribersLost,
+      }));
+    }
+    return rows.map((r) => ({
+      label: r.date.slice(5),
+      views: r.views,
+      watchHours: Number((r.estimatedMinutesWatched / 60).toFixed(2)),
+      subscribersGained: r.subscribersGained,
+      subscribersLost: r.subscribersLost,
+    }));
+  }, [rows, weeklyBuckets, monthlyBuckets, granularity]);
 
   const previewRows = useMemo(() => sliceLatestDailyPreview(rows, 5), [rows]);
 
@@ -667,7 +719,7 @@ export function LiveYouTubeAnalyticsPanel({
           </div>
         ) : channel ? (
           <>
-            {refreshNotice && (
+            <AnimatedBanner show={Boolean(refreshNotice)} bannerKey={refreshNotice || 'yt-notice'}>
               <div
                 role="status"
                 className="flex items-start gap-2.5 px-4 py-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/50 text-xs text-slate-700 dark:text-slate-200"
@@ -675,7 +727,7 @@ export function LiveYouTubeAnalyticsPanel({
                 <Info className="w-4 h-4 shrink-0 mt-0.5 text-blue-700 dark:text-blue-400" aria-hidden="true" />
                 <span>{refreshNotice}</span>
               </div>
-            )}
+            </AnimatedBanner>
 
             {/* SECTION 1: Data Freshness Information (3 distinct timestamps) */}
             <section
@@ -712,6 +764,10 @@ export function LiveYouTubeAnalyticsPanel({
                   <p className="text-[11px] text-slate-500 dark:text-slate-400">
                     Cumulative lifetime totals · fetched{' '}
                     {formatCacheAge(latestMeta?.cacheAgeSeconds)}
+                    {latestMeta?.cacheLayer && latestMeta.cacheLayer !== 'upstream'
+                      ? ` · ${latestMeta.cacheLayer}`
+                      : ''}
+                    {latestMeta?.backgroundRefreshTriggered ? ' · refreshing in background' : ''}
                   </p>
                 </div>
 
@@ -1037,25 +1093,70 @@ export function LiveYouTubeAnalyticsPanel({
                   </p>
                 </div>
 
-                <div
-                  role="group"
-                  aria-label="Historical analytics date range"
-                  className="inline-flex items-center p-1 rounded-lg bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 self-start sm:self-auto"
-                >
-                  {([7, 28, 90] as RangeDays[]).map((d) => (
-                    <button
-                      key={d}
-                      type="button"
-                      onClick={() => setRangeDays(d)}
-                      className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                        rangeDays === d
-                          ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
-                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-                      }`}
-                    >
-                      {d}d
-                    </button>
-                  ))}
+                <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+                  <div
+                    role="group"
+                    aria-label="Chart aggregation granularity"
+                    className="inline-flex items-center p-1 rounded-lg bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700"
+                  >
+                    {(['daily', 'weekly', 'monthly'] as ViewGranularity[]).map((g) => {
+                      const active = granularity === g;
+                      return (
+                        <button
+                          key={g}
+                          type="button"
+                          onClick={() => setGranularity(g)}
+                          className={`relative px-2.5 py-1 text-xs font-medium rounded-md capitalize transition-colors whitespace-nowrap ${
+                            active
+                              ? 'text-slate-900 dark:text-white'
+                              : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                          }`}
+                        >
+                          {active && (
+                            <motion.span
+                              layoutId="yt-granularity-pill"
+                              transition={SPRING_CRISP}
+                              className="absolute inset-0 rounded-md bg-white dark:bg-slate-900 shadow-sm"
+                              aria-hidden="true"
+                            />
+                          )}
+                          <span className="relative z-10">{g}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div
+                    role="group"
+                    aria-label="Historical analytics date range"
+                    className="inline-flex items-center p-1 rounded-lg bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700"
+                  >
+                    {([7, 28, 90] as RangeDays[]).map((d) => {
+                      const active = rangeDays === d;
+                      return (
+                        <button
+                          key={d}
+                          type="button"
+                          onClick={() => setRangeDays(d)}
+                          className={`relative px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                            active
+                              ? 'text-slate-900 dark:text-white'
+                              : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                          }`}
+                        >
+                          {active && (
+                            <motion.span
+                              layoutId="yt-range-pill"
+                              transition={SPRING_CRISP}
+                              className="absolute inset-0 rounded-md bg-white dark:bg-slate-900 shadow-sm"
+                              aria-hidden="true"
+                            />
+                          )}
+                          <span className="relative z-10">{d}d</span>
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
               </div>
 
@@ -1201,14 +1302,51 @@ export function LiveYouTubeAnalyticsPanel({
                     />
                   </div>
 
+                  {/* Average performance & best-day strip */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+                    <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#080D1A] px-4 py-3 space-y-0.5">
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">Avg views / returned day</p>
+                      <p className="font-mono text-base font-semibold tabular-nums text-slate-900 dark:text-white">
+                        {channelAverages.avgDailyViews !== null ? channelAverages.avgDailyViews.toLocaleString() : '—'}
+                      </p>
+                    </div>
+                    <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#080D1A] px-4 py-3 space-y-0.5">
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">Avg watch min / returned day</p>
+                      <p className="font-mono text-base font-semibold tabular-nums text-slate-900 dark:text-white">
+                        {channelAverages.avgDailyWatchMinutes !== null
+                          ? channelAverages.avgDailyWatchMinutes.toLocaleString()
+                          : '—'}
+                      </p>
+                    </div>
+                    <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#080D1A] px-4 py-3 space-y-0.5">
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">Avg lifetime views / loaded video</p>
+                      <p className="font-mono text-base font-semibold tabular-nums text-slate-900 dark:text-white">
+                        {channelAverages.avgViewsPerLoadedVideo !== null
+                          ? channelAverages.avgViewsPerLoadedVideo.toLocaleString()
+                          : '—'}
+                      </p>
+                    </div>
+                    <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#080D1A] px-4 py-3 space-y-0.5">
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">Best finalized day ({rangeDays}d)</p>
+                      <p className="font-mono text-base font-semibold tabular-nums text-slate-900 dark:text-white truncate">
+                        {bestDay ? `${bestDay.date} · ${bestDay.views.toLocaleString()}` : '—'}
+                      </p>
+                    </div>
+                  </div>
+
                   <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
                     <div className="p-5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-[#080D1A] space-y-3">
                       <div>
-                        <h4 className="text-sm font-semibold text-slate-900 dark:text-white">
-                          Daily views ({rangeDays}d)
+                        <h4 className="text-sm font-semibold text-slate-900 dark:text-white capitalize">
+                          {granularity} views ({rangeDays}d)
                         </h4>
                         <p className="text-xs text-slate-500 dark:text-slate-400">
-                          {dateWindow.startDate} to {dateWindow.endDate} · {rows.length} returned days
+                          {dateWindow.startDate} to {dateWindow.endDate} · {chartData.length}{' '}
+                          {granularity === 'daily'
+                            ? 'returned days'
+                            : granularity === 'weekly'
+                              ? 'weeks'
+                              : 'months'}
                         </p>
                       </div>
                       <MultiSeriesAreaChart
@@ -1223,11 +1361,11 @@ export function LiveYouTubeAnalyticsPanel({
 
                     <div className="p-5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-[#080D1A] space-y-3">
                       <div>
-                        <h4 className="text-sm font-semibold text-slate-900 dark:text-white">
-                          Daily watch time in hours ({rangeDays}d)
+                        <h4 className="text-sm font-semibold text-slate-900 dark:text-white capitalize">
+                          {granularity} watch time in hours ({rangeDays}d)
                         </h4>
                         <p className="text-xs text-slate-500 dark:text-slate-400">
-                          {dateWindow.startDate} to {dateWindow.endDate} · Finalized daily totals
+                          {dateWindow.startDate} to {dateWindow.endDate} · Finalized {granularity} totals
                         </p>
                       </div>
                       <MultiSeriesAreaChart
@@ -1235,7 +1373,7 @@ export function LiveYouTubeAnalyticsPanel({
                         xKey="label"
                         series={[{ dataKey: 'watchHours', label: 'Watch Hours', color: '#1d4ed8' }]}
                         height={240}
-                        ariaLabel="Live YouTube daily watch time chart"
+                        ariaLabel={`Live YouTube ${granularity} watch time chart`}
                         tooltipSuffix=""
                       />
                     </div>
@@ -1246,8 +1384,8 @@ export function LiveYouTubeAnalyticsPanel({
                       <h4 className="text-sm font-semibold text-slate-900 dark:text-white">
                         Subscribers gained vs lost ({rangeDays}d)
                       </h4>
-                      <p className="text-xs text-slate-500 dark:text-slate-400">
-                        {dateWindow.startDate} to {dateWindow.endDate} · Daily subscriber flow
+                      <p className="text-xs text-slate-500 dark:text-slate-400 capitalize">
+                        {dateWindow.startDate} to {dateWindow.endDate} · {granularity} subscriber flow
                       </p>
                     </div>
                     <MultiSeriesBarChart

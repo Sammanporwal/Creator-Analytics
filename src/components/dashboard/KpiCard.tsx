@@ -1,4 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { motion } from 'framer-motion';
+import { EASE_OUT_EXPO } from '../motion/MotionPrimitives';
 
 interface KpiCardProps {
   label: string;
@@ -117,7 +119,11 @@ export function KpiCard({
         : 'text-slate-500 dark:text-slate-400';
 
   return (
-    <div className="group p-5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0B1120] space-y-2 transition-all duration-200 hover:border-slate-300 dark:hover:border-slate-700 hover:-translate-y-0.5">
+    <motion.div
+      whileHover={{ y: -2 }}
+      transition={{ duration: 0.2, ease: EASE_OUT_EXPO }}
+      className="group p-5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0B1120] space-y-2 transition-colors duration-200 hover:border-slate-300 dark:hover:border-slate-700"
+    >
       <div className="flex items-center justify-between gap-2">
         <p className="text-xs font-medium text-slate-500 dark:text-slate-400 truncate">{label}</p>
         {icon && (
@@ -141,6 +147,6 @@ export function KpiCard({
           {meta}
         </p>
       )}
-    </div>
+    </motion.div>
   );
 }

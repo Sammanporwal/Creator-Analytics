@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
-import { Check, Copy, ExternalLink, Instagram } from 'lucide-react';
+import { Check, ChevronDown, Copy, ExternalLink, Instagram } from 'lucide-react';
+import { CollapsibleSection } from '../motion/MotionPrimitives';
 
 interface InstagramSetupGuideProps {
   configured: boolean;
@@ -37,6 +38,7 @@ export function InstagramSetupGuide({
   compact = false,
 }: InstagramSetupGuideProps) {
   const [copied, setCopied] = useState(false);
+  const [troubleshootOpen, setTroubleshootOpen] = useState(false);
 
   const redirectUri = useMemo(() => {
     if (typeof window === 'undefined' || !window.location?.origin) {
@@ -220,6 +222,42 @@ export function InstagramSetupGuide({
               CreatorPulse uses official Meta Graph APIs only — personal Instagram accounts are not
               supported by Meta for insights, and no scraping or mock live data is used.
             </p>
+
+            {/* Collapsible troubleshooting accordion */}
+            <div className="pt-2 border-t border-slate-200/80 dark:border-slate-800/80">
+              <button
+                type="button"
+                aria-expanded={troubleshootOpen}
+                onClick={() => setTroubleshootOpen((prev) => !prev)}
+                className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-800 dark:text-slate-200 hover:text-blue-700 dark:hover:text-blue-400 transition-colors"
+              >
+                <ChevronDown
+                  className={`w-3.5 h-3.5 transition-transform duration-200 ${troubleshootOpen ? 'rotate-180' : ''}`}
+                  aria-hidden="true"
+                />
+                Troubleshooting common Meta setup errors
+              </button>
+              <CollapsibleSection isOpen={troubleshootOpen} className="mt-2">
+                <ul className="space-y-1.5 text-[11px] text-slate-600 dark:text-slate-400 bg-white dark:bg-[#0B1120] border border-slate-200 dark:border-slate-800 rounded-lg p-3.5">
+                  <li>
+                    <strong className="text-slate-800 dark:text-slate-200">No Instagram account found:</strong>{' '}
+                    Confirm your IG profile is switched to Creator or Business and linked to a Facebook Page you administer.
+                  </li>
+                  <li>
+                    <strong className="text-slate-800 dark:text-slate-200">Redirect URI mismatch:</strong>{' '}
+                    The URI in Facebook Login → Settings must match <code className="font-mono">{PRODUCTION_REDIRECT_URI}</code> exactly (no trailing slash).
+                  </li>
+                  <li>
+                    <strong className="text-slate-800 dark:text-slate-200">Missing insights metrics:</strong>{' '}
+                    Meta restricts <code className="font-mono">instagram_manage_insights</code> until approved via App Review or added to Testers in Development Mode.
+                  </li>
+                  <li>
+                    <strong className="text-slate-800 dark:text-slate-200">Token expired (error 190):</strong>{' '}
+                    Long-lived Meta user tokens expire after ~60 days; reconnect to refresh access cleanly.
+                  </li>
+                </ul>
+              </CollapsibleSection>
+            </div>
           </div>
         )}
       </div>

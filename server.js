@@ -1308,6 +1308,73 @@ async function incrementRedisRateLimit(key, windowMs, injectedClient) {
     throw err;
   }
 }
+var REDIS_CACHE_OP_TIMEOUT_MS = 1500;
+function withRedisCacheTimeout(promise, label) {
+  let timer;
+  return new Promise((resolve, reject) => {
+    timer = setTimeout(() => {
+      const err = new Error(`Redis ${label} timed out`);
+      err.name = "RedisCacheTimeoutError";
+      reject(err);
+    }, REDIS_CACHE_OP_TIMEOUT_MS);
+    promise.then(
+      (val) => {
+        if (timer) clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        if (timer) clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+async function getRedisJson(key, injectedClient) {
+  const client = injectedClient !== void 0 ? injectedClient : getRedisClient();
+  if (!client || client.status !== "ready") return null;
+  try {
+    const raw = await withRedisCacheTimeout(client.get(key), "get");
+    if (!raw || typeof raw !== "string") return null;
+    return JSON.parse(raw);
+  } catch (err) {
+    logSecurityEvent("warn", "redis_error", {
+      phase: "cache_get",
+      ...sanitizeRedisError(err)
+    });
+    return null;
+  }
+}
+async function setRedisJson(key, value, ttlMs, injectedClient) {
+  const client = injectedClient !== void 0 ? injectedClient : getRedisClient();
+  if (!client || client.status !== "ready") return false;
+  const safeTtlMs = Math.max(1e3, Math.trunc(ttlMs));
+  try {
+    const serialized = JSON.stringify(value);
+    if (serialized.length > 512e3) return false;
+    await withRedisCacheTimeout(client.set(key, serialized, "PX", safeTtlMs), "set");
+    return true;
+  } catch (err) {
+    logSecurityEvent("warn", "redis_error", {
+      phase: "cache_set",
+      ...sanitizeRedisError(err)
+    });
+    return false;
+  }
+}
+async function delRedisKeys(keys, injectedClient) {
+  if (keys.length === 0) return 0;
+  const client = injectedClient !== void 0 ? injectedClient : getRedisClient();
+  if (!client || client.status !== "ready") return 0;
+  try {
+    return await withRedisCacheTimeout(client.del(...keys), "del");
+  } catch (err) {
+    logSecurityEvent("warn", "redis_error", {
+      phase: "cache_del",
+      ...sanitizeRedisError(err)
+    });
+    return 0;
+  }
+}
 async function disconnectRedis() {
   if (!redisClient) return;
   const current = redisClient;
@@ -1577,8 +1644,19 @@ function verifyRequestOrigin(req, res, next) {
     if (appOrigin) allowedHosts.add(appOrigin.host);
     allowedOrigins.add(env2.appUrl.toLowerCase());
   }
-  const requestHost = (req.get("host") || "").trim().toLowerCase();
-  if (requestHost) allowedHosts.add(requestHost);
+  if (!env2.isProduction) {
+    const requestHost = (req.get("host") || "").trim().toLowerCase();
+    if (requestHost) allowedHosts.add(requestHost);
+  } else if (allowedHosts.size === 0 && allowedOrigins.size === 0) {
+    logSecurityEvent(
+      "warn",
+      "csrf_origin_rejected",
+      { path: req.originalUrl.split("?")[0], method: req.method, reason: "missing_allowlist" },
+      clientLogKey(req)
+    );
+    res.status(403).json({ ok: false, error: "Cross-origin request rejected." });
+    return;
+  }
   const normalizedOrigin = `${parsedOrigin.protocol}//${parsedOrigin.host}`;
   if (allowedOrigins.has(normalizedOrigin) || allowedHosts.has(parsedOrigin.host)) {
     next();
@@ -2217,6 +2295,108 @@ async function requirePrivateSession(req, res, next) {
 
 // src/server/services/youtubeAnalyticsService.ts
 import { z } from "zod";
+
+// src/server/utils/resilience.ts
+var DEFAULT_RETRYABLE_STATUSES = /* @__PURE__ */ new Set([429, 500, 502, 503, 504]);
+function defaultSleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+function isTransientHttpStatus(status) {
+  return DEFAULT_RETRYABLE_STATUSES.has(status);
+}
+function parseRetryAfterMs(headerValue, maxCapMs = 5e3) {
+  if (!headerValue || typeof headerValue !== "string") return null;
+  const trimmed = headerValue.trim();
+  if (!/^\d{1,5}$/.test(trimmed)) return null;
+  const seconds = Number(trimmed);
+  if (!Number.isFinite(seconds) || seconds <= 0) return null;
+  return Math.min(seconds * 1e3, maxCapMs);
+}
+function computeBackoffDelayMs(attempt, options) {
+  if (typeof options.retryAfterMs === "number" && options.retryAfterMs > 0) {
+    return Math.min(options.retryAfterMs, options.maxDelayMs);
+  }
+  const exp = Math.min(options.maxDelayMs, options.baseDelayMs * Math.pow(2, Math.max(0, attempt)));
+  const jitterSpread = Math.max(0, Math.min(1, options.jitterRatio));
+  const factor = 1 - jitterSpread + options.randomFn() * jitterSpread;
+  return Math.max(10, Math.round(exp * factor));
+}
+async function withHttpRetry(operation, options = {}) {
+  const maxRetries = Math.max(0, Math.min(3, Math.trunc(options.maxRetries ?? 2)));
+  const baseDelayMs = Math.max(10, Math.trunc(options.baseDelayMs ?? 150));
+  const maxDelayMs = Math.max(baseDelayMs, Math.trunc(options.maxDelayMs ?? 2e3));
+  const jitterRatio = options.jitterRatio ?? 0.35;
+  const sleepFn = options.sleepFn ?? defaultSleep;
+  const randomFn = options.randomFn ?? Math.random;
+  const shouldRetryStatus = options.shouldRetryStatus ?? isTransientHttpStatus;
+  const shouldRetryError = options.shouldRetryError ?? ((err) => {
+    if (err instanceof Error) {
+      return err.name === "AbortError" || err.name === "TypeError" || err.name === "FetchError";
+    }
+    return false;
+  });
+  let lastErr;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      const result = await operation(attempt);
+      if (!shouldRetryStatus(result.status) || attempt === maxRetries) {
+        return { result, attempts: attempt + 1 };
+      }
+      const retryAfterMs = parseRetryAfterMs(result.retryAfterHeader, maxDelayMs);
+      const delayMs = computeBackoffDelayMs(attempt, {
+        baseDelayMs,
+        maxDelayMs,
+        jitterRatio,
+        randomFn,
+        retryAfterMs
+      });
+      await sleepFn(delayMs);
+    } catch (err) {
+      lastErr = err;
+      if (!shouldRetryError(err) || attempt === maxRetries) {
+        throw err;
+      }
+      const delayMs = computeBackoffDelayMs(attempt, {
+        baseDelayMs,
+        maxDelayMs,
+        jitterRatio,
+        randomFn
+      });
+      await sleepFn(delayMs);
+    }
+  }
+  throw lastErr ?? new Error("Retry operation exhausted.");
+}
+var SingleFlightMap = class {
+  constructor() {
+    this.inflight = /* @__PURE__ */ new Map();
+  }
+  get size() {
+    return this.inflight.size;
+  }
+  has(key) {
+    return this.inflight.has(key);
+  }
+  async run(key, fn) {
+    const existing = this.inflight.get(key);
+    if (existing) {
+      const value = await existing;
+      return { value, coalesced: true };
+    }
+    const promise = Promise.resolve().then(fn);
+    this.inflight.set(key, promise);
+    try {
+      const value = await promise;
+      return { value, coalesced: false };
+    } finally {
+      if (this.inflight.get(key) === promise) {
+        this.inflight.delete(key);
+      }
+    }
+  }
+};
+
+// src/server/services/youtubeAnalyticsService.ts
 var YOUTUBE_CHANNELS_ENDPOINT = "https://www.googleapis.com/youtube/v3/channels";
 var YOUTUBE_PLAYLIST_ITEMS_ENDPOINT = "https://www.googleapis.com/youtube/v3/playlistItems";
 var YOUTUBE_VIDEOS_ENDPOINT = "https://www.googleapis.com/youtube/v3/videos";
@@ -2368,22 +2548,33 @@ var channelResponseSchema = z.object({
   ).optional()
 });
 async function fetchJsonWithTimeout(fetchFn, url, accessToken) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), API_TIMEOUT_MS);
-  try {
-    const resp = await fetchFn(url, {
-      method: "GET",
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        Accept: "application/json"
-      },
-      signal: controller.signal
-    });
-    const data = await resp.json().catch(() => null);
-    return { ok: resp.ok, status: resp.status, data };
-  } finally {
-    clearTimeout(timer);
-  }
+  const { result } = await withHttpRetry(
+    async () => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), API_TIMEOUT_MS);
+      try {
+        const resp = await fetchFn(url, {
+          method: "GET",
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            Accept: "application/json"
+          },
+          signal: controller.signal
+        });
+        const data = await resp.json().catch(() => null);
+        return {
+          ok: resp.ok,
+          status: resp.status,
+          data,
+          retryAfterHeader: resp.headers?.get?.("retry-after") ?? null
+        };
+      } finally {
+        clearTimeout(timer);
+      }
+    },
+    { maxRetries: 2, baseDelayMs: 150, maxDelayMs: 1500 }
+  );
+  return { ok: result.ok, status: result.status, data: result.data };
 }
 async function fetchAuthenticatedYouTubeChannel(accessToken, fetchFn = fetch) {
   const url = new URL(YOUTUBE_CHANNELS_ENDPOINT);
@@ -2821,27 +3012,43 @@ async function fetchYouTubeChannelAnalytics(accessToken, params, fetchFn = fetch
 
 // src/server/services/youtubeSnapshotCache.ts
 var LATEST_SNAPSHOT_TTL_MS = 10 * 60 * 1e3;
+var LATEST_STALE_MAX_AGE_MS = 24 * 60 * 60 * 1e3;
 var MANUAL_REFRESH_COOLDOWN_MS = 60 * 1e3;
 var DAILY_REPORT_TTL_MS = 30 * 60 * 1e3;
+var DAILY_STALE_MAX_AGE_MS = 24 * 60 * 60 * 1e3;
 var MAX_LATEST_ENTRIES = 200;
 var MAX_DAILY_ENTRIES = 600;
 function isQuotaOrTransientError(err) {
   return err instanceof YouTubeApiError && (err.code === "quota_exceeded" || err.code === "api_unavailable");
+}
+function logBackgroundRefreshFailure(endpoint, err) {
+  if (err instanceof YouTubeApiError) {
+    logSecurityEvent("warn", "youtube_api_error", {
+      endpoint,
+      phase: "background_revalidate",
+      category: err.code,
+      httpStatus: err.httpStatus
+    });
+    return;
+  }
+  logSecurityEvent("warn", "youtube_api_error", {
+    endpoint,
+    phase: "background_revalidate",
+    category: "api_unavailable",
+    errorName: err instanceof Error ? err.name : "UnknownError"
+  });
 }
 function computeDelta(curr, prev) {
   if (typeof curr !== "number" || typeof prev !== "number") return null;
   if (!Number.isFinite(curr) || !Number.isFinite(prev)) return null;
   return curr - prev;
 }
+function computeAgeSeconds(fetchedAtIso, nowMs) {
+  const ts = Date.parse(fetchedAtIso);
+  if (!Number.isFinite(ts)) return 0;
+  return Math.max(0, Math.floor((nowMs - ts) / 1e3));
+}
 function extractBaseline(snapshot) {
-  const videos = /* @__PURE__ */ new Map();
-  for (const v of snapshot.videos) {
-    videos.set(v.videoId, {
-      viewCount: v.viewCount,
-      likeCount: v.likeCount,
-      commentCount: v.commentCount
-    });
-  }
   return {
     fetchedAt: snapshot.fetchedAt,
     channel: {
@@ -2849,7 +3056,10 @@ function extractBaseline(snapshot) {
       subscriberCount: snapshot.channel.statistics.subscriberCount,
       videoCount: snapshot.channel.statistics.videoCount
     },
-    videos
+    videos: snapshot.videos.map((v) => [
+      v.videoId,
+      { viewCount: v.viewCount, likeCount: v.likeCount, commentCount: v.commentCount }
+    ])
   };
 }
 function applyObservedChanges(fresh, baseline) {
@@ -2862,8 +3072,9 @@ function applyObservedChanges(fresh, baseline) {
       channelObservedChanges: null
     };
   }
+  const prevVideos = new Map(baseline.videos);
   const videosWithChanges = fresh.videos.map((v) => {
-    const prev = baseline.videos.get(v.videoId);
+    const prev = prevVideos.get(v.videoId);
     if (!prev) {
       return { ...v, observedChanges: null };
     }
@@ -2902,10 +3113,19 @@ var YouTubeSnapshotCache = class {
   constructor(options = {}) {
     this.latestEntries = /* @__PURE__ */ new Map();
     this.dailyEntries = /* @__PURE__ */ new Map();
+    this.accountRedisKeys = /* @__PURE__ */ new Map();
+    this.singleFlight = new SingleFlightMap();
     this.latestTtlMs = options.latestTtlMs ?? LATEST_SNAPSHOT_TTL_MS;
+    this.latestStaleMaxAgeMs = options.latestStaleMaxAgeMs ?? LATEST_STALE_MAX_AGE_MS;
     this.refreshCooldownMs = options.refreshCooldownMs ?? MANUAL_REFRESH_COOLDOWN_MS;
     this.dailyTtlMs = options.dailyTtlMs ?? DAILY_REPORT_TTL_MS;
+    this.dailyStaleMaxAgeMs = options.dailyStaleMaxAgeMs ?? DAILY_STALE_MAX_AGE_MS;
     this.nowFn = options.nowFn ?? Date.now;
+    this.redisClient = options.redisClient;
+    this.enableRedis = options.enableRedis ?? true;
+  }
+  ownerKeyPrefix(sessionOwnerId, accountId) {
+    return accountId ? `${sessionOwnerId}:${accountId}:` : `${sessionOwnerId}:`;
   }
   latestKey(sessionOwnerId, accountId, maxVideos) {
     return `${sessionOwnerId}:${accountId}:v:${maxVideos}`;
@@ -2913,44 +3133,72 @@ var YouTubeSnapshotCache = class {
   dailyKey(sessionOwnerId, accountId, startDate, endDate) {
     return `${sessionOwnerId}:${accountId}:d:${startDate}:${endDate}`;
   }
-  async getOrFetchLatest(params, fetcher) {
-    const key = this.latestKey(params.sessionOwnerId, params.accountId, params.maxVideos);
-    const now = this.nowFn();
-    const existing = this.latestEntries.get(key);
-    if (existing) {
-      const elapsedMs = now - existing.fetchedAtMs;
-      if (!params.forceRefresh && existing.expiresAtMs > now) {
-        return {
-          snapshot: existing.snapshot,
-          cacheStatus: "cache_hit",
-          stale: false,
-          throttled: false,
-          retryAfterSeconds: 0,
-          expiresAt: new Date(existing.expiresAtMs).toISOString(),
-          previousFetchedAt: existing.baselineForDeltas?.fetchedAt || null,
-          channelObservedChanges: existing.channelObservedChanges,
-          refreshError: null
-        };
+  toRedisKey(localKey) {
+    return `cp:yt:v1:${sha256Hex(localKey).slice(0, 32)}`;
+  }
+  trackRedisKey(sessionOwnerId, accountId, redisKey) {
+    const scope = this.ownerKeyPrefix(sessionOwnerId, accountId);
+    let set = this.accountRedisKeys.get(scope);
+    if (!set) {
+      if (this.accountRedisKeys.size >= 500) {
+        const first = this.accountRedisKeys.keys().next().value;
+        if (first) this.accountRedisKeys.delete(first);
       }
-      if (params.forceRefresh && elapsedMs < this.refreshCooldownMs) {
-        const retryAfterSeconds = Math.max(
-          1,
-          Math.ceil((this.refreshCooldownMs - elapsedMs) / 1e3)
-        );
-        return {
-          snapshot: existing.snapshot,
-          cacheStatus: "throttled",
-          stale: existing.expiresAtMs <= now,
-          throttled: true,
-          retryAfterSeconds,
-          expiresAt: new Date(existing.expiresAtMs).toISOString(),
-          previousFetchedAt: existing.baselineForDeltas?.fetchedAt || null,
-          channelObservedChanges: existing.channelObservedChanges,
-          refreshError: null
-        };
-      }
+      set = /* @__PURE__ */ new Set();
+      this.accountRedisKeys.set(scope, set);
     }
-    try {
+    set.add(redisKey);
+  }
+  async readLatest(key) {
+    const mem = this.latestEntries.get(key);
+    if (mem) {
+      return { entry: mem, layer: "memory" };
+    }
+    if (!this.enableRedis) return null;
+    const fromRedis = await getRedisJson(this.toRedisKey(key), this.redisClient);
+    if (fromRedis && fromRedis.snapshot && typeof fromRedis.fetchedAtMs === "number") {
+      enforceBound(this.latestEntries, MAX_LATEST_ENTRIES);
+      this.latestEntries.set(key, fromRedis);
+      return { entry: fromRedis, layer: "redis" };
+    }
+    return null;
+  }
+  async readDaily(key) {
+    const mem = this.dailyEntries.get(key);
+    if (mem) {
+      return { entry: mem, layer: "memory" };
+    }
+    if (!this.enableRedis) return null;
+    const fromRedis = await getRedisJson(this.toRedisKey(key), this.redisClient);
+    if (fromRedis && fromRedis.report && typeof fromRedis.fetchedAtMs === "number") {
+      enforceBound(this.dailyEntries, MAX_DAILY_ENTRIES);
+      this.dailyEntries.set(key, fromRedis);
+      return { entry: fromRedis, layer: "redis" };
+    }
+    return null;
+  }
+  async storeLatest(sessionOwnerId, accountId, key, entry) {
+    this.latestEntries.delete(key);
+    enforceBound(this.latestEntries, MAX_LATEST_ENTRIES);
+    this.latestEntries.set(key, entry);
+    if (this.enableRedis) {
+      const rKey = this.toRedisKey(key);
+      this.trackRedisKey(sessionOwnerId, accountId, rKey);
+      await setRedisJson(rKey, entry, this.latestStaleMaxAgeMs, this.redisClient);
+    }
+  }
+  async storeDaily(sessionOwnerId, accountId, key, entry) {
+    this.dailyEntries.delete(key);
+    enforceBound(this.dailyEntries, MAX_DAILY_ENTRIES);
+    this.dailyEntries.set(key, entry);
+    if (this.enableRedis) {
+      const rKey = this.toRedisKey(key);
+      this.trackRedisKey(sessionOwnerId, accountId, rKey);
+      await setRedisJson(rKey, entry, this.dailyStaleMaxAgeMs, this.redisClient);
+    }
+  }
+  refreshLatestUpstream(sessionOwnerId, accountId, key, existing, fetcher) {
+    return this.singleFlight.run(`yt:latest:${key}`, async () => {
       const rawFresh = await fetcher();
       const fetchedAtMs = this.nowFn();
       const normalizedFresh = {
@@ -2962,42 +3210,149 @@ var YouTubeSnapshotCache = class {
         normalizedFresh,
         previousBaseline
       );
-      const expiresAtMs = fetchedAtMs + this.latestTtlMs;
-      this.latestEntries.delete(key);
-      enforceBound(this.latestEntries, MAX_LATEST_ENTRIES);
-      this.latestEntries.set(key, {
+      const entry = {
         snapshot,
         fetchedAtMs,
-        expiresAtMs,
+        expiresAtMs: fetchedAtMs + this.latestTtlMs,
         baselineForDeltas: previousBaseline,
         channelObservedChanges
-      });
+      };
+      await this.storeLatest(sessionOwnerId, accountId, key, entry);
+      return entry;
+    });
+  }
+  refreshDailyUpstream(sessionOwnerId, accountId, key, fetcher) {
+    return this.singleFlight.run(`yt:daily:${key}`, async () => {
+      const report = await fetcher();
+      const fetchedAtMs = this.nowFn();
+      const entry = {
+        report,
+        fetchedAtMs,
+        expiresAtMs: fetchedAtMs + this.dailyTtlMs
+      };
+      await this.storeDaily(sessionOwnerId, accountId, key, entry);
+      return entry;
+    });
+  }
+  async getOrFetchLatest(params, fetcher) {
+    const key = this.latestKey(params.sessionOwnerId, params.accountId, params.maxVideos);
+    const now = this.nowFn();
+    const cached2 = await this.readLatest(key);
+    const existing = cached2?.entry ?? null;
+    const layer = cached2?.layer ?? "memory";
+    if (existing) {
+      const elapsedMs = now - existing.fetchedAtMs;
+      if (!params.forceRefresh && existing.expiresAtMs > now) {
+        return {
+          snapshot: existing.snapshot,
+          cacheStatus: "cache_hit",
+          cacheLayer: layer,
+          stale: false,
+          throttled: false,
+          retryAfterSeconds: 0,
+          ageSeconds: computeAgeSeconds(existing.snapshot.fetchedAt, now),
+          expiresAt: new Date(existing.expiresAtMs).toISOString(),
+          previousFetchedAt: existing.baselineForDeltas?.fetchedAt || null,
+          channelObservedChanges: existing.channelObservedChanges,
+          refreshError: null,
+          backgroundRefreshTriggered: false,
+          coalesced: false
+        };
+      }
+      if (params.forceRefresh && elapsedMs < this.refreshCooldownMs) {
+        const retryAfterSeconds = Math.max(
+          1,
+          Math.ceil((this.refreshCooldownMs - elapsedMs) / 1e3)
+        );
+        return {
+          snapshot: existing.snapshot,
+          cacheStatus: "throttled",
+          cacheLayer: layer,
+          stale: existing.expiresAtMs <= now,
+          throttled: true,
+          retryAfterSeconds,
+          ageSeconds: computeAgeSeconds(existing.snapshot.fetchedAt, now),
+          expiresAt: new Date(existing.expiresAtMs).toISOString(),
+          previousFetchedAt: existing.baselineForDeltas?.fetchedAt || null,
+          channelObservedChanges: existing.channelObservedChanges,
+          refreshError: null,
+          backgroundRefreshTriggered: false,
+          coalesced: false
+        };
+      }
+      if (!params.forceRefresh && params.allowBackgroundRevalidate && existing.expiresAtMs <= now && elapsedMs < this.latestStaleMaxAgeMs) {
+        const flightKey = `yt:latest:${key}`;
+        const alreadyRefreshing = this.singleFlight.has(flightKey);
+        if (!alreadyRefreshing) {
+          void this.refreshLatestUpstream(
+            params.sessionOwnerId,
+            params.accountId,
+            key,
+            existing,
+            fetcher
+          ).catch((err) => {
+            logBackgroundRefreshFailure("latest_snapshot", err);
+          });
+        }
+        return {
+          snapshot: existing.snapshot,
+          cacheStatus: "stale_fallback",
+          cacheLayer: layer,
+          stale: true,
+          throttled: false,
+          retryAfterSeconds: 0,
+          ageSeconds: computeAgeSeconds(existing.snapshot.fetchedAt, now),
+          expiresAt: new Date(existing.expiresAtMs).toISOString(),
+          previousFetchedAt: existing.baselineForDeltas?.fetchedAt || null,
+          channelObservedChanges: existing.channelObservedChanges,
+          refreshError: null,
+          backgroundRefreshTriggered: true,
+          coalesced: alreadyRefreshing
+        };
+      }
+    }
+    try {
+      const { value: entry, coalesced } = await this.refreshLatestUpstream(
+        params.sessionOwnerId,
+        params.accountId,
+        key,
+        existing,
+        fetcher
+      );
       return {
-        snapshot,
+        snapshot: entry.snapshot,
         cacheStatus: "fresh",
+        cacheLayer: "upstream",
         stale: false,
         throttled: false,
         retryAfterSeconds: 0,
-        expiresAt: new Date(expiresAtMs).toISOString(),
-        previousFetchedAt: previousBaseline?.fetchedAt || null,
-        channelObservedChanges,
-        refreshError: null
+        ageSeconds: computeAgeSeconds(entry.snapshot.fetchedAt, this.nowFn()),
+        expiresAt: new Date(entry.expiresAtMs).toISOString(),
+        previousFetchedAt: entry.baselineForDeltas?.fetchedAt || null,
+        channelObservedChanges: entry.channelObservedChanges,
+        refreshError: null,
+        backgroundRefreshTriggered: false,
+        coalesced
       };
     } catch (err) {
       if (existing && isQuotaOrTransientError(err)) {
         return {
           snapshot: existing.snapshot,
           cacheStatus: "stale_fallback",
+          cacheLayer: layer,
           stale: true,
           throttled: false,
           retryAfterSeconds: 0,
+          ageSeconds: computeAgeSeconds(existing.snapshot.fetchedAt, this.nowFn()),
           expiresAt: new Date(existing.expiresAtMs).toISOString(),
           previousFetchedAt: existing.baselineForDeltas?.fetchedAt || null,
           channelObservedChanges: existing.channelObservedChanges,
           refreshError: {
             code: err.code,
             message: err.message
-          }
+          },
+          backgroundRefreshTriggered: false,
+          coalesced: false
         };
       }
       throw err;
@@ -3011,18 +3366,24 @@ var YouTubeSnapshotCache = class {
       params.endDate
     );
     const now = this.nowFn();
-    const existing = this.dailyEntries.get(key);
+    const cached2 = await this.readDaily(key);
+    const existing = cached2?.entry ?? null;
+    const layer = cached2?.layer ?? "memory";
     if (existing) {
       const elapsedMs = now - existing.fetchedAtMs;
       if (!params.forceRefresh && existing.expiresAtMs > now) {
         return {
           report: existing.report,
           cacheStatus: "cache_hit",
+          cacheLayer: layer,
           stale: false,
           throttled: false,
           retryAfterSeconds: 0,
+          ageSeconds: computeAgeSeconds(existing.report.fetchedAt, now),
           expiresAt: new Date(existing.expiresAtMs).toISOString(),
-          refreshError: null
+          refreshError: null,
+          backgroundRefreshTriggered: false,
+          coalesced: false
         };
       }
       if (params.forceRefresh && elapsedMs < this.refreshCooldownMs) {
@@ -3033,62 +3394,115 @@ var YouTubeSnapshotCache = class {
         return {
           report: existing.report,
           cacheStatus: "throttled",
+          cacheLayer: layer,
           stale: existing.expiresAtMs <= now,
           throttled: true,
           retryAfterSeconds,
+          ageSeconds: computeAgeSeconds(existing.report.fetchedAt, now),
           expiresAt: new Date(existing.expiresAtMs).toISOString(),
-          refreshError: null
+          refreshError: null,
+          backgroundRefreshTriggered: false,
+          coalesced: false
+        };
+      }
+      if (!params.forceRefresh && params.allowBackgroundRevalidate && existing.expiresAtMs <= now && elapsedMs < this.dailyStaleMaxAgeMs) {
+        const flightKey = `yt:daily:${key}`;
+        const alreadyRefreshing = this.singleFlight.has(flightKey);
+        if (!alreadyRefreshing) {
+          void this.refreshDailyUpstream(
+            params.sessionOwnerId,
+            params.accountId,
+            key,
+            fetcher
+          ).catch((err) => {
+            logBackgroundRefreshFailure("daily_analytics", err);
+          });
+        }
+        return {
+          report: existing.report,
+          cacheStatus: "stale_fallback",
+          cacheLayer: layer,
+          stale: true,
+          throttled: false,
+          retryAfterSeconds: 0,
+          ageSeconds: computeAgeSeconds(existing.report.fetchedAt, now),
+          expiresAt: new Date(existing.expiresAtMs).toISOString(),
+          refreshError: null,
+          backgroundRefreshTriggered: true,
+          coalesced: alreadyRefreshing
         };
       }
     }
     try {
-      const report = await fetcher();
-      const fetchedAtMs = this.nowFn();
-      const expiresAtMs = fetchedAtMs + this.dailyTtlMs;
-      this.dailyEntries.delete(key);
-      enforceBound(this.dailyEntries, MAX_DAILY_ENTRIES);
-      this.dailyEntries.set(key, {
-        report,
-        fetchedAtMs,
-        expiresAtMs
-      });
+      const { value: entry, coalesced } = await this.refreshDailyUpstream(
+        params.sessionOwnerId,
+        params.accountId,
+        key,
+        fetcher
+      );
       return {
-        report,
+        report: entry.report,
         cacheStatus: "fresh",
+        cacheLayer: "upstream",
         stale: false,
         throttled: false,
         retryAfterSeconds: 0,
-        expiresAt: new Date(expiresAtMs).toISOString(),
-        refreshError: null
+        ageSeconds: computeAgeSeconds(entry.report.fetchedAt, this.nowFn()),
+        expiresAt: new Date(entry.expiresAtMs).toISOString(),
+        refreshError: null,
+        backgroundRefreshTriggered: false,
+        coalesced
       };
     } catch (err) {
       if (existing && isQuotaOrTransientError(err)) {
         return {
           report: existing.report,
           cacheStatus: "stale_fallback",
+          cacheLayer: layer,
           stale: true,
           throttled: false,
           retryAfterSeconds: 0,
+          ageSeconds: computeAgeSeconds(existing.report.fetchedAt, this.nowFn()),
           expiresAt: new Date(existing.expiresAtMs).toISOString(),
           refreshError: {
             code: err.code,
             message: err.message
-          }
+          },
+          backgroundRefreshTriggered: false,
+          coalesced: false
         };
       }
       throw err;
     }
   }
   /**
-   * Clears cached entries belonging strictly to a disconnected account.
+   * Clears cached entries (both memory and Redis) belonging strictly to a disconnected account.
    */
   invalidateAccount(sessionOwnerId, accountId) {
-    const prefix = accountId ? `${sessionOwnerId}:${accountId}:` : `${sessionOwnerId}:`;
+    const prefix = this.ownerKeyPrefix(sessionOwnerId, accountId);
+    const redisKeysToDelete = [];
     for (const k of Array.from(this.latestEntries.keys())) {
-      if (k.startsWith(prefix)) this.latestEntries.delete(k);
+      if (k.startsWith(prefix)) {
+        this.latestEntries.delete(k);
+        redisKeysToDelete.push(this.toRedisKey(k));
+      }
     }
     for (const k of Array.from(this.dailyEntries.keys())) {
-      if (k.startsWith(prefix)) this.dailyEntries.delete(k);
+      if (k.startsWith(prefix)) {
+        this.dailyEntries.delete(k);
+        redisKeysToDelete.push(this.toRedisKey(k));
+      }
+    }
+    for (const [scope, keySet] of Array.from(this.accountRedisKeys.entries())) {
+      if (scope.startsWith(prefix)) {
+        for (const rKey of keySet) {
+          redisKeysToDelete.push(rKey);
+        }
+        this.accountRedisKeys.delete(scope);
+      }
+    }
+    if (this.enableRedis && redisKeysToDelete.length > 0) {
+      void delRedisKeys(Array.from(new Set(redisKeysToDelete)), this.redisClient);
     }
   }
 };
@@ -3503,7 +3917,13 @@ async function getValidYouTubeAccessToken(params, deps = {}) {
       fetchFn
     );
     const newAccessEnc = encryptSecret(refreshed.accessToken, aad);
-    const nextRefreshEnc = refreshed.refreshToken ? encryptSecret(refreshed.refreshToken, aad) : reencryptSecret(account.refreshTokenEncrypted, aad).rotated ? reencryptSecret(account.refreshTokenEncrypted, aad).payload : void 0;
+    let nextRefreshEnc;
+    if (refreshed.refreshToken) {
+      nextRefreshEnc = encryptSecret(refreshed.refreshToken, aad);
+    } else {
+      const reenc = reencryptSecret(account.refreshTokenEncrypted, aad);
+      nextRefreshEnc = reenc.rotated ? reenc.payload : void 0;
+    }
     await store.saveRefreshedTokens({
       accountId: account.id,
       sessionOwnerId: account.sessionOwnerId,
@@ -4059,22 +4479,33 @@ function classifyMetaApiError(status, body) {
   );
 }
 async function fetchMetaJson(fetchFn, url, accessToken) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), API_TIMEOUT_MS2);
-  try {
-    const resp = await fetchFn(url, {
-      method: "GET",
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        Accept: "application/json"
-      },
-      signal: controller.signal
-    });
-    const data = await resp.json().catch(() => null);
-    return { ok: resp.ok, status: resp.status, data };
-  } finally {
-    clearTimeout(timer);
-  }
+  const { result } = await withHttpRetry(
+    async () => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), API_TIMEOUT_MS2);
+      try {
+        const resp = await fetchFn(url, {
+          method: "GET",
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            Accept: "application/json"
+          },
+          signal: controller.signal
+        });
+        const data = await resp.json().catch(() => null);
+        return {
+          ok: resp.ok,
+          status: resp.status,
+          data,
+          retryAfterHeader: resp.headers?.get?.("retry-after") ?? null
+        };
+      } finally {
+        clearTimeout(timer);
+      }
+    },
+    { maxRetries: 2, baseDelayMs: 150, maxDelayMs: 1500 }
+  );
+  return { ok: result.ok, status: result.status, data: result.data };
 }
 var accountsResponseSchema = z4.object({
   data: z4.array(
@@ -4111,7 +4542,7 @@ async function fetchConnectedInstagramAccount(accessToken, fetchFn = fetch) {
   }
   if (!result.ok) {
     const err = classifyMetaApiError(result.status, result.data);
-    logSecurityEvent("warn", "youtube_api_error", {
+    logSecurityEvent("warn", "instagram_api_error", {
       platform: "instagram",
       endpoint: "me_accounts",
       category: err.code,
@@ -4359,6 +4790,267 @@ async function fetchInstagramMediaWithInsights(accessToken, igUserId, limit = 10
     fetchedAt: (/* @__PURE__ */ new Date()).toISOString()
   };
 }
+async function testInstagramConnection(accessToken, expectedIgUserId, fetchFn = fetch) {
+  const checks = [];
+  let accountReachable = false;
+  let insightsReachable = false;
+  let mediaReachable = false;
+  let username = null;
+  let pageName = null;
+  let resolvedIgId = expectedIgUserId || "";
+  try {
+    const account = await fetchConnectedInstagramAccount(accessToken, fetchFn);
+    accountReachable = true;
+    username = account.username;
+    pageName = account.pageName;
+    resolvedIgId = account.igUserId;
+    checks.push({
+      id: "account",
+      label: "Instagram Professional profile",
+      ok: true,
+      message: `Verified @${account.username} linked to Page "${account.pageName}".`
+    });
+  } catch (err) {
+    checks.push({
+      id: "account",
+      label: "Instagram Professional profile",
+      ok: false,
+      message: err instanceof InstagramApiError ? err.message : "Unable to verify Instagram Professional account linkage."
+    });
+  }
+  if (resolvedIgId && /^\d{5,32}$/.test(resolvedIgId)) {
+    const end = /* @__PURE__ */ new Date();
+    const start = new Date(end.getTime() - 2 * 24 * 60 * 60 * 1e3);
+    try {
+      const insights = await fetchInstagramDailyInsights(
+        accessToken,
+        resolvedIgId,
+        {
+          startDate: start.toISOString().slice(0, 10),
+          endDate: end.toISOString().slice(0, 10)
+        },
+        fetchFn
+      );
+      insightsReachable = true;
+      checks.push({
+        id: "insights",
+        label: "Account insights permission",
+        ok: true,
+        message: insights.returnedDays > 0 ? `Insights endpoint responded (${insights.returnedDays} daily row${insights.returnedDays === 1 ? "" : "s"}).` : "Insights endpoint reachable (0 rows returned for the last 3 days)."
+      });
+    } catch (err) {
+      checks.push({
+        id: "insights",
+        label: "Account insights permission",
+        ok: false,
+        message: err instanceof InstagramApiError ? err.message : "Insights check failed. Confirm instagram_manage_insights is approved."
+      });
+    }
+    try {
+      const media = await fetchInstagramMediaWithInsights(accessToken, resolvedIgId, 1, fetchFn);
+      mediaReachable = true;
+      checks.push({
+        id: "media",
+        label: "Recent media endpoint",
+        ok: true,
+        message: media.items.length > 0 ? "Recent media and supported insights returned cleanly." : "Media endpoint reachable (no published posts found)."
+      });
+    } catch (err) {
+      checks.push({
+        id: "media",
+        label: "Recent media endpoint",
+        ok: false,
+        message: err instanceof InstagramApiError ? err.message : "Media endpoint check failed."
+      });
+    }
+  } else {
+    checks.push(
+      {
+        id: "insights",
+        label: "Account insights permission",
+        ok: false,
+        message: "Skipped until an eligible Instagram Professional account is linked."
+      },
+      {
+        id: "media",
+        label: "Recent media endpoint",
+        ok: false,
+        message: "Skipped until an eligible Instagram Professional account is linked."
+      }
+    );
+  }
+  const overallOk = accountReachable && insightsReachable && mediaReachable;
+  return {
+    checkedAt: (/* @__PURE__ */ new Date()).toISOString(),
+    graphApiVersion: META_GRAPH_VERSION,
+    overallOk,
+    accountReachable,
+    insightsReachable,
+    mediaReachable,
+    username,
+    pageName,
+    summary: overallOk ? "All Instagram Professional API checks passed." : accountReachable ? "Account connected, but one or more insights/media checks need attention." : "Unable to reach an eligible Instagram Professional account.",
+    checks
+  };
+}
+
+// src/server/services/instagramSnapshotCache.ts
+var IG_ACCOUNT_TTL_MS = 10 * 60 * 1e3;
+var IG_DAILY_TTL_MS = 30 * 60 * 1e3;
+var IG_MEDIA_TTL_MS = 15 * 60 * 1e3;
+var MAX_CACHE_ENTRIES = 300;
+var STALE_RETENTION_MS = 12 * 60 * 60 * 1e3;
+function isTransientIgError(err) {
+  return err instanceof InstagramApiError && (err.code === "quota_exceeded" || err.code === "api_unavailable");
+}
+var InstagramSnapshotCache = class {
+  constructor(options = {}) {
+    this.entries = /* @__PURE__ */ new Map();
+    this.accountRedisKeys = /* @__PURE__ */ new Map();
+    this.singleFlight = new SingleFlightMap();
+    this.nowFn = options.nowFn ?? Date.now;
+    this.redisClient = options.redisClient;
+    this.enableRedis = options.enableRedis ?? true;
+  }
+  toRedisKey(localKey) {
+    return `cp:ig:v1:${sha256Hex(localKey).slice(0, 32)}`;
+  }
+  trackRedisKey(scope, redisKey) {
+    let set = this.accountRedisKeys.get(scope);
+    if (!set) {
+      if (this.accountRedisKeys.size >= 500) {
+        const first = this.accountRedisKeys.keys().next().value;
+        if (first) this.accountRedisKeys.delete(first);
+      }
+      set = /* @__PURE__ */ new Set();
+      this.accountRedisKeys.set(scope, set);
+    }
+    set.add(redisKey);
+  }
+  async getOrFetch(sessionOwnerId, accountId, suffix, ttlMs, forceRefresh, fetcher) {
+    const scope = `${sessionOwnerId}:${accountId}:`;
+    const localKey = `${scope}${suffix}`;
+    const now = this.nowFn();
+    let existing = this.entries.get(localKey);
+    let layer = "memory";
+    if (!existing && this.enableRedis) {
+      const fromRedis = await getRedisJson(
+        this.toRedisKey(localKey),
+        this.redisClient
+      );
+      if (fromRedis && typeof fromRedis.fetchedAtMs === "number") {
+        existing = fromRedis;
+        layer = "redis";
+        this.entries.set(localKey, fromRedis);
+      }
+    }
+    if (existing && !forceRefresh && existing.expiresAtMs > now) {
+      return {
+        data: existing.data,
+        cacheStatus: "cache_hit",
+        cacheLayer: layer,
+        stale: false,
+        ageSeconds: Math.max(0, Math.floor((now - existing.fetchedAtMs) / 1e3)),
+        expiresAt: new Date(existing.expiresAtMs).toISOString(),
+        refreshError: null
+      };
+    }
+    try {
+      const { value } = await this.singleFlight.run(`ig:${localKey}`, async () => {
+        const data = await fetcher();
+        const fetchedAtMs = this.nowFn();
+        const envelope = {
+          data,
+          fetchedAtMs,
+          expiresAtMs: fetchedAtMs + ttlMs
+        };
+        if (this.entries.size >= MAX_CACHE_ENTRIES) {
+          const oldest = this.entries.keys().next().value;
+          if (oldest) this.entries.delete(oldest);
+        }
+        this.entries.set(localKey, envelope);
+        if (this.enableRedis) {
+          const rKey = this.toRedisKey(localKey);
+          this.trackRedisKey(scope, rKey);
+          await setRedisJson(rKey, envelope, STALE_RETENTION_MS, this.redisClient);
+        }
+        return envelope;
+      });
+      return {
+        data: value.data,
+        cacheStatus: "fresh",
+        cacheLayer: "upstream",
+        stale: false,
+        ageSeconds: 0,
+        expiresAt: new Date(value.expiresAtMs).toISOString(),
+        refreshError: null
+      };
+    } catch (err) {
+      if (existing && isTransientIgError(err)) {
+        return {
+          data: existing.data,
+          cacheStatus: "stale_fallback",
+          cacheLayer: layer,
+          stale: true,
+          ageSeconds: Math.max(0, Math.floor((this.nowFn() - existing.fetchedAtMs) / 1e3)),
+          expiresAt: new Date(existing.expiresAtMs).toISOString(),
+          refreshError: { code: err.code, message: err.message }
+        };
+      }
+      throw err;
+    }
+  }
+  getOrFetchAccount(params, fetcher) {
+    return this.getOrFetch(
+      params.sessionOwnerId,
+      params.accountId,
+      "account",
+      IG_ACCOUNT_TTL_MS,
+      Boolean(params.forceRefresh),
+      fetcher
+    );
+  }
+  getOrFetchDaily(params, fetcher) {
+    return this.getOrFetch(
+      params.sessionOwnerId,
+      params.accountId,
+      `daily:${params.startDate}:${params.endDate}`,
+      IG_DAILY_TTL_MS,
+      Boolean(params.forceRefresh),
+      fetcher
+    );
+  }
+  getOrFetchMedia(params, fetcher) {
+    return this.getOrFetch(
+      params.sessionOwnerId,
+      params.accountId,
+      `media:${params.limit}`,
+      IG_MEDIA_TTL_MS,
+      Boolean(params.forceRefresh),
+      fetcher
+    );
+  }
+  invalidateAccount(sessionOwnerId, accountId) {
+    const prefix = accountId ? `${sessionOwnerId}:${accountId}:` : `${sessionOwnerId}:`;
+    const redisKeys = [];
+    for (const k of Array.from(this.entries.keys())) {
+      if (k.startsWith(prefix)) {
+        this.entries.delete(k);
+        redisKeys.push(this.toRedisKey(k));
+      }
+    }
+    for (const [scope, set] of Array.from(this.accountRedisKeys.entries())) {
+      if (scope.startsWith(prefix)) {
+        for (const rKey of set) redisKeys.push(rKey);
+        this.accountRedisKeys.delete(scope);
+      }
+    }
+    if (this.enableRedis && redisKeys.length > 0) {
+      void delRedisKeys(Array.from(new Set(redisKeys)), this.redisClient);
+    }
+  }
+};
+var instagramSnapshotCache = new InstagramSnapshotCache();
 
 // src/server/services/configDiagnosticsService.ts
 function isValidHttpsOrLocalUrl(raw, isProd) {
@@ -4595,16 +5287,16 @@ function buildConfigDiagnostics(params) {
     {
       id: "ig_permissions",
       label: "API permission status",
-      status: igConn ? igBasicScopeOk && igInsightsScopeOk ? "configured" : "error" : igCredsOk ? "disconnected" : "missing",
-      summary: igConn ? igBasicScopeOk && igInsightsScopeOk ? "Read-only instagram_basic and instagram_manage_insights scopes granted." : "Basic access present; instagram_manage_insights is missing or pending Meta App Review." : "Requires Meta credentials and an authorized Instagram Professional account.",
-      actionNeeded: igConn && !igInsightsScopeOk ? "Request/approve instagram_manage_insights in Meta Developer Console and reconnect." : igCredsOk ? "Connect an eligible Instagram Creator or Business account linked to a Facebook Page." : "Configure Meta App credentials first."
+      status: params.liveInstagramCheck ? params.liveInstagramCheck.insightsStatus : igConn ? igBasicScopeOk && igInsightsScopeOk ? "configured" : "error" : igCredsOk ? "disconnected" : "missing",
+      summary: params.liveInstagramCheck ? params.liveInstagramCheck.insightsSummary : igConn ? igBasicScopeOk && igInsightsScopeOk ? "Read-only instagram_basic and instagram_manage_insights scopes granted." : "Basic access present; instagram_manage_insights is missing or pending Meta App Review." : "Requires Meta credentials and an authorized Instagram Professional account.",
+      actionNeeded: igConn && !igInsightsScopeOk ? "Request/approve instagram_manage_insights in Meta Developer Console and reconnect." : params.liveInstagramCheck?.insightsStatus === "error" ? "Verify Meta App Review approval and linked Facebook Page permissions." : igCredsOk ? "Connect an eligible Instagram Creator or Business account linked to a Facebook Page." : "Configure Meta App credentials first."
     },
     {
       id: "ig_connection",
       label: "Account connection status",
-      status: igConn ? "connected" : "disconnected",
-      summary: igConn ? `Connected to ${igConn.accountLabel}.` : "No Instagram Professional account is connected in this session.",
-      actionNeeded: igConn ? "No action needed." : igCredsOk ? "Click Connect Instagram to authorize." : "Configure Meta credentials in Render first."
+      status: params.liveInstagramCheck ? params.liveInstagramCheck.accountStatus : igConn ? "connected" : "disconnected",
+      summary: params.liveInstagramCheck ? params.liveInstagramCheck.accountSummary : igConn ? `Connected to ${igConn.accountLabel}.` : "No Instagram Professional account is connected in this session.",
+      actionNeeded: params.liveInstagramCheck?.accountStatus === "error" ? "Reconnect your Instagram Professional account and verify its Facebook Page link." : igConn ? "No action needed." : igCredsOk ? "Click Connect Instagram to authorize." : "Configure Meta credentials in Render first."
     },
     {
       id: "ig_sync",
@@ -4645,7 +5337,7 @@ function buildConfigDiagnostics(params) {
     }
   ];
   const ytOverall = ytConn ? ytRequiredScopeOk && ytAnalyticsScopeOk && params.liveYouTubeCheck?.dataApiStatus !== "error" && params.liveYouTubeCheck?.analyticsApiStatus !== "error" ? "connected" : "error" : ytCredsOk && encryptionReady && env2.appUrl ? "disconnected" : "missing";
-  const igOverall = igConn ? igBasicScopeOk && igInsightsScopeOk ? "connected" : "error" : igCredsOk && encryptionReady && env2.appUrl ? "disconnected" : "missing";
+  const igOverall = igConn ? igBasicScopeOk && igInsightsScopeOk && params.liveInstagramCheck?.accountStatus !== "error" && params.liveInstagramCheck?.insightsStatus !== "error" ? "connected" : "error" : igCredsOk && encryptionReady && env2.appUrl ? "disconnected" : "missing";
   const infraOverall = mongoStatus === "connected" && encryptionReady && (!env2.isProduction || prodCheck.valid) ? redisStatus === "connected" ? "connected" : "configured" : "error";
   return {
     ok: true,
@@ -5082,6 +5774,38 @@ privateApiRouter.all(
           }
         }
       }
+      let liveInstagramCheck = null;
+      if (shouldVerifyLive) {
+        const igDoc = docs.find((d) => d.platform === "instagram");
+        if (igDoc) {
+          try {
+            const igToken = await getValidInstagramAccessToken({
+              accountId: String(igDoc._id),
+              sessionOwnerId: session.sessionOwnerId
+            });
+            const probe = await testInstagramConnection(
+              igToken.accessToken,
+              igToken.externalAccountId
+            );
+            const insightsCheck = probe.checks.find((c) => c.id === "insights");
+            const accountCheck = probe.checks.find((c) => c.id === "account");
+            liveInstagramCheck = {
+              accountStatus: probe.accountReachable ? "connected" : "error",
+              accountSummary: accountCheck?.message || "Instagram account probe finished.",
+              insightsStatus: probe.insightsReachable ? "connected" : "error",
+              insightsSummary: insightsCheck?.message || "Instagram insights probe finished."
+            };
+          } catch (err) {
+            const msg = err instanceof InstagramOAuthError ? err.message : "Unable to verify stored Instagram authorization.";
+            liveInstagramCheck = {
+              accountStatus: "error",
+              accountSummary: msg,
+              insightsStatus: "error",
+              insightsSummary: msg
+            };
+          }
+        }
+      }
       const payload = buildConfigDiagnostics({
         connectedAccounts: docs.map((d) => ({
           platform: d.platform,
@@ -5092,7 +5816,8 @@ privateApiRouter.all(
           lastRefreshedAt: d.lastRefreshedAt || null,
           lastSyncedAt: d.lastSyncedAt || null
         })),
-        liveYouTubeCheck
+        liveYouTubeCheck,
+        liveInstagramCheck
       });
       res.json(payload);
     } catch (err) {
@@ -5279,6 +6004,8 @@ privateApiRouter.all(
       }
       if (platform === "youtube") {
         youtubeSnapshotCache.invalidateAccount(session.sessionOwnerId);
+      } else {
+        instagramSnapshotCache.invalidateAccount(session.sessionOwnerId);
       }
       const result = await ConnectedAccountModel.updateMany(
         {
@@ -5426,7 +6153,8 @@ privateApiRouter.all(
           sessionOwnerId: account.sessionOwnerId,
           accountId: account.id,
           maxVideos,
-          forceRefresh
+          forceRefresh,
+          allowBackgroundRevalidate: !forceRefresh
         },
         () => fetchLatestYouTubeChannelSnapshot(tokenResult.accessToken, {
           maxVideos
@@ -5443,8 +6171,7 @@ privateApiRouter.all(
           }
         ).catch(() => void 0);
       }
-      const retrievedAtMs = Date.parse(cached2.snapshot.fetchedAt);
-      const cacheAgeSeconds = Number.isFinite(retrievedAtMs) ? Math.max(0, Math.floor((Date.now() - retrievedAtMs) / 1e3)) : 0;
+      const cacheAgeSeconds = cached2.ageSeconds;
       const latestPublishedVideoAt = cached2.snapshot.videos.map((v) => v.publishedAt).filter((d) => Boolean(d)).sort((a, b) => b.localeCompare(a))[0] || null;
       res.json({
         ok: true,
@@ -5453,10 +6180,13 @@ privateApiRouter.all(
         accountId: account.id,
         analyticsPermissionGranted: tokenResult.analyticsPermissionGranted,
         cacheStatus: cached2.cacheStatus,
+        cacheLayer: cached2.cacheLayer,
         stale: cached2.stale,
         throttled: cached2.throttled,
         retryAfterSeconds: cached2.retryAfterSeconds,
         expiresAt: cached2.expiresAt,
+        backgroundRefreshTriggered: cached2.backgroundRefreshTriggered,
+        coalesced: cached2.coalesced,
         previousFetchedAt: cached2.previousFetchedAt,
         channelObservedChanges: cached2.channelObservedChanges,
         refreshError: cached2.refreshError,
@@ -5465,7 +6195,9 @@ privateApiRouter.all(
           retrievedAt: cached2.snapshot.fetchedAt,
           cacheAgeSeconds,
           isFresh: cached2.cacheStatus === "fresh" || !cached2.stale && cacheAgeSeconds < Math.floor(LATEST_SNAPSHOT_TTL_MS / 1e3),
-          ttlSeconds: Math.floor(LATEST_SNAPSHOT_TTL_MS / 1e3)
+          ttlSeconds: Math.floor(LATEST_SNAPSHOT_TTL_MS / 1e3),
+          cacheLayer: cached2.cacheLayer,
+          backgroundRefreshTriggered: cached2.backgroundRefreshTriggered
         },
         ...cached2.snapshot
       });
@@ -5505,7 +6237,8 @@ privateApiRouter.all(
           accountId: account.id,
           startDate: range.startDate,
           endDate: range.endDate,
-          forceRefresh
+          forceRefresh,
+          allowBackgroundRevalidate: !forceRefresh
         },
         () => fetchYouTubeChannelAnalytics(tokenResult.accessToken, range)
       );
@@ -5581,10 +6314,14 @@ privateApiRouter.all(
         platform: "youtube",
         accountId: account.id,
         cacheStatus: cached2.cacheStatus,
+        cacheLayer: cached2.cacheLayer,
+        ageSeconds: cached2.ageSeconds,
         stale: cached2.stale,
         throttled: cached2.throttled,
         retryAfterSeconds: cached2.retryAfterSeconds,
         expiresAt: cached2.expiresAt,
+        backgroundRefreshTriggered: cached2.backgroundRefreshTriggered,
+        coalesced: cached2.coalesced,
         refreshError: cached2.refreshError,
         previousPeriod,
         ...cached2.report
@@ -5603,25 +6340,45 @@ privateApiRouter.all(
   async (req, res) => {
     res.setHeader("Cache-Control", "no-store");
     const account = req.authorizedAccount;
+    const forceRefresh = req.query.refresh === "true" || req.query.refresh === "1";
     try {
       const tokenResult = await getValidInstagramAccessToken({
         accountId: account.id,
         sessionOwnerId: account.sessionOwnerId
       });
-      const igAccount = await fetchConnectedInstagramAccount(tokenResult.accessToken);
-      const fetchedAt = /* @__PURE__ */ new Date();
-      await ConnectedAccountModel.updateOne(
-        { _id: account.id, sessionOwnerId: account.sessionOwnerId, platform: "instagram" },
-        { $set: { accountLabel: `@${igAccount.username}`.slice(0, 160), lastSyncedAt: fetchedAt } }
-      ).catch(() => void 0);
+      const cached2 = await instagramSnapshotCache.getOrFetchAccount(
+        {
+          sessionOwnerId: account.sessionOwnerId,
+          accountId: account.id,
+          forceRefresh
+        },
+        () => fetchConnectedInstagramAccount(tokenResult.accessToken)
+      );
+      if (cached2.cacheStatus === "fresh") {
+        await ConnectedAccountModel.updateOne(
+          { _id: account.id, sessionOwnerId: account.sessionOwnerId, platform: "instagram" },
+          {
+            $set: {
+              accountLabel: `@${cached2.data.username}`.slice(0, 160),
+              lastSyncedAt: /* @__PURE__ */ new Date()
+            }
+          }
+        ).catch(() => void 0);
+      }
       res.json({
         ok: true,
         accessMode: "connected",
         platform: "instagram",
         accountId: account.id,
         insightsPermissionGranted: tokenResult.insightsPermissionGranted,
-        lastSyncedAt: fetchedAt.toISOString(),
-        account: igAccount
+        cacheStatus: cached2.cacheStatus,
+        cacheLayer: cached2.cacheLayer,
+        stale: cached2.stale,
+        ageSeconds: cached2.ageSeconds,
+        expiresAt: cached2.expiresAt,
+        refreshError: cached2.refreshError,
+        lastSyncedAt: new Date(Date.now() - cached2.ageSeconds * 1e3).toISOString(),
+        account: cached2.data
       });
     } catch (err) {
       handleInstagramEndpointError(res, err, "/api/private/analytics/instagram/account");
@@ -5637,7 +6394,9 @@ privateApiRouter.all(
   async (req, res) => {
     res.setHeader("Cache-Control", "no-store");
     const account = req.authorizedAccount;
+    const forceRefresh = req.query.refresh === "true" || req.query.refresh === "1";
     try {
+      const range = validateInstagramDateRange(req.query.startDate, req.query.endDate);
       const tokenResult = await getValidInstagramAccessToken({
         accountId: account.id,
         sessionOwnerId: account.sessionOwnerId
@@ -5651,21 +6410,38 @@ privateApiRouter.all(
         });
         return;
       }
-      const report = await fetchInstagramDailyInsights(
-        tokenResult.accessToken,
-        tokenResult.externalAccountId,
-        { startDate: req.query.startDate, endDate: req.query.endDate }
+      const cached2 = await instagramSnapshotCache.getOrFetchDaily(
+        {
+          sessionOwnerId: account.sessionOwnerId,
+          accountId: account.id,
+          startDate: range.startDate,
+          endDate: range.endDate,
+          forceRefresh
+        },
+        () => fetchInstagramDailyInsights(
+          tokenResult.accessToken,
+          tokenResult.externalAccountId,
+          { startDate: range.startDate, endDate: range.endDate }
+        )
       );
-      await ConnectedAccountModel.updateOne(
-        { _id: account.id, sessionOwnerId: account.sessionOwnerId, platform: "instagram" },
-        { $set: { lastSyncedAt: /* @__PURE__ */ new Date() } }
-      ).catch(() => void 0);
+      if (cached2.cacheStatus === "fresh") {
+        await ConnectedAccountModel.updateOne(
+          { _id: account.id, sessionOwnerId: account.sessionOwnerId, platform: "instagram" },
+          { $set: { lastSyncedAt: new Date(cached2.data.fetchedAt) } }
+        ).catch(() => void 0);
+      }
       res.json({
         ok: true,
         accessMode: "connected",
         platform: "instagram",
         accountId: account.id,
-        ...report
+        cacheStatus: cached2.cacheStatus,
+        cacheLayer: cached2.cacheLayer,
+        stale: cached2.stale,
+        ageSeconds: cached2.ageSeconds,
+        expiresAt: cached2.expiresAt,
+        refreshError: cached2.refreshError,
+        ...cached2.data
       });
     } catch (err) {
       handleInstagramEndpointError(res, err, "/api/private/analytics/instagram/daily");
@@ -5681,6 +6457,7 @@ privateApiRouter.all(
   async (req, res) => {
     res.setHeader("Cache-Control", "no-store");
     const account = req.authorizedAccount;
+    const forceRefresh = req.query.refresh === "true" || req.query.refresh === "1";
     try {
       const tokenResult = await getValidInstagramAccessToken({
         accountId: account.id,
@@ -5688,20 +6465,63 @@ privateApiRouter.all(
       });
       const rawLimit = Number(req.query.limit ?? 10);
       const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(25, Math.trunc(rawLimit))) : 10;
-      const result = await fetchInstagramMediaWithInsights(
-        tokenResult.accessToken,
-        tokenResult.externalAccountId,
-        limit
+      const cached2 = await instagramSnapshotCache.getOrFetchMedia(
+        {
+          sessionOwnerId: account.sessionOwnerId,
+          accountId: account.id,
+          limit,
+          forceRefresh
+        },
+        () => fetchInstagramMediaWithInsights(
+          tokenResult.accessToken,
+          tokenResult.externalAccountId,
+          limit
+        )
       );
       res.json({
         ok: true,
         accessMode: "connected",
         platform: "instagram",
         accountId: account.id,
-        ...result
+        cacheStatus: cached2.cacheStatus,
+        cacheLayer: cached2.cacheLayer,
+        stale: cached2.stale,
+        ageSeconds: cached2.ageSeconds,
+        expiresAt: cached2.expiresAt,
+        refreshError: cached2.refreshError,
+        ...cached2.data
       });
     } catch (err) {
       handleInstagramEndpointError(res, err, "/api/private/analytics/instagram/media");
+    }
+  }
+);
+privateApiRouter.all(
+  "/analytics/instagram/test",
+  allowMethods(["POST"]),
+  privateAuthLimiter,
+  requirePrivateSession,
+  requireOwnedPlatformAccount("instagram"),
+  async (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    const account = req.authorizedAccount;
+    try {
+      const tokenResult = await getValidInstagramAccessToken({
+        accountId: account.id,
+        sessionOwnerId: account.sessionOwnerId
+      });
+      const probe = await testInstagramConnection(
+        tokenResult.accessToken,
+        tokenResult.externalAccountId
+      );
+      res.json({
+        ok: true,
+        platform: "instagram",
+        accountId: account.id,
+        ...probe
+      });
+    } catch (err) {
+      handleInstagramEndpointError(res, err, "/api/private/analytics/instagram/test");
     }
   }
 );

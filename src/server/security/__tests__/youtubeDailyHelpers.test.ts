@@ -1,15 +1,22 @@
 import assert from 'assert';
 import {
   DERIVED_ENGAGEMENT_FORMULA,
+  aggregateDailyToMonthly,
+  aggregateDailyToWeekly,
+  buildSafeCsv,
+  computeChannelAverages,
   computeLikeCommentRatio,
   computePeriodComparison,
   computeTopVideos,
   formatPctDelta,
+  identifyBestDay,
+  neutralizeCsvCell,
   paginateRows,
   shortenVideoLabel,
   sliceLatestDailyPreview,
   sortDailyRows,
   sumDailyTotals,
+  validateCustomDateRange,
   type DailyAnalyticsRowLike,
   type VideoStatisticsLike,
 } from '../../../utils/youtubeAnalyticsHelpers.js';
@@ -152,6 +159,59 @@ async function runTests() {
   assert.strictEqual(formatPctDelta(-5), '-5.0%');
   assert.strictEqual(formatPctDelta(null), null);
   assert.strictEqual(shortenVideoLabel('A very long video title exceeding limit', 16), 'A very long vid…');
+  passed++;
+
+  // 7. aggregateDailyToWeekly groups Monday-aligned weeks without fabricating missing days
+  const weeklyRows = [
+    makeRow('2025-06-01', 100, 2, 0), // Sunday -> week of 2025-05-26
+    makeRow('2025-06-02', 200, 4, 1), // Monday -> week of 2025-06-02
+    makeRow('2025-06-04', 300, 6, 1), // Wednesday -> week of 2025-06-02
+  ];
+  const weekly = aggregateDailyToWeekly(weeklyRows);
+  assert.strictEqual(weekly.length, 2);
+  assert.strictEqual(weekly[0].bucketKey, '2025-05-26');
+  assert.strictEqual(weekly[0].daysIncluded, 1);
+  assert.strictEqual(weekly[0].views, 100);
+  assert.strictEqual(weekly[1].bucketKey, '2025-06-02');
+  assert.strictEqual(weekly[1].daysIncluded, 2);
+  assert.strictEqual(weekly[1].views, 500);
+  assert.strictEqual(weekly[1].netSubscribers, 8);
+  passed++;
+
+  // 8. aggregateDailyToMonthly groups by YYYY-MM
+  const monthly = aggregateDailyToMonthly([
+    makeRow('2025-05-30', 120),
+    makeRow('2025-05-31', 80),
+    makeRow('2025-06-01', 400),
+  ]);
+  assert.strictEqual(monthly.length, 2);
+  assert.strictEqual(monthly[0].bucketKey, '2025-05');
+  assert.strictEqual(monthly[0].views, 200);
+  assert.strictEqual(monthly[0].daysIncluded, 2);
+  assert.strictEqual(monthly[1].bucketKey, '2025-06');
+  assert.strictEqual(monthly[1].views, 400);
+  passed++;
+
+  // 9. computeChannelAverages & identifyBestDay
+  const avgs = computeChannelAverages(weeklyRows, [makeVideo('v1', 200), makeVideo('v2', null), makeVideo('v3', 400)]);
+  assert.strictEqual(avgs.avgDailyViews, 200);
+  assert.strictEqual(avgs.avgViewsPerLoadedVideo, 300);
+  assert.strictEqual(avgs.videosEvaluated, 2);
+  assert.strictEqual(identifyBestDay(weeklyRows)?.date, '2025-06-04');
+  assert.strictEqual(identifyBestDay([]), null);
+  passed++;
+
+  // 10. validateCustomDateRange & formula-safe CSV helpers
+  const validRange = validateCustomDateRange('2025-06-01', '2025-06-10');
+  assert.strictEqual(validRange.valid, true);
+  if (validRange.valid) {
+    assert.strictEqual(validRange.days, 10);
+  }
+  assert.strictEqual(validateCustomDateRange('2025-06-10', '2025-06-01').valid, false);
+  assert.strictEqual(validateCustomDateRange('2024-01-01', '2025-06-01').valid, false);
+  assert.strictEqual(validateCustomDateRange('bad', '2025-06-01').valid, false);
+  assert.strictEqual(neutralizeCsvCell('=SUM(A1:A5)'), "'=SUM(A1:A5)");
+  assert.strictEqual(buildSafeCsv(['Date', 'Note'], [['2025-06-01', '+danger']]), "Date,Note\r\n2025-06-01,'+danger");
   passed++;
 
   console.log(`PASS | YOUTUBE_DAILY_HELPERS_SUITE | ${passed}/${passed} checks passed`);

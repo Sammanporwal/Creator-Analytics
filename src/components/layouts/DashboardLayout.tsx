@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { Link, NavLink, useLocation } from 'react-router-dom';
+import { AnimatePresence, motion } from 'framer-motion';
 import {
   ArrowLeft,
   BarChart3,
@@ -21,6 +22,7 @@ import {
 } from 'lucide-react';
 import { BrandMark } from '../brand/BrandMark';
 import { DataModeBadge } from '../dashboard/DataModeBadge';
+import { EASE_OUT_EXPO, PageTransition, SPRING_CRISP } from '../motion/MotionPrimitives';
 import { ThemeToggle } from '../ui/ThemeToggle';
 import { useTracking } from '../../context/TrackingContext';
 
@@ -266,17 +268,29 @@ export function DashboardLayout({ children }: { children: ReactNode }) {
                     title={isRail ? item.label : undefined}
                     aria-label={isRail ? item.label : undefined}
                     className={({ isActive }) =>
-                      `flex items-center rounded-lg text-sm font-medium transition-colors whitespace-nowrap ${
+                      `relative flex items-center rounded-lg text-sm font-medium transition-colors whitespace-nowrap ${
                         isRail ? 'justify-center p-2.5' : 'gap-3 px-3 py-2'
                       } ${
                         isActive
-                          ? 'bg-blue-50 dark:bg-blue-950/50 text-blue-800 dark:text-blue-300'
+                          ? 'text-blue-800 dark:text-blue-300'
                           : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800/70 hover:text-slate-900 dark:hover:text-white'
                       }`
                     }
                   >
-                    <Icon className="w-4 h-4 shrink-0" aria-hidden="true" />
-                    {!isRail && <span className="truncate">{item.label}</span>}
+                    {({ isActive }) => (
+                      <>
+                        {isActive && (
+                          <motion.span
+                            layoutId={isMobileDrawer ? 'sidebar-active-mobile' : 'sidebar-active-desktop'}
+                            transition={SPRING_CRISP}
+                            className="absolute inset-0 rounded-lg bg-blue-50 dark:bg-blue-950/60"
+                            aria-hidden="true"
+                          />
+                        )}
+                        <Icon className="relative z-10 w-4 h-4 shrink-0" aria-hidden="true" />
+                        {!isRail && <span className="relative z-10 truncate">{item.label}</span>}
+                      </>
+                    )}
                   </NavLink>
                 );
               })}
@@ -343,19 +357,31 @@ export function DashboardLayout({ children }: { children: ReactNode }) {
       </aside>
 
       {/* Mobile slide-over drawer */}
-      {drawerOpen && (
-        <div className="fixed inset-0 z-50 lg:hidden flex">
-          <button
-            type="button"
-            aria-label="Close navigation overlay"
-            className="fixed inset-0 bg-slate-950/50 backdrop-blur-[1px]"
-            onClick={() => setDrawerOpen(false)}
-          />
-          <aside className="relative w-72 max-w-[85vw] bg-white dark:bg-[#0B1120] border-r border-slate-200 dark:border-slate-800 h-full shadow-xl">
-            {renderSidebarBody(true)}
-          </aside>
-        </div>
-      )}
+      <AnimatePresence>
+        {drawerOpen && (
+          <div className="fixed inset-0 z-50 lg:hidden flex">
+            <motion.button
+              type="button"
+              aria-label="Close navigation overlay"
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.18 }}
+              className="fixed inset-0 bg-slate-950/50 backdrop-blur-[1px]"
+              onClick={() => setDrawerOpen(false)}
+            />
+            <motion.aside
+              initial={{ x: '-100%' }}
+              animate={{ x: 0 }}
+              exit={{ x: '-100%' }}
+              transition={SPRING_CRISP}
+              className="relative w-72 max-w-[85vw] bg-white dark:bg-[#0B1120] border-r border-slate-200 dark:border-slate-800 h-full shadow-xl"
+            >
+              {renderSidebarBody(true)}
+            </motion.aside>
+          </div>
+        )}
+      </AnimatePresence>
 
       {/* Main content area */}
       <div
@@ -428,50 +454,56 @@ export function DashboardLayout({ children }: { children: ReactNode }) {
                 )}
               </button>
 
-              {notifOpen && (
-                <div
-                  role="dialog"
-                  aria-label="Notifications"
-                  className="absolute right-0 mt-2 w-80 max-w-[calc(100vw-2rem)] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B1120] shadow-xl overflow-hidden z-40"
-                >
-                  <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
-                    <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
-                      Notifications
-                    </h2>
-                    {unreadCount > 0 && (
-                      <button
-                        type="button"
-                        onClick={markAllRead}
-                        className="text-xs font-medium text-blue-700 dark:text-blue-400 hover:underline whitespace-nowrap"
-                      >
-                        Mark all read
-                      </button>
-                    )}
-                  </div>
-                  <div className="divide-y divide-slate-200 dark:divide-slate-800 max-h-80 overflow-y-auto">
-                    {notifications.map((n) => (
-                      <div
-                        key={n.id}
-                        className={`px-4 py-3 space-y-1 ${
-                          n.unread ? 'bg-blue-50/40 dark:bg-blue-950/20' : ''
-                        }`}
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <p className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-                            {n.title}
+              <AnimatePresence>
+                {notifOpen && (
+                  <motion.div
+                    role="dialog"
+                    aria-label="Notifications"
+                    initial={{ opacity: 0, y: -6, scale: 0.98 }}
+                    animate={{ opacity: 1, y: 0, scale: 1 }}
+                    exit={{ opacity: 0, y: -4, scale: 0.98 }}
+                    transition={{ duration: 0.16, ease: EASE_OUT_EXPO }}
+                    className="absolute right-0 mt-2 w-80 max-w-[calc(100vw-2rem)] origin-top-right rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B1120] shadow-xl overflow-hidden z-40"
+                  >
+                    <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
+                      <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+                        Notifications
+                      </h2>
+                      {unreadCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={markAllRead}
+                          className="text-xs font-medium text-blue-700 dark:text-blue-400 hover:underline whitespace-nowrap"
+                        >
+                          Mark all read
+                        </button>
+                      )}
+                    </div>
+                    <div className="divide-y divide-slate-200 dark:divide-slate-800 max-h-80 overflow-y-auto">
+                      {notifications.map((n) => (
+                        <div
+                          key={n.id}
+                          className={`px-4 py-3 space-y-1 ${
+                            n.unread ? 'bg-blue-50/40 dark:bg-blue-950/20' : ''
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <p className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                              {n.title}
+                            </p>
+                            <span className="text-[11px] text-slate-500 dark:text-slate-400 shrink-0">
+                              {n.time}
+                            </span>
+                          </div>
+                          <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                            {n.detail}
                           </p>
-                          <span className="text-[11px] text-slate-500 dark:text-slate-400 shrink-0">
-                            {n.time}
-                          </span>
                         </div>
-                        <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-                          {n.detail}
-                        </p>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
+                      ))}
+                    </div>
+                  </motion.div>
+                )}
+              </AnimatePresence>
             </div>
 
             {/* Profile menu */}
@@ -494,64 +526,70 @@ export function DashboardLayout({ children }: { children: ReactNode }) {
                 </span>
               </button>
 
-              {profileOpen && (
-                <div
-                  role="menu"
-                  aria-label="Profile menu"
-                  className="absolute right-0 mt-2 w-56 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B1120] shadow-xl overflow-hidden z-40"
-                >
-                  <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800">
-                    <p className="text-sm font-semibold text-slate-900 dark:text-white truncate">
-                      {profile.name}
-                    </p>
-                    <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
-                      {profile.email}
-                    </p>
-                  </div>
-                  <div className="py-1 text-sm">
-                    <Link
-                      to="/app/settings"
-                      role="menuitem"
-                      className="flex items-center gap-2.5 px-4 py-2 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800/70"
-                    >
-                      <User className="w-4 h-4 shrink-0" aria-hidden="true" />
-                      Account Settings
-                    </Link>
-                    <Link
-                      to="/app/growth"
-                      role="menuitem"
-                      className="flex items-center gap-2.5 px-4 py-2 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800/70"
-                    >
-                      <TrendingUp className="w-4 h-4 shrink-0" aria-hidden="true" />
-                      Growth Analytics
-                    </Link>
-                    <Link
-                      to="/app/compare"
-                      role="menuitem"
-                      className="flex items-center gap-2.5 px-4 py-2 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800/70"
-                    >
-                      <GitCompareArrows className="w-4 h-4 shrink-0" aria-hidden="true" />
-                      Content Comparison
-                    </Link>
-                  </div>
-                  <div className="border-t border-slate-200 dark:border-slate-800 py-1 text-sm">
-                    <Link
-                      to="/"
-                      role="menuitem"
-                      className="flex items-center gap-2.5 px-4 py-2 text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800/70"
-                    >
-                      <ArrowLeft className="w-4 h-4 shrink-0" aria-hidden="true" />
-                      Back to CreatorPulse
-                    </Link>
-                  </div>
-                </div>
-              )}
+              <AnimatePresence>
+                {profileOpen && (
+                  <motion.div
+                    role="menu"
+                    aria-label="Profile menu"
+                    initial={{ opacity: 0, y: -6, scale: 0.98 }}
+                    animate={{ opacity: 1, y: 0, scale: 1 }}
+                    exit={{ opacity: 0, y: -4, scale: 0.98 }}
+                    transition={{ duration: 0.16, ease: EASE_OUT_EXPO }}
+                    className="absolute right-0 mt-2 w-56 origin-top-right rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B1120] shadow-xl overflow-hidden z-40"
+                  >
+                    <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800">
+                      <p className="text-sm font-semibold text-slate-900 dark:text-white truncate">
+                        {profile.name}
+                      </p>
+                      <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                        {profile.email}
+                      </p>
+                    </div>
+                    <div className="py-1 text-sm">
+                      <Link
+                        to="/app/settings"
+                        role="menuitem"
+                        className="flex items-center gap-2.5 px-4 py-2 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800/70"
+                      >
+                        <User className="w-4 h-4 shrink-0" aria-hidden="true" />
+                        Account Settings
+                      </Link>
+                      <Link
+                        to="/app/growth"
+                        role="menuitem"
+                        className="flex items-center gap-2.5 px-4 py-2 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800/70"
+                      >
+                        <TrendingUp className="w-4 h-4 shrink-0" aria-hidden="true" />
+                        Growth Analytics
+                      </Link>
+                      <Link
+                        to="/app/compare"
+                        role="menuitem"
+                        className="flex items-center gap-2.5 px-4 py-2 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800/70"
+                      >
+                        <GitCompareArrows className="w-4 h-4 shrink-0" aria-hidden="true" />
+                        Content Comparison
+                      </Link>
+                    </div>
+                    <div className="border-t border-slate-200 dark:border-slate-800 py-1 text-sm">
+                      <Link
+                        to="/"
+                        role="menuitem"
+                        className="flex items-center gap-2.5 px-4 py-2 text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800/70"
+                      >
+                        <ArrowLeft className="w-4 h-4 shrink-0" aria-hidden="true" />
+                        Back to CreatorPulse
+                      </Link>
+                    </div>
+                  </motion.div>
+                )}
+              </AnimatePresence>
             </div>
           </div>
         </header>
 
         <main className="flex-1 px-4 sm:px-6 lg:px-8 py-8 max-w-[1400px] w-full mx-auto min-w-0">
-          {children}
+          <PageTransition pageKey={location.pathname}>{children}</PageTransition>
         </main>
       </div>
     </div>

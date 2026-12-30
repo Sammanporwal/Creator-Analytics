@@ -664,11 +664,13 @@ export async function getValidYouTubeAccessToken(
     );
 
     const newAccessEnc = encryptSecret(refreshed.accessToken, aad);
-    const nextRefreshEnc = refreshed.refreshToken
-      ? encryptSecret(refreshed.refreshToken, aad)
-      : reencryptSecret(account.refreshTokenEncrypted, aad).rotated
-        ? reencryptSecret(account.refreshTokenEncrypted, aad).payload
-        : undefined;
+    let nextRefreshEnc: EncryptedSecretPayload | undefined;
+    if (refreshed.refreshToken) {
+      nextRefreshEnc = encryptSecret(refreshed.refreshToken, aad);
+    } else {
+      const reenc = reencryptSecret(account.refreshTokenEncrypted, aad);
+      nextRefreshEnc = reenc.rotated ? reenc.payload : undefined;
+    }
 
     await store.saveRefreshedTokens({
       accountId: account.id,

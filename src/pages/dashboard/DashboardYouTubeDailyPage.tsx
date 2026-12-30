@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
+import { motion } from 'framer-motion';
 import {
   AlertCircle,
   ArrowDown,
@@ -9,6 +10,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Clock,
+  Download,
   Info,
   RefreshCw,
   Youtube,
@@ -19,13 +21,16 @@ import {
   TableCardSkeleton,
 } from '../../components/dashboard/DashboardSkeletons';
 import { KpiCard } from '../../components/dashboard/KpiCard';
+import { AnimatedBanner, SPRING_CRISP } from '../../components/motion/MotionPrimitives';
 import {
   type DailyAnalyticsRowLike,
   type DailySortField,
   type SortDirection,
+  buildSafeCsv,
   paginateRows,
   sortDailyRows,
   sumDailyTotals,
+  validateCustomDateRange,
 } from '../../utils/youtubeAnalyticsHelpers';
 
 type RangeDays = 7 | 28 | 90;
@@ -99,12 +104,22 @@ export function DashboardYouTubeDailyPage() {
   const [sortBy, setSortBy] = useState<DailySortField>('date');
   const [sortDir, setSortDir] = useState<SortDirection>('desc');
   const [page, setPage] = useState(1);
+  const [customOpen, setCustomOpen] = useState(false);
+  const [customStart, setCustomStart] = useState(() => buildUtcDateRange(28).startDate);
+  const [customEnd, setCustomEnd] = useState(() => buildUtcDateRange(28).endDate);
+  const [customRangeActive, setCustomRangeActive] = useState<{ startDate: string; endDate: string } | null>(null);
+  const [customError, setCustomError] = useState<string | null>(null);
 
   const reqIdRef = useRef(0);
 
-  const fetchDaily = useCallback(async (days: RangeDays, forceRefresh = false) => {
+  const fetchDaily = useCallback(
+    async (
+      days: RangeDays,
+      forceRefresh = false,
+      explicitRange?: { startDate: string; endDate: string } | null
+    ) => {
     const reqId = ++reqIdRef.current;
-    const windowRange = buildUtcDateRange(days);
+    const windowRange = explicitRange || buildUtcDateRange(days);
 
     if (forceRefresh) {
       setRefreshing(true);
@@ -216,14 +231,68 @@ export function DashboardYouTubeDailyPage() {
       setLoading(false);
       return;
     }
-    void fetchDaily(rangeDays, false);
-  }, [oauth.loading, oauth.youtubeConnected, rangeDays, fetchDaily]);
+    void fetchDaily(rangeDays, false, customRangeActive);
+  }, [oauth.loading, oauth.youtubeConnected, rangeDays, customRangeActive, fetchDaily]);
 
   const handleRangeChange = (nextDays: RangeDays) => {
+    setCustomRangeActive(null);
+    setCustomOpen(false);
+    setCustomError(null);
     const next = new URLSearchParams(searchParams);
     next.set('range', String(nextDays));
     setSearchParams(next, { replace: true });
     setPage(1);
+  };
+
+  const handleApplyCustomRange = () => {
+    const check = validateCustomDateRange(customStart, customEnd);
+    if (!check.valid) {
+      setCustomError(check.error);
+      return;
+    }
+    setCustomError(null);
+    setCustomRangeActive({ startDate: check.startDate, endDate: check.endDate });
+    setPage(1);
+  };
+
+  const handleExportCsv = () => {
+    if (sortedRows.length === 0) return;
+    const headers = [
+      'Date (PT)',
+      'Views',
+      'Watch Time (min)',
+      'Avg View Duration (sec)',
+      'Likes',
+      'Comments',
+      'Subscribers Gained',
+      'Subscribers Lost',
+      'Net Subscribers',
+    ];
+    const dataRows = sortedRows.map((r) => [
+      r.date,
+      r.views,
+      r.estimatedMinutesWatched,
+      r.averageViewDurationSeconds,
+      r.likes,
+      r.comments,
+      r.subscribersGained,
+      r.subscribersLost,
+      r.subscribersGained - r.subscribersLost,
+    ]);
+    const csv = buildSafeCsv(headers, dataRows);
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    const fileLabel = customRangeActive
+      ? `${customRangeActive.startDate}_to_${customRangeActive.endDate}`
+      : `${rangeDays}d`;
+    anchor.download = `creatorpulse-youtube-daily-${fileLabel}.csv`;
+    document.body.appendChild(anchor);
+    anchor.click();
+    document.body.removeChild(anchor);
+    URL.revokeObjectURL(url);
+    setNotice(`Exported ${sortedRows.length} finalized daily row${sortedRows.length === 1 ? '' : 's'} to CSV.`);
   };
 
   const handleSort = (field: DailySortField) => {
@@ -299,27 +368,68 @@ export function DashboardYouTubeDailyPage() {
               aria-label="Daily records date range"
               className="inline-flex items-center p-1 rounded-lg bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700"
             >
-              {([7, 28, 90] as RangeDays[]).map((d) => (
-                <button
-                  key={d}
-                  type="button"
-                  onClick={() => handleRangeChange(d)}
-                  className={`px-3 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                    rangeDays === d
-                      ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
-                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-                  }`}
-                >
-                  {d}d
-                </button>
-              ))}
+              {([7, 28, 90] as RangeDays[]).map((d) => {
+                const isActive = !customRangeActive && rangeDays === d;
+                return (
+                  <button
+                    key={d}
+                    type="button"
+                    onClick={() => handleRangeChange(d)}
+                    className={`relative px-3 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                      isActive
+                        ? 'text-slate-900 dark:text-white'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                    }`}
+                  >
+                    {isActive && (
+                      <motion.span
+                        layoutId="daily-range-pill"
+                        transition={SPRING_CRISP}
+                        className="absolute inset-0 rounded-md bg-white dark:bg-slate-900 shadow-sm"
+                        aria-hidden="true"
+                      />
+                    )}
+                    <span className="relative z-10">{d}d</span>
+                  </button>
+                );
+              })}
+              <button
+                type="button"
+                onClick={() => setCustomOpen((prev) => !prev)}
+                className={`relative px-3 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                  customRangeActive
+                    ? 'text-slate-900 dark:text-white'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                {customRangeActive && (
+                  <motion.span
+                    layoutId="daily-range-pill"
+                    transition={SPRING_CRISP}
+                    className="absolute inset-0 rounded-md bg-white dark:bg-slate-900 shadow-sm"
+                    aria-hidden="true"
+                  />
+                )}
+                <span className="relative z-10">Custom</span>
+              </button>
             </div>
+
+            {oauth.youtubeConnected && rows.length > 0 && (
+              <button
+                type="button"
+                onClick={handleExportCsv}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap"
+              >
+                <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                Export CSV
+              </button>
+            )}
 
             {oauth.youtubeConnected && (
               <button
                 type="button"
                 disabled={loading || refreshing}
-                onClick={() => void fetchDaily(rangeDays, true)}
+                onClick={() => void fetchDaily(rangeDays, true, customRangeActive)}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60 transition-colors whitespace-nowrap"
               >
                 <RefreshCw
@@ -331,6 +441,43 @@ export function DashboardYouTubeDailyPage() {
             )}
           </div>
         </div>
+
+        <AnimatedBanner show={customOpen} bannerKey="custom-range-bar">
+          <div className="flex flex-wrap items-end gap-3 p-3.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#080D1A] text-xs">
+            <label className="space-y-1">
+              <span className="block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                Start date
+              </span>
+              <input
+                type="date"
+                value={customStart}
+                onChange={(e) => setCustomStart(e.target.value)}
+                className="px-2.5 py-1.5 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0B1120] text-slate-900 dark:text-slate-100 font-mono text-xs"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                End date
+              </span>
+              <input
+                type="date"
+                value={customEnd}
+                onChange={(e) => setCustomEnd(e.target.value)}
+                className="px-2.5 py-1.5 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0B1120] text-slate-900 dark:text-slate-100 font-mono text-xs"
+              />
+            </label>
+            <button
+              type="button"
+              onClick={handleApplyCustomRange}
+              className="px-3 py-1.5 rounded-md bg-blue-700 hover:bg-blue-800 text-white font-medium transition-colors"
+            >
+              Apply range
+            </button>
+            {customError && (
+              <span className="text-rose-700 dark:text-rose-400 text-[11px]">{customError}</span>
+            )}
+          </div>
+        </AnimatedBanner>
       </div>
 
       {/* Disconnected state */}
@@ -393,7 +540,7 @@ export function DashboardYouTubeDailyPage() {
         </div>
       ) : (
         <div className="space-y-6 animate-tab-enter">
-          {notice && (
+          <AnimatedBanner show={Boolean(notice)} bannerKey={notice || 'notice'}>
             <div
               role="status"
               className="flex items-start gap-2.5 px-4 py-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/50 text-xs text-slate-700 dark:text-slate-200"
@@ -401,7 +548,7 @@ export function DashboardYouTubeDailyPage() {
               <Info className="w-4 h-4 shrink-0 mt-0.5 text-blue-600 dark:text-blue-400" aria-hidden="true" />
               <span>{notice}</span>
             </div>
-          )}
+          </AnimatedBanner>
 
           {/* Freshness & window summary line (clean, zero pill clutter) */}
           {meta && (

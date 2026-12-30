@@ -53,7 +53,10 @@ import {
   fetchConnectedInstagramAccount,
   fetchInstagramDailyInsights,
   fetchInstagramMediaWithInsights,
+  testInstagramConnection,
+  validateInstagramDateRange,
 } from '../services/instagramAnalyticsService.js';
+import { instagramSnapshotCache } from '../services/instagramSnapshotCache.js';
 import {
   InstagramOAuthError,
   createInstagramAuthorizationRequest,
@@ -615,6 +618,48 @@ privateApiRouter.all(
         }
       }
 
+      let liveInstagramCheck: {
+        accountStatus: DiagnosticStatus;
+        accountSummary: string;
+        insightsStatus: DiagnosticStatus;
+        insightsSummary: string;
+      } | null = null;
+
+      if (shouldVerifyLive) {
+        const igDoc = docs.find((d) => d.platform === 'instagram');
+        if (igDoc) {
+          try {
+            const igToken = await getValidInstagramAccessToken({
+              accountId: String(igDoc._id),
+              sessionOwnerId: session.sessionOwnerId,
+            });
+            const probe = await testInstagramConnection(
+              igToken.accessToken,
+              igToken.externalAccountId
+            );
+            const insightsCheck = probe.checks.find((c) => c.id === 'insights');
+            const accountCheck = probe.checks.find((c) => c.id === 'account');
+            liveInstagramCheck = {
+              accountStatus: probe.accountReachable ? 'connected' : 'error',
+              accountSummary: accountCheck?.message || 'Instagram account probe finished.',
+              insightsStatus: probe.insightsReachable ? 'connected' : 'error',
+              insightsSummary: insightsCheck?.message || 'Instagram insights probe finished.',
+            };
+          } catch (err) {
+            const msg =
+              err instanceof InstagramOAuthError
+                ? err.message
+                : 'Unable to verify stored Instagram authorization.';
+            liveInstagramCheck = {
+              accountStatus: 'error',
+              accountSummary: msg,
+              insightsStatus: 'error',
+              insightsSummary: msg,
+            };
+          }
+        }
+      }
+
       const payload = buildConfigDiagnostics({
         connectedAccounts: docs.map((d) => ({
           platform: d.platform,
@@ -626,6 +671,7 @@ privateApiRouter.all(
           lastSyncedAt: d.lastSyncedAt || null,
         })),
         liveYouTubeCheck,
+        liveInstagramCheck,
       });
 
       res.json(payload);
@@ -853,6 +899,8 @@ privateApiRouter.all(
 
       if (platform === 'youtube') {
         youtubeSnapshotCache.invalidateAccount(session.sessionOwnerId);
+      } else {
+        instagramSnapshotCache.invalidateAccount(session.sessionOwnerId);
       }
 
       const result = await ConnectedAccountModel.updateMany(
@@ -1035,6 +1083,7 @@ privateApiRouter.all(
           accountId: account.id,
           maxVideos,
           forceRefresh,
+          allowBackgroundRevalidate: !forceRefresh,
         },
         () =>
           fetchLatestYouTubeChannelSnapshot(tokenResult.accessToken, {
@@ -1054,10 +1103,7 @@ privateApiRouter.all(
         ).catch(() => undefined);
       }
 
-      const retrievedAtMs = Date.parse(cached.snapshot.fetchedAt);
-      const cacheAgeSeconds = Number.isFinite(retrievedAtMs)
-        ? Math.max(0, Math.floor((Date.now() - retrievedAtMs) / 1000))
-        : 0;
+      const cacheAgeSeconds = cached.ageSeconds;
       const latestPublishedVideoAt = cached.snapshot.videos
         .map((v) => v.publishedAt)
         .filter((d): d is string => Boolean(d))
@@ -1070,10 +1116,13 @@ privateApiRouter.all(
         accountId: account.id,
         analyticsPermissionGranted: tokenResult.analyticsPermissionGranted,
         cacheStatus: cached.cacheStatus,
+        cacheLayer: cached.cacheLayer,
         stale: cached.stale,
         throttled: cached.throttled,
         retryAfterSeconds: cached.retryAfterSeconds,
         expiresAt: cached.expiresAt,
+        backgroundRefreshTriggered: cached.backgroundRefreshTriggered,
+        coalesced: cached.coalesced,
         previousFetchedAt: cached.previousFetchedAt,
         channelObservedChanges: cached.channelObservedChanges,
         refreshError: cached.refreshError,
@@ -1081,8 +1130,12 @@ privateApiRouter.all(
         freshness: {
           retrievedAt: cached.snapshot.fetchedAt,
           cacheAgeSeconds,
-          isFresh: cached.cacheStatus === 'fresh' || (!cached.stale && cacheAgeSeconds < Math.floor(LATEST_SNAPSHOT_TTL_MS / 1000)),
+          isFresh:
+            cached.cacheStatus === 'fresh' ||
+            (!cached.stale && cacheAgeSeconds < Math.floor(LATEST_SNAPSHOT_TTL_MS / 1000)),
           ttlSeconds: Math.floor(LATEST_SNAPSHOT_TTL_MS / 1000),
+          cacheLayer: cached.cacheLayer,
+          backgroundRefreshTriggered: cached.backgroundRefreshTriggered,
         },
         ...cached.snapshot,
       });
@@ -1133,6 +1186,7 @@ privateApiRouter.all(
           startDate: range.startDate,
           endDate: range.endDate,
           forceRefresh,
+          allowBackgroundRevalidate: !forceRefresh,
         },
         () => fetchYouTubeChannelAnalytics(tokenResult.accessToken, range)
       );
@@ -1229,10 +1283,14 @@ privateApiRouter.all(
         platform: 'youtube',
         accountId: account.id,
         cacheStatus: cached.cacheStatus,
+        cacheLayer: cached.cacheLayer,
+        ageSeconds: cached.ageSeconds,
         stale: cached.stale,
         throttled: cached.throttled,
         retryAfterSeconds: cached.retryAfterSeconds,
         expiresAt: cached.expiresAt,
+        backgroundRefreshTriggered: cached.backgroundRefreshTriggered,
+        coalesced: cached.coalesced,
         refreshError: cached.refreshError,
         previousPeriod,
         ...cached.report,
@@ -1245,6 +1303,7 @@ privateApiRouter.all(
 
 /**
  * Live Instagram Professional account profile & counts via Meta Graph API v21.0.
+ * Cached per owner/account in memory + Redis with single-flight coalescing.
  */
 privateApiRouter.all(
   '/analytics/instagram/account',
@@ -1255,17 +1314,31 @@ privateApiRouter.all(
   async (req: AuthenticatedPrivateRequest, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const account = req.authorizedAccount!;
+    const forceRefresh = req.query.refresh === 'true' || req.query.refresh === '1';
     try {
       const tokenResult = await getValidInstagramAccessToken({
         accountId: account.id,
         sessionOwnerId: account.sessionOwnerId,
       });
-      const igAccount = await fetchConnectedInstagramAccount(tokenResult.accessToken);
-      const fetchedAt = new Date();
-      await ConnectedAccountModel.updateOne(
-        { _id: account.id, sessionOwnerId: account.sessionOwnerId, platform: 'instagram' },
-        { $set: { accountLabel: `@${igAccount.username}`.slice(0, 160), lastSyncedAt: fetchedAt } }
-      ).catch(() => undefined);
+      const cached = await instagramSnapshotCache.getOrFetchAccount(
+        {
+          sessionOwnerId: account.sessionOwnerId,
+          accountId: account.id,
+          forceRefresh,
+        },
+        () => fetchConnectedInstagramAccount(tokenResult.accessToken)
+      );
+      if (cached.cacheStatus === 'fresh') {
+        await ConnectedAccountModel.updateOne(
+          { _id: account.id, sessionOwnerId: account.sessionOwnerId, platform: 'instagram' },
+          {
+            $set: {
+              accountLabel: `@${cached.data.username}`.slice(0, 160),
+              lastSyncedAt: new Date(),
+            },
+          }
+        ).catch(() => undefined);
+      }
 
       res.json({
         ok: true,
@@ -1273,8 +1346,14 @@ privateApiRouter.all(
         platform: 'instagram',
         accountId: account.id,
         insightsPermissionGranted: tokenResult.insightsPermissionGranted,
-        lastSyncedAt: fetchedAt.toISOString(),
-        account: igAccount,
+        cacheStatus: cached.cacheStatus,
+        cacheLayer: cached.cacheLayer,
+        stale: cached.stale,
+        ageSeconds: cached.ageSeconds,
+        expiresAt: cached.expiresAt,
+        refreshError: cached.refreshError,
+        lastSyncedAt: new Date(Date.now() - cached.ageSeconds * 1000).toISOString(),
+        account: cached.data,
       });
     } catch (err) {
       handleInstagramEndpointError(res, err, '/api/private/analytics/instagram/account');
@@ -1284,6 +1363,7 @@ privateApiRouter.all(
 
 /**
  * Live Instagram daily account insights via Meta Graph API v21.0 (max 30 days per Meta request).
+ * Cached per owner/account/range in memory + Redis.
  */
 privateApiRouter.all(
   '/analytics/instagram/daily',
@@ -1294,7 +1374,9 @@ privateApiRouter.all(
   async (req: AuthenticatedPrivateRequest, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const account = req.authorizedAccount!;
+    const forceRefresh = req.query.refresh === 'true' || req.query.refresh === '1';
     try {
+      const range = validateInstagramDateRange(req.query.startDate, req.query.endDate);
       const tokenResult = await getValidInstagramAccessToken({
         accountId: account.id,
         sessionOwnerId: account.sessionOwnerId,
@@ -1309,22 +1391,40 @@ privateApiRouter.all(
         });
         return;
       }
-      const report = await fetchInstagramDailyInsights(
-        tokenResult.accessToken,
-        tokenResult.externalAccountId,
-        { startDate: req.query.startDate, endDate: req.query.endDate }
+      const cached = await instagramSnapshotCache.getOrFetchDaily(
+        {
+          sessionOwnerId: account.sessionOwnerId,
+          accountId: account.id,
+          startDate: range.startDate,
+          endDate: range.endDate,
+          forceRefresh,
+        },
+        () =>
+          fetchInstagramDailyInsights(
+            tokenResult.accessToken,
+            tokenResult.externalAccountId,
+            { startDate: range.startDate, endDate: range.endDate }
+          )
       );
-      await ConnectedAccountModel.updateOne(
-        { _id: account.id, sessionOwnerId: account.sessionOwnerId, platform: 'instagram' },
-        { $set: { lastSyncedAt: new Date() } }
-      ).catch(() => undefined);
+      if (cached.cacheStatus === 'fresh') {
+        await ConnectedAccountModel.updateOne(
+          { _id: account.id, sessionOwnerId: account.sessionOwnerId, platform: 'instagram' },
+          { $set: { lastSyncedAt: new Date(cached.data.fetchedAt) } }
+        ).catch(() => undefined);
+      }
 
       res.json({
         ok: true,
         accessMode: 'connected',
         platform: 'instagram',
         accountId: account.id,
-        ...report,
+        cacheStatus: cached.cacheStatus,
+        cacheLayer: cached.cacheLayer,
+        stale: cached.stale,
+        ageSeconds: cached.ageSeconds,
+        expiresAt: cached.expiresAt,
+        refreshError: cached.refreshError,
+        ...cached.data,
       });
     } catch (err) {
       handleInstagramEndpointError(res, err, '/api/private/analytics/instagram/daily');
@@ -1344,6 +1444,7 @@ privateApiRouter.all(
   async (req: AuthenticatedPrivateRequest, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const account = req.authorizedAccount!;
+    const forceRefresh = req.query.refresh === 'true' || req.query.refresh === '1';
     try {
       const tokenResult = await getValidInstagramAccessToken({
         accountId: account.id,
@@ -1351,20 +1452,69 @@ privateApiRouter.all(
       });
       const rawLimit = Number(req.query.limit ?? 10);
       const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(25, Math.trunc(rawLimit))) : 10;
-      const result = await fetchInstagramMediaWithInsights(
-        tokenResult.accessToken,
-        tokenResult.externalAccountId,
-        limit
+      const cached = await instagramSnapshotCache.getOrFetchMedia(
+        {
+          sessionOwnerId: account.sessionOwnerId,
+          accountId: account.id,
+          limit,
+          forceRefresh,
+        },
+        () =>
+          fetchInstagramMediaWithInsights(
+            tokenResult.accessToken,
+            tokenResult.externalAccountId,
+            limit
+          )
       );
       res.json({
         ok: true,
         accessMode: 'connected',
         platform: 'instagram',
         accountId: account.id,
-        ...result,
+        cacheStatus: cached.cacheStatus,
+        cacheLayer: cached.cacheLayer,
+        stale: cached.stale,
+        ageSeconds: cached.ageSeconds,
+        expiresAt: cached.expiresAt,
+        refreshError: cached.refreshError,
+        ...cached.data,
       });
     } catch (err) {
       handleInstagramEndpointError(res, err, '/api/private/analytics/instagram/media');
+    }
+  }
+);
+
+/**
+ * Dedicated live connection test for an already-connected Instagram Professional account.
+ * Probes profile linkage, daily insights permission, and media endpoint safely without exposing tokens.
+ */
+privateApiRouter.all(
+  '/analytics/instagram/test',
+  allowMethods(['POST']),
+  privateAuthLimiter,
+  requirePrivateSession,
+  requireOwnedPlatformAccount('instagram'),
+  async (req: AuthenticatedPrivateRequest, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const account = req.authorizedAccount!;
+    try {
+      const tokenResult = await getValidInstagramAccessToken({
+        accountId: account.id,
+        sessionOwnerId: account.sessionOwnerId,
+      });
+      const probe = await testInstagramConnection(
+        tokenResult.accessToken,
+        tokenResult.externalAccountId
+      );
+      res.json({
+        ok: true,
+        platform: 'instagram',
+        accountId: account.id,
+        ...probe,
+      });
+    } catch (err) {
+      handleInstagramEndpointError(res, err, '/api/private/analytics/instagram/test');
     }
   }
 );

@@ -42,6 +42,7 @@ export type SecurityEventType =
   | 'oauth_token_refresh_failed'
   | 'oauth_revoked'
   | 'youtube_api_error'
+  | 'instagram_api_error'
   | 'suspicious_activity_threshold'
   | 'api_error'
   | 'mongodb_connecting'

@@ -260,3 +260,209 @@ export function shortenVideoLabel(title: string, maxLength = 22): string {
   if (cleaned.length <= maxLength) return cleaned;
   return `${cleaned.slice(0, Math.max(1, maxLength - 1)).trimEnd()}…`;
 }
+
+export interface AggregatedAnalyticsBucket {
+  bucketKey: string;
+  label: string;
+  startDate: string;
+  endDate: string;
+  daysIncluded: number;
+  views: number;
+  estimatedMinutesWatched: number;
+  likes: number;
+  comments: number;
+  subscribersGained: number;
+  subscribersLost: number;
+  netSubscribers: number;
+}
+
+function isoWeekStartUtc(dateStr: string): string {
+  const dt = new Date(`${dateStr}T00:00:00Z`);
+  if (Number.isNaN(dt.getTime())) return dateStr;
+  const day = dt.getUTCDay(); // 0 = Sun, 1 = Mon, ...
+  const diffToMonday = day === 0 ? -6 : 1 - day;
+  dt.setUTCDate(dt.getUTCDate() + diffToMonday);
+  return dt.toISOString().slice(0, 10);
+}
+
+/**
+ * Aggregates finalized daily YouTube Analytics rows into Monday-aligned weekly buckets.
+ * Never fabricates missing days; `daysIncluded` reports how many finalized rows fell inside each week.
+ */
+export function aggregateDailyToWeekly(
+  rows: readonly DailyAnalyticsRowLike[]
+): AggregatedAnalyticsBucket[] {
+  const buckets = new Map<string, AggregatedAnalyticsBucket>();
+  const sorted = [...rows].sort((a, b) => a.date.localeCompare(b.date));
+
+  for (const r of sorted) {
+    const weekStart = isoWeekStartUtc(r.date);
+    const existing = buckets.get(weekStart);
+    if (!existing) {
+      buckets.set(weekStart, {
+        bucketKey: weekStart,
+        label: weekStart.slice(5),
+        startDate: r.date,
+        endDate: r.date,
+        daysIncluded: 1,
+        views: r.views,
+        estimatedMinutesWatched: r.estimatedMinutesWatched,
+        likes: r.likes,
+        comments: r.comments,
+        subscribersGained: r.subscribersGained,
+        subscribersLost: r.subscribersLost,
+        netSubscribers: r.subscribersGained - r.subscribersLost,
+      });
+    } else {
+      existing.endDate = r.date;
+      existing.daysIncluded += 1;
+      existing.views += r.views;
+      existing.estimatedMinutesWatched += r.estimatedMinutesWatched;
+      existing.likes += r.likes;
+      existing.comments += r.comments;
+      existing.subscribersGained += r.subscribersGained;
+      existing.subscribersLost += r.subscribersLost;
+      existing.netSubscribers = existing.subscribersGained - existing.subscribersLost;
+    }
+  }
+
+  return Array.from(buckets.values()).sort((a, b) => a.bucketKey.localeCompare(b.bucketKey));
+}
+
+/**
+ * Aggregates finalized daily YouTube Analytics rows into calendar-month (`YYYY-MM`) buckets.
+ */
+export function aggregateDailyToMonthly(
+  rows: readonly DailyAnalyticsRowLike[]
+): AggregatedAnalyticsBucket[] {
+  const buckets = new Map<string, AggregatedAnalyticsBucket>();
+  const sorted = [...rows].sort((a, b) => a.date.localeCompare(b.date));
+
+  for (const r of sorted) {
+    const monthKey = r.date.slice(0, 7);
+    const existing = buckets.get(monthKey);
+    if (!existing) {
+      buckets.set(monthKey, {
+        bucketKey: monthKey,
+        label: monthKey,
+        startDate: r.date,
+        endDate: r.date,
+        daysIncluded: 1,
+        views: r.views,
+        estimatedMinutesWatched: r.estimatedMinutesWatched,
+        likes: r.likes,
+        comments: r.comments,
+        subscribersGained: r.subscribersGained,
+        subscribersLost: r.subscribersLost,
+        netSubscribers: r.subscribersGained - r.subscribersLost,
+      });
+    } else {
+      existing.endDate = r.date;
+      existing.daysIncluded += 1;
+      existing.views += r.views;
+      existing.estimatedMinutesWatched += r.estimatedMinutesWatched;
+      existing.likes += r.likes;
+      existing.comments += r.comments;
+      existing.subscribersGained += r.subscribersGained;
+      existing.subscribersLost += r.subscribersLost;
+      existing.netSubscribers = existing.subscribersGained - existing.subscribersLost;
+    }
+  }
+
+  return Array.from(buckets.values()).sort((a, b) => a.bucketKey.localeCompare(b.bucketKey));
+}
+
+export interface ChannelAverages {
+  avgDailyViews: number | null;
+  avgDailyWatchMinutes: number | null;
+  avgViewsPerLoadedVideo: number | null;
+  daysEvaluated: number;
+  videosEvaluated: number;
+}
+
+export function computeChannelAverages(
+  rows: readonly DailyAnalyticsRowLike[],
+  videos: readonly VideoStatisticsLike[]
+): ChannelAverages {
+  const days = rows.length;
+  const totals = sumDailyTotals(rows);
+  const validVideoViews = videos
+    .map((v) => v.viewCount)
+    .filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0);
+
+  return {
+    avgDailyViews: days > 0 ? Math.round(totals.views / days) : null,
+    avgDailyWatchMinutes: days > 0 ? Math.round(totals.estimatedMinutesWatched / days) : null,
+    avgViewsPerLoadedVideo:
+      validVideoViews.length > 0
+        ? Math.round(validVideoViews.reduce((s, v) => s + v, 0) / validVideoViews.length)
+        : null,
+    daysEvaluated: days,
+    videosEvaluated: validVideoViews.length,
+  };
+}
+
+export function identifyBestDay<T extends DailyAnalyticsRowLike>(rows: readonly T[]): T | null {
+  if (rows.length === 0) return null;
+  let best = rows[0];
+  for (let i = 1; i < rows.length; i++) {
+    if (rows[i].views > best.views) {
+      best = rows[i];
+    } else if (rows[i].views === best.views && rows[i].date > best.date) {
+      best = rows[i];
+    }
+  }
+  return best;
+}
+
+export function validateCustomDateRange(
+  startDate: string,
+  endDate: string
+): { valid: true; startDate: string; endDate: string; days: number } | { valid: false; error: string } {
+  const re = /^\d{4}-\d{2}-\d{2}$/;
+  const s = startDate.trim();
+  const e = endDate.trim();
+  if (!re.test(s) || !re.test(e)) {
+    return { valid: false, error: 'Use YYYY-MM-DD format for both start and end dates.' };
+  }
+  const sMs = Date.parse(`${s}T00:00:00Z`);
+  const eMs = Date.parse(`${e}T00:00:00Z`);
+  if (!Number.isFinite(sMs) || !Number.isFinite(eMs)) {
+    return { valid: false, error: 'One of the selected dates is invalid.' };
+  }
+  if (sMs > eMs) {
+    return { valid: false, error: 'Start date must be on or before end date.' };
+  }
+  const days = Math.floor((eMs - sMs) / (24 * 60 * 60 * 1000)) + 1;
+  if (days > 366) {
+    return { valid: false, error: 'Custom range cannot exceed 366 days.' };
+  }
+  if (eMs > Date.now() + 24 * 60 * 60 * 1000) {
+    return { valid: false, error: 'End date cannot be in the future.' };
+  }
+  return { valid: true, startDate: s, endDate: e, days };
+}
+
+/**
+ * Neutralizes spreadsheet formula injection (CWE-1236) and escapes CSV values per RFC 4180.
+ */
+export function neutralizeCsvCell(value: string | number | boolean | null | undefined): string {
+  if (value === null || value === undefined) return '';
+  let str = String(value);
+  if (typeof value === 'string' && /^[=+\-@\t\r]/.test(str)) {
+    str = `'${str}`;
+  }
+  if (/[",\r\n]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+}
+
+export function buildSafeCsv(
+  headers: readonly string[],
+  rows: ReadonlyArray<ReadonlyArray<string | number | boolean | null | undefined>>
+): string {
+  const headerLine = headers.map((h) => neutralizeCsvCell(h)).join(',');
+  const dataLines = rows.map((row) => row.map((cell) => neutralizeCsvCell(cell)).join(','));
+  return [headerLine, ...dataLines].join('\r\n');
+}

@@ -1,6 +1,23 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertCircle, Clock, ExternalLink, Info, Instagram, RefreshCw, Unplug } from 'lucide-react';
+import { motion } from 'framer-motion';
+import {
+  AlertCircle,
+  CheckCircle2,
+  Clock,
+  ExternalLink,
+  Info,
+  Instagram,
+  RefreshCw,
+  ShieldCheck,
+  Unplug,
+} from 'lucide-react';
 import { MultiSeriesAreaChart } from '../charts/AnalyticsCharts';
+import { AnimatedBanner, SPRING_CRISP } from '../motion/MotionPrimitives';
+import {
+  ChartCardSkeleton,
+  KpiGridSkeleton,
+  TableCardSkeleton,
+} from './DashboardSkeletons';
 import { KpiCard } from './KpiCard';
 
 interface LiveInstagramAccount {
@@ -90,6 +107,13 @@ export function LiveInstagramAnalyticsPanel({
   const [dailyError, setDailyError] = useState<{ code?: string; message: string } | null>(null);
   const [mediaError, setMediaError] = useState<string | null>(null);
   const [dateWindow, setDateWindow] = useState(() => buildIgDateRange(28));
+  const [testing, setTesting] = useState(false);
+  const [testResult, setTestResult] = useState<{
+    overallOk: boolean;
+    summary: string;
+    graphApiVersion: string;
+    checks: Array<{ id: string; label: string; ok: boolean; message: string }>;
+  } | null>(null);
 
   const requestIdRef = useRef(0);
   const accountRef = useRef<LiveInstagramAccount | null>(null);
@@ -244,6 +268,50 @@ export function LiveInstagramAnalyticsPanel({
     void fetchLive(rangeDays, false);
   }, [fetchLive, rangeDays]);
 
+  const handleTestConnection = useCallback(async () => {
+    setTesting(true);
+    setTestResult(null);
+    try {
+      const res = await fetch('/api/private/analytics/instagram/test', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'X-Requested-With': 'CreatorPulse' },
+      });
+      const data = (await res.json()) as {
+        ok: boolean;
+        overallOk?: boolean;
+        summary?: string;
+        graphApiVersion?: string;
+        checks?: Array<{ id: string; label: string; ok: boolean; message: string }>;
+        error?: string;
+      };
+      if (!res.ok || !data.ok) {
+        setTestResult({
+          overallOk: false,
+          summary: data.error || 'Connection test could not be completed.',
+          graphApiVersion: 'v21.0',
+          checks: [],
+        });
+        return;
+      }
+      setTestResult({
+        overallOk: Boolean(data.overallOk),
+        summary: data.summary || 'Connection test completed.',
+        graphApiVersion: data.graphApiVersion || 'v21.0',
+        checks: Array.isArray(data.checks) ? data.checks : [],
+      });
+    } catch {
+      setTestResult({
+        overallOk: false,
+        summary: 'Network error while testing Instagram Graph API connection.',
+        graphApiVersion: 'v21.0',
+        checks: [],
+      });
+    } finally {
+      setTesting(false);
+    }
+  }, []);
+
   const reachChartData = useMemo(
     () =>
       dailyRows
@@ -312,21 +380,42 @@ export function LiveInstagramAnalyticsPanel({
             aria-label="Instagram daily insights date range"
             className="inline-flex items-center p-1 rounded-lg bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700"
           >
-            {([7, 14, 28] as IgRangeDays[]).map((d) => (
-              <button
-                key={d}
-                type="button"
-                onClick={() => setRangeDays(d)}
-                className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                  rangeDays === d
-                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
-                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-                }`}
-              >
-                {d}d
-              </button>
-            ))}
+            {([7, 14, 28] as IgRangeDays[]).map((d) => {
+              const isActive = rangeDays === d;
+              return (
+                <button
+                  key={d}
+                  type="button"
+                  onClick={() => setRangeDays(d)}
+                  className={`relative px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                    isActive
+                      ? 'text-slate-900 dark:text-white'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  {isActive && (
+                    <motion.span
+                      layoutId="ig-range-pill"
+                      transition={SPRING_CRISP}
+                      className="absolute inset-0 rounded-md bg-white dark:bg-slate-900 shadow-sm"
+                      aria-hidden="true"
+                    />
+                  )}
+                  <span className="relative z-10">{d}d</span>
+                </button>
+              );
+            })}
           </div>
+
+          <button
+            type="button"
+            disabled={testing}
+            onClick={() => void handleTestConnection()}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60 transition-colors whitespace-nowrap"
+          >
+            <ShieldCheck className={`w-3.5 h-3.5 ${testing ? 'animate-pulse' : ''}`} aria-hidden="true" />
+            {testing ? 'Testing...' : 'Test Connection'}
+          </button>
 
           <button
             type="button"
@@ -353,10 +442,45 @@ export function LiveInstagramAnalyticsPanel({
       </div>
 
       <div className="p-6 space-y-6">
+        <AnimatedBanner show={Boolean(testResult)} bannerKey={testResult?.summary || 'ig-test'}>
+          {testResult && (
+            <div
+              role="status"
+              className={`rounded-lg border p-4 text-xs space-y-2 ${
+                testResult.overallOk
+                  ? 'border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/30 text-emerald-950 dark:text-emerald-100'
+                  : 'border-amber-200 dark:border-amber-900/60 bg-amber-50/70 dark:bg-amber-950/30 text-amber-950 dark:text-amber-100'
+              }`}
+            >
+              <div className="flex items-center gap-2 font-semibold">
+                {testResult.overallOk ? (
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" aria-hidden="true" />
+                ) : (
+                  <AlertCircle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" aria-hidden="true" />
+                )}
+                <span>
+                  {testResult.summary} (Graph API {testResult.graphApiVersion})
+                </span>
+              </div>
+              {testResult.checks.length > 0 && (
+                <ul className="space-y-1 pl-6 list-disc text-[11px] opacity-90">
+                  {testResult.checks.map((chk) => (
+                    <li key={chk.id}>
+                      <strong>{chk.label}:</strong> {chk.message}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+        </AnimatedBanner>
+
         {accountLoading && !account ? (
-          <p className="text-sm text-slate-500 dark:text-slate-400">
-            Loading connected Instagram Professional account from Meta Graph API...
-          </p>
+          <div className="space-y-6">
+            <KpiGridSkeleton count={3} />
+            <ChartCardSkeleton heightClass="h-52" />
+            <TableCardSkeleton rows={5} columns={5} />
+          </div>
         ) : accountError ? (
           <div
             role="alert"

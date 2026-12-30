@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { logSecurityEvent } from '../security/logger.js';
+import { withHttpRetry } from '../utils/resilience.js';
 import { META_GRAPH_VERSION, type FetchLike } from './instagramOAuthService.js';
 
 /**
@@ -150,22 +151,33 @@ async function fetchMetaJson(
   url: string,
   accessToken: string
 ): Promise<{ ok: boolean; status: number; data: unknown }> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), API_TIMEOUT_MS);
-  try {
-    const resp = await fetchFn(url, {
-      method: 'GET',
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        Accept: 'application/json',
-      },
-      signal: controller.signal,
-    });
-    const data = await resp.json().catch(() => null);
-    return { ok: resp.ok, status: resp.status, data };
-  } finally {
-    clearTimeout(timer);
-  }
+  const { result } = await withHttpRetry(
+    async () => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), API_TIMEOUT_MS);
+      try {
+        const resp = await fetchFn(url, {
+          method: 'GET',
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            Accept: 'application/json',
+          },
+          signal: controller.signal,
+        });
+        const data = await resp.json().catch(() => null);
+        return {
+          ok: resp.ok,
+          status: resp.status,
+          data,
+          retryAfterHeader: resp.headers?.get?.('retry-after') ?? null,
+        };
+      } finally {
+        clearTimeout(timer);
+      }
+    },
+    { maxRetries: 2, baseDelayMs: 150, maxDelayMs: 1_500 }
+  );
+  return { ok: result.ok, status: result.status, data: result.data };
 }
 
 const accountsResponseSchema = z.object({
@@ -213,7 +225,7 @@ export async function fetchConnectedInstagramAccount(
 
   if (!result.ok) {
     const err = classifyMetaApiError(result.status, result.data);
-    logSecurityEvent('warn', 'youtube_api_error', {
+    logSecurityEvent('warn', 'instagram_api_error', {
       platform: 'instagram',
       endpoint: 'me_accounts',
       category: err.code,
@@ -518,5 +530,158 @@ export async function fetchInstagramMediaWithInsights(
   return {
     items,
     fetchedAt: new Date().toISOString(),
+  };
+}
+
+export interface InstagramConnectionTestResult {
+  checkedAt: string;
+  graphApiVersion: string;
+  overallOk: boolean;
+  accountReachable: boolean;
+  insightsReachable: boolean;
+  mediaReachable: boolean;
+  username: string | null;
+  pageName: string | null;
+  summary: string;
+  checks: Array<{
+    id: 'account' | 'insights' | 'media';
+    label: string;
+    ok: boolean;
+    message: string;
+  }>;
+}
+
+/**
+ * Runs a safe, read-only diagnostic probe against the official Meta Graph API
+ * for an already-authorized Instagram Professional account. Never exposes tokens.
+ */
+export async function testInstagramConnection(
+  accessToken: string,
+  expectedIgUserId?: string | null,
+  fetchFn: FetchLike = fetch
+): Promise<InstagramConnectionTestResult> {
+  const checks: InstagramConnectionTestResult['checks'] = [];
+  let accountReachable = false;
+  let insightsReachable = false;
+  let mediaReachable = false;
+  let username: string | null = null;
+  let pageName: string | null = null;
+  let resolvedIgId = expectedIgUserId || '';
+
+  try {
+    const account = await fetchConnectedInstagramAccount(accessToken, fetchFn);
+    accountReachable = true;
+    username = account.username;
+    pageName = account.pageName;
+    resolvedIgId = account.igUserId;
+    checks.push({
+      id: 'account',
+      label: 'Instagram Professional profile',
+      ok: true,
+      message: `Verified @${account.username} linked to Page "${account.pageName}".`,
+    });
+  } catch (err) {
+    checks.push({
+      id: 'account',
+      label: 'Instagram Professional profile',
+      ok: false,
+      message:
+        err instanceof InstagramApiError
+          ? err.message
+          : 'Unable to verify Instagram Professional account linkage.',
+    });
+  }
+
+  if (resolvedIgId && /^\d{5,32}$/.test(resolvedIgId)) {
+    const end = new Date();
+    const start = new Date(end.getTime() - 2 * 24 * 60 * 60 * 1000);
+    try {
+      const insights = await fetchInstagramDailyInsights(
+        accessToken,
+        resolvedIgId,
+        {
+          startDate: start.toISOString().slice(0, 10),
+          endDate: end.toISOString().slice(0, 10),
+        },
+        fetchFn
+      );
+      insightsReachable = true;
+      checks.push({
+        id: 'insights',
+        label: 'Account insights permission',
+        ok: true,
+        message:
+          insights.returnedDays > 0
+            ? `Insights endpoint responded (${insights.returnedDays} daily row${insights.returnedDays === 1 ? '' : 's'}).`
+            : 'Insights endpoint reachable (0 rows returned for the last 3 days).',
+      });
+    } catch (err) {
+      checks.push({
+        id: 'insights',
+        label: 'Account insights permission',
+        ok: false,
+        message:
+          err instanceof InstagramApiError
+            ? err.message
+            : 'Insights check failed. Confirm instagram_manage_insights is approved.',
+      });
+    }
+
+    try {
+      const media = await fetchInstagramMediaWithInsights(accessToken, resolvedIgId, 1, fetchFn);
+      mediaReachable = true;
+      checks.push({
+        id: 'media',
+        label: 'Recent media endpoint',
+        ok: true,
+        message:
+          media.items.length > 0
+            ? 'Recent media and supported insights returned cleanly.'
+            : 'Media endpoint reachable (no published posts found).',
+      });
+    } catch (err) {
+      checks.push({
+        id: 'media',
+        label: 'Recent media endpoint',
+        ok: false,
+        message:
+          err instanceof InstagramApiError
+            ? err.message
+            : 'Media endpoint check failed.',
+      });
+    }
+  } else {
+    checks.push(
+      {
+        id: 'insights',
+        label: 'Account insights permission',
+        ok: false,
+        message: 'Skipped until an eligible Instagram Professional account is linked.',
+      },
+      {
+        id: 'media',
+        label: 'Recent media endpoint',
+        ok: false,
+        message: 'Skipped until an eligible Instagram Professional account is linked.',
+      }
+    );
+  }
+
+  const overallOk = accountReachable && insightsReachable && mediaReachable;
+  return {
+    checkedAt: new Date().toISOString(),
+    graphApiVersion: META_GRAPH_VERSION,
+    overallOk,
+    accountReachable,
+    insightsReachable,
+    mediaReachable,
+    username,
+    pageName,
+    summary: overallOk
+      ? 'All Instagram Professional API checks passed.'
+      : accountReachable
+        ? 'Account connected, but one or more insights/media checks need attention.'
+        : 'Unable to reach an eligible Instagram Professional account.',
+    checks,
   };
 }

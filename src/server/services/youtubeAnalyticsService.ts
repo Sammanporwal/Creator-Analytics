@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { logSecurityEvent } from '../security/logger.js';
+import { withHttpRetry } from '../utils/resilience.js';
 import type { FetchLike } from './youtubeOAuthService.js';
 
 /**
@@ -310,22 +311,33 @@ async function fetchJsonWithTimeout(
   url: string,
   accessToken: string
 ): Promise<{ ok: boolean; status: number; data: unknown }> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), API_TIMEOUT_MS);
-  try {
-    const resp = await fetchFn(url, {
-      method: 'GET',
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        Accept: 'application/json',
-      },
-      signal: controller.signal,
-    });
-    const data = await resp.json().catch(() => null);
-    return { ok: resp.ok, status: resp.status, data };
-  } finally {
-    clearTimeout(timer);
-  }
+  const { result } = await withHttpRetry(
+    async () => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), API_TIMEOUT_MS);
+      try {
+        const resp = await fetchFn(url, {
+          method: 'GET',
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            Accept: 'application/json',
+          },
+          signal: controller.signal,
+        });
+        const data = await resp.json().catch(() => null);
+        return {
+          ok: resp.ok,
+          status: resp.status,
+          data,
+          retryAfterHeader: resp.headers?.get?.('retry-after') ?? null,
+        };
+      } finally {
+        clearTimeout(timer);
+      }
+    },
+    { maxRetries: 2, baseDelayMs: 150, maxDelayMs: 1_500 }
+  );
+  return { ok: result.ok, status: result.status, data: result.data };
 }
 
 export async function fetchAuthenticatedYouTubeChannel(
