@@ -21,7 +21,12 @@ export const ALLOWED_READONLY_SCOPES: Record<OAuthPlatform, readonly string[]> =
     'https://www.googleapis.com/auth/youtube.readonly',
     'https://www.googleapis.com/auth/yt-analytics.readonly',
   ],
-  instagram: ['instagram_basic', 'instagram_manage_insights', 'pages_show_list'],
+  instagram: [
+    'instagram_basic',
+    'instagram_manage_insights',
+    'pages_show_list',
+    'pages_read_engagement',
+  ],
 } as const;
 
 export const OAUTH_CALLBACK_PATHS: Record<OAuthPlatform, string> = {

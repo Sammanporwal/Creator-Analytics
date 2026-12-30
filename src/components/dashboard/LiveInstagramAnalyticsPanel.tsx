@@ -24,8 +24,8 @@ interface LiveInstagramAccount {
   igUserId: string;
   username: string;
   name: string;
-  pageId: string;
-  pageName: string;
+  pageId: string | null;
+  pageName: string | null;
   profilePictureUrl: string | null;
   followersCount: number | null;
   followsCount: number | null;

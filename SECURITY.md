@@ -47,6 +47,7 @@ Recommended / Optional:
 | `YOUTUBE_CLIENT_ID` / `YOUTUBE_CLIENT_SECRET` | Optional Google OAuth credentials for YouTube Connected Analytics (`youtube.readonly`, `yt-analytics.readonly`). |
 | `META_APP_ID` / `META_APP_SECRET` | Preferred Meta OAuth credentials for Instagram Professional Analytics (`INSTAGRAM_APP_ID` / `INSTAGRAM_APP_SECRET` supported as legacy fallbacks). |
 | `META_REDIRECT_URI` | Optional explicit Meta OAuth callback URL override; defaults to `${APP_URL}/auth/callback/instagram`. |
+| `META_LOGIN_CONFIG_ID` | Numeric Configuration ID from Meta Facebook Login for Business (enables Unified Login `config_id` + non-expiring SUAT mode). |
 
 ---
 

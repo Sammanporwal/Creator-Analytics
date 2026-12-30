@@ -240,6 +240,27 @@ export function buildEnvVarAudit(env: ServerEnv = getServerEnv()): EnvVarAuditIt
           : 'Set META_REDIRECT_URI to https://<your-domain>/auth/callback/instagram or unset it to derive from APP_URL.'
         : 'Register <APP_URL>/auth/callback/instagram in Meta Developer Console when enabling Instagram OAuth.',
     },
+    {
+      name: 'META_LOGIN_CONFIG_ID',
+      group: 'instagram',
+      configured: Boolean(env.metaLoginConfigId),
+      valid: env.metaLoginConfigId ? /^\d{5,32}$/.test(env.metaLoginConfigId) : null,
+      status: env.metaLoginConfigId
+        ? /^\d{5,32}$/.test(env.metaLoginConfigId)
+          ? 'configured'
+          : 'invalid'
+        : 'optional_unset',
+      message: env.metaLoginConfigId
+        ? /^\d{5,32}$/.test(env.metaLoginConfigId)
+          ? 'Facebook Login for Business configuration ID is set (Unified Login / SUAT mode active).'
+          : 'META_LOGIN_CONFIG_ID must be a numeric Meta configuration ID.'
+        : 'Not set. Legacy scope-based Meta OAuth mode is active.',
+      actionNeeded: env.metaLoginConfigId
+        ? /^\d{5,32}$/.test(env.metaLoginConfigId)
+          ? 'No action needed.'
+          : 'Copy the numeric Configuration ID from Meta Facebook Login for Business into Render.'
+        : 'Set META_LOGIN_CONFIG_ID in Render when using Instagram API with Unified Login (SUAT).',
+    },
 
     // Infrastructure
     {

@@ -512,6 +512,7 @@ oauthCallbackRouter.all(
         redirectUri: consumed.redirectUri,
         appId: env.metaAppId,
         appSecret: env.metaAppSecret,
+        isBusinessConfigFlow: Boolean(env.metaLoginConfigId),
       });
 
       let igAccount;
@@ -535,6 +536,23 @@ oauthCallbackRouter.all(
       const accessTokenEncrypted = encryptSecret(tokens.accessToken, aad);
       const now = new Date();
 
+      const igSetFields: Record<string, unknown> = {
+        accountLabel: `@${igAccount.username}`.slice(0, 160),
+        accountType: 'business',
+        scopes: tokens.grantedScopes,
+        accessTokenEncrypted,
+        tokenType: tokens.tokenType,
+        analyticsPermissionGranted: tokens.insightsPermissionGranted,
+        status: 'active',
+        lastRefreshedAt: now,
+      };
+      const igUnsetFields: Record<string, 1> = { revokedAt: 1 };
+      if (tokens.expiresAt) {
+        igSetFields.tokenExpiresAt = tokens.expiresAt;
+      } else {
+        igUnsetFields.tokenExpiresAt = 1;
+      }
+
       const accountDoc = await ConnectedAccountModel.findOneAndUpdate(
         {
           sessionOwnerId: consumed.sessionOwnerId,
@@ -542,18 +560,8 @@ oauthCallbackRouter.all(
           externalAccountId: igAccount.igUserId,
         },
         {
-          $set: {
-            accountLabel: `@${igAccount.username}`.slice(0, 160),
-            accountType: 'business',
-            scopes: tokens.grantedScopes,
-            accessTokenEncrypted,
-            tokenType: tokens.tokenType,
-            tokenExpiresAt: tokens.expiresAt,
-            analyticsPermissionGranted: tokens.insightsPermissionGranted,
-            status: 'active',
-            lastRefreshedAt: now,
-          },
-          $unset: { revokedAt: 1 },
+          $set: igSetFields,
+          $unset: igUnsetFields,
           $setOnInsert: {
             sessionOwnerId: consumed.sessionOwnerId,
             platform: 'instagram',

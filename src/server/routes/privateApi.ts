@@ -780,6 +780,7 @@ privateApiRouter.all('/oauth/:platform/authorize', allowMethods(['POST']), priva
             redirectUri: resolveInstagramRedirectUri(),
             sessionOwnerId,
             existingSessionTokenHash,
+            configId: env.metaLoginConfigId || undefined,
           });
 
     const secureCookie = env.isProduction || req.secure;

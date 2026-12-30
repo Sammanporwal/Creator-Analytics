@@ -67,10 +67,11 @@ const metaPermissionsResponseSchema = z.object({
 
 export interface ValidatedMetaTokens {
   accessToken: string;
-  expiresAt: Date;
+  expiresAt: Date | null;
   grantedScopes: string[];
   insightsPermissionGranted: boolean;
   tokenType: string;
+  isSystemUserToken: boolean;
 }
 
 export class InstagramOAuthError extends Error {
@@ -120,12 +121,19 @@ export function buildMetaInstagramAuthUrl(params: {
   redirectUri: string;
   state: string;
   codeChallenge: string;
+  configId?: string;
 }): string {
   const url = new URL(META_AUTH_ENDPOINT);
   url.searchParams.set('client_id', params.appId);
   url.searchParams.set('redirect_uri', params.redirectUri);
   url.searchParams.set('response_type', 'code');
-  url.searchParams.set('scope', ALLOWED_READONLY_SCOPES.instagram.join(','));
+  const trimmedConfigId = params.configId?.trim();
+  if (trimmedConfigId) {
+    // Facebook Login for Business / Unified Login locks permissions inside the saved configuration ID.
+    url.searchParams.set('config_id', trimmedConfigId);
+  } else {
+    url.searchParams.set('scope', ALLOWED_READONLY_SCOPES.instagram.join(','));
+  }
   url.searchParams.set('state', params.state);
   url.searchParams.set('code_challenge', params.codeChallenge);
   url.searchParams.set('code_challenge_method', 'S256');
@@ -189,6 +197,7 @@ export async function createInstagramAuthorizationRequest(
     redirectUri: string;
     sessionOwnerId: string;
     existingSessionTokenHash?: string;
+    configId?: string;
   },
   store: InstagramOAuthStateStore = mongoInstagramOAuthStateStore
 ): Promise<{
@@ -221,6 +230,7 @@ export async function createInstagramAuthorizationRequest(
     redirectUri: params.redirectUri,
     state,
     codeChallenge: pkce.codeChallenge,
+    configId: params.configId,
   });
 
   return {
@@ -335,8 +345,11 @@ async function fetchGrantedMetaPermissions(
 }
 
 /**
- * Exchanges a Meta authorization code for a short-lived token, upgrades it to a long-lived
- * token (~60 days), and inspects granted read-only permissions via `/me/permissions`.
+ * Exchanges a Meta authorization code for an access token.
+ * - In Facebook Login for Business / Unified Login (SUAT) mode (or when Meta omits `expires_in`),
+ *   skips `fb_exchange_token` and marks the token as non-expiring (`expiresAt: null`, `tokenType: 'suat'`).
+ * - In legacy User Access Token mode, upgrades short-lived tokens to long-lived (~60 days).
+ * Always verifies granted read-only permissions via `/me/permissions`.
  */
 export async function exchangeMetaAuthCode(
   params: {
@@ -345,6 +358,7 @@ export async function exchangeMetaAuthCode(
     redirectUri: string;
     appId: string;
     appSecret: string;
+    isBusinessConfigFlow?: boolean;
   },
   fetchFn: FetchLike = fetch
 ): Promise<ValidatedMetaTokens> {
@@ -407,34 +421,43 @@ export async function exchangeMetaAuthCode(
     );
   }
 
-  // Upgrade short-lived token to long-lived token when supported by Meta.
   let finalToken = shortParsed.data.access_token;
-  let expiresIn = shortParsed.data.expires_in ?? 3600;
+  let expiresAt: Date | null;
   let tokenType = shortParsed.data.token_type || 'Bearer';
+  const isSystemUserToken =
+    Boolean(params.isBusinessConfigFlow) || shortParsed.data.expires_in === undefined;
 
-  try {
-    const longUrl = new URL(META_TOKEN_ENDPOINT);
-    longUrl.searchParams.set('grant_type', 'fb_exchange_token');
-    longUrl.searchParams.set('client_id', params.appId);
-    longUrl.searchParams.set('client_secret', params.appSecret);
-    longUrl.searchParams.set('fb_exchange_token', shortParsed.data.access_token);
-    const longResp = await fetchWithTimeout(
-      fetchFn,
-      longUrl.toString(),
-      { method: 'GET', headers: { Accept: 'application/json' } },
-      OUTBOUND_TIMEOUT_MS
-    );
-    if (longResp.ok) {
-      const longJson = await longResp.json().catch(() => null);
-      const longParsed = metaTokenResponseSchema.safeParse(longJson);
-      if (longParsed.success) {
-        finalToken = longParsed.data.access_token;
-        expiresIn = longParsed.data.expires_in ?? 60 * 86_400;
-        tokenType = longParsed.data.token_type || tokenType;
+  if (isSystemUserToken) {
+    // Business Integration System User Access Tokens (SUAT) never expire and must not use fb_exchange_token.
+    expiresAt = null;
+    tokenType = 'suat';
+  } else {
+    let expiresIn = shortParsed.data.expires_in ?? 3600;
+    try {
+      const longUrl = new URL(META_TOKEN_ENDPOINT);
+      longUrl.searchParams.set('grant_type', 'fb_exchange_token');
+      longUrl.searchParams.set('client_id', params.appId);
+      longUrl.searchParams.set('client_secret', params.appSecret);
+      longUrl.searchParams.set('fb_exchange_token', shortParsed.data.access_token);
+      const longResp = await fetchWithTimeout(
+        fetchFn,
+        longUrl.toString(),
+        { method: 'GET', headers: { Accept: 'application/json' } },
+        OUTBOUND_TIMEOUT_MS
+      );
+      if (longResp.ok) {
+        const longJson = await longResp.json().catch(() => null);
+        const longParsed = metaTokenResponseSchema.safeParse(longJson);
+        if (longParsed.success) {
+          finalToken = longParsed.data.access_token;
+          expiresIn = longParsed.data.expires_in ?? 60 * 86_400;
+          tokenType = longParsed.data.token_type || tokenType;
+        }
       }
+    } catch {
+      // Keep validated short-lived token if long-lived upgrade times out.
     }
-  } catch {
-    // Keep validated short-lived token if long-lived upgrade times out.
+    expiresAt = new Date(Date.now() + expiresIn * 1000);
   }
 
   const grantedScopes = await fetchGrantedMetaPermissions(finalToken, fetchFn);
@@ -449,10 +472,11 @@ export async function exchangeMetaAuthCode(
 
   return {
     accessToken: finalToken,
-    expiresAt: new Date(Date.now() + expiresIn * 1000),
+    expiresAt,
     grantedScopes,
     insightsPermissionGranted,
     tokenType,
+    isSystemUserToken,
   };
 }
 
@@ -515,6 +539,7 @@ export async function refreshMetaLongLivedToken(
     grantedScopes,
     insightsPermissionGranted: grantedScopes.includes('instagram_manage_insights'),
     tokenType: parsed.data.token_type || 'Bearer',
+    isSystemUserToken: false,
   };
 }
 
@@ -555,6 +580,7 @@ export interface InstagramTokenStore {
     externalAccountId: string;
     scopes: string[];
     status: string;
+    tokenType?: string | null;
     tokenExpiresAt?: Date | null;
     analyticsPermissionGranted: boolean;
     accessTokenEncrypted?: EncryptedSecretPayload | null;
@@ -581,7 +607,7 @@ export const mongoInstagramTokenStore: InstagramTokenStore = {
       status: 'active',
     })
       .select(
-        '+accessTokenEncrypted sessionOwnerId externalAccountId scopes status tokenExpiresAt analyticsPermissionGranted'
+        '+accessTokenEncrypted sessionOwnerId externalAccountId scopes status tokenType tokenExpiresAt analyticsPermissionGranted'
       )
       .lean();
     if (!doc) return null;
@@ -591,6 +617,7 @@ export const mongoInstagramTokenStore: InstagramTokenStore = {
       externalAccountId: doc.externalAccountId,
       scopes: doc.scopes || [],
       status: doc.status,
+      tokenType: doc.tokenType || null,
       tokenExpiresAt: doc.tokenExpiresAt || null,
       analyticsPermissionGranted: Boolean(doc.analyticsPermissionGranted),
       accessTokenEncrypted: doc.accessTokenEncrypted || null,
@@ -657,7 +684,11 @@ export async function getValidInstagramAccessToken(
   const aad = instagramTokenAad(account.sessionOwnerId);
   const currentToken = decryptSecret(account.accessTokenEncrypted, aad);
 
-  if (!isTokenExpired(account.tokenExpiresAt, 24 * 60 * 60_000)) {
+  if (
+    account.tokenType === 'suat' ||
+    !account.tokenExpiresAt ||
+    !isTokenExpired(account.tokenExpiresAt, 24 * 60 * 60_000)
+  ) {
     return {
       accessToken: currentToken,
       externalAccountId: account.externalAccountId,
@@ -687,7 +718,7 @@ export async function getValidInstagramAccessToken(
       accountId: account.id,
       sessionOwnerId: account.sessionOwnerId,
       accessTokenEncrypted: encryptSecret(refreshed.accessToken, aad),
-      tokenExpiresAt: refreshed.expiresAt,
+      tokenExpiresAt: refreshed.expiresAt ?? new Date(Date.now() + 60 * 86_400 * 1000),
       refreshedAt: new Date(),
     });
     logSecurityEvent('info', 'oauth_token_refreshed', { platform: 'instagram' });

@@ -43,8 +43,8 @@ export interface ConnectedInstagramAccount {
   igUserId: string;
   username: string;
   name: string;
-  pageId: string;
-  pageName: string;
+  pageId: string | null;
+  pageName: string | null;
   profilePictureUrl: string | null;
   followersCount: number | null;
   followsCount: number | null;
@@ -202,10 +202,93 @@ const accountsResponseSchema = z.object({
     .optional(),
 });
 
+const assignedIgAccountsResponseSchema = z.object({
+  data: z
+    .array(
+      z.object({
+        id: z.string(),
+        username: z.string().optional(),
+        name: z.string().optional(),
+        profile_picture_url: z.string().optional(),
+        followers_count: z.number().finite().nonnegative().optional(),
+        follows_count: z.number().finite().nonnegative().optional(),
+        media_count: z.number().finite().nonnegative().optional(),
+        instagram_business_account: z.unknown().optional(),
+      })
+    )
+    .optional(),
+});
+
+/**
+ * Discovers Instagram Professional accounts assigned to a Business Integration
+ * System User Access Token (SUAT) via Meta's Unified Login endpoint.
+ * Returns an empty array if no assigned accounts exist or the endpoint is unsupported.
+ */
+export async function fetchAssignedInstagramAccounts(
+  accessToken: string,
+  fetchFn: FetchLike = fetch
+): Promise<ConnectedInstagramAccount[]> {
+  const url = new URL(`${GRAPH_BASE}/me/assigned_instagram_accounts`);
+  url.searchParams.set(
+    'fields',
+    'id,username,name,profile_picture_url,followers_count,follows_count,media_count'
+  );
+
+  let result: { ok: boolean; status: number; data: unknown };
+  try {
+    result = await fetchMetaJson(fetchFn, url.toString(), accessToken);
+  } catch {
+    throw new InstagramApiError(
+      'api_unavailable',
+      'Unable to reach Meta Graph API right now.',
+      502
+    );
+  }
+
+  if (!result.ok) {
+    const err = classifyMetaApiError(result.status, result.data);
+    // Token expiration and quota errors must never be masked by fallback discovery.
+    if (err.code === 'token_expired' || err.code === 'quota_exceeded') {
+      logSecurityEvent('warn', 'instagram_api_error', {
+        platform: 'instagram',
+        endpoint: 'assigned_instagram_accounts',
+        category: err.code,
+        httpStatus: result.status,
+      });
+      throw err;
+    }
+    return [];
+  }
+
+  const parsed = assignedIgAccountsResponseSchema.safeParse(result.data);
+  if (!parsed.success) return [];
+
+  return (parsed.data.data || [])
+    .filter((ig) => /^\d{5,32}$/.test(ig.id) && ig.instagram_business_account === undefined)
+    .map((ig) => ({
+      igUserId: ig.id,
+      username: ig.username || ig.id,
+      name: ig.name || ig.username || 'Instagram Professional Account',
+      pageId: null,
+      pageName: null,
+      profilePictureUrl: safeHttpsUrl(ig.profile_picture_url),
+      followersCount: typeof ig.followers_count === 'number' ? Math.trunc(ig.followers_count) : null,
+      followsCount: typeof ig.follows_count === 'number' ? Math.trunc(ig.follows_count) : null,
+      mediaCount: typeof ig.media_count === 'number' ? Math.trunc(ig.media_count) : null,
+    }));
+}
+
 export async function fetchConnectedInstagramAccount(
   accessToken: string,
   fetchFn: FetchLike = fetch
 ): Promise<ConnectedInstagramAccount> {
+  // 1. Prefer Unified Login / SUAT discovery (`/me/assigned_instagram_accounts`).
+  const assigned = await fetchAssignedInstagramAccounts(accessToken, fetchFn);
+  if (assigned.length > 0) {
+    return assigned[0];
+  }
+
+  // 2. Fallback to Page-linked discovery (`/me/accounts`) for standard User Access Tokens.
   const url = new URL(`${GRAPH_BASE}/me/accounts`);
   url.searchParams.set(
     'fields',
@@ -248,7 +331,7 @@ export async function fetchConnectedInstagramAccount(
   if (!pageWithIg || !ig) {
     throw new InstagramApiError(
       'account_not_found',
-      'No Instagram Business or Creator account is linked to this Meta account\'s Facebook Pages.',
+      'No Instagram Business or Creator account was assigned in your Meta Business portfolio or linked to a Facebook Page.',
       404
     );
   }
@@ -578,7 +661,9 @@ export async function testInstagramConnection(
       id: 'account',
       label: 'Instagram Professional profile',
       ok: true,
-      message: `Verified @${account.username} linked to Page "${account.pageName}".`,
+      message: account.pageName
+        ? `Verified @${account.username} linked to Page "${account.pageName}".`
+        : `Verified @${account.username} via Meta Business portfolio assignment.`,
     });
   } catch (err) {
     checks.push({

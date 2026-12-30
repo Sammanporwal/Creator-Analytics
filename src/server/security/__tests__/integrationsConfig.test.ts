@@ -11,13 +11,16 @@ import {
   buildMetaInstagramAuthUrl,
   createInstagramAuthorizationRequest,
   exchangeMetaAuthCode,
+  getValidInstagramAccessToken,
   instagramTokenAad,
   refreshMetaLongLivedToken,
   revokeMetaPermissions,
   type InstagramOAuthStateStore,
+  type InstagramTokenStore,
 } from '../../services/instagramOAuthService.js';
 import {
   InstagramApiError,
+  fetchAssignedInstagramAccounts,
   fetchConnectedInstagramAccount,
   fetchInstagramDailyInsights,
   fetchInstagramMediaWithInsights,
@@ -72,6 +75,7 @@ function makeFakeEnv(overrides: Partial<ServerEnv> = {}): ServerEnv {
     metaAppId: '',
     metaAppSecret: '',
     metaRedirectUri: '',
+    metaLoginConfigId: '',
     metaAppIdLegacyFallback: false,
     metaAppSecretLegacyFallback: false,
     ...overrides,
@@ -158,6 +162,7 @@ async function runTests() {
             { permission: 'instagram_basic', status: 'granted' },
             { permission: 'instagram_manage_insights', status: 'granted' },
             { permission: 'pages_show_list', status: 'granted' },
+            { permission: 'pages_read_engagement', status: 'granted' },
             { permission: 'instagram_content_publish', status: 'granted' }, // must be filtered out
           ],
         });
@@ -356,6 +361,7 @@ async function runTests() {
     'META_APP_ID',
     'META_APP_SECRET',
     'META_REDIRECT_URI',
+    'META_LOGIN_CONFIG_ID',
     'APP_URL',
     'ALLOWED_HOSTS',
     'ALLOWED_ORIGINS',
@@ -437,6 +443,162 @@ async function runTests() {
   assert.strictEqual(JSON.stringify(invalidDiag).includes('MetaSuperSecret999'), false);
   assert.strictEqual(JSON.stringify(invalidDiag).includes('987654321098765'), false);
   assert.strictEqual(JSON.stringify(invalidDiag).includes('not_a_valid_key'), false);
+  passed++;
+
+  // 10. Unified Login / Facebook Login for Business auth URL sends config_id, omits scope, keeps PKCE S256
+  const bizUrl = new URL(
+    buildMetaInstagramAuthUrl({
+      appId: '123456789012345',
+      redirectUri: 'https://creatorpulse-nywf.onrender.com/auth/callback/instagram',
+      state: 'S'.repeat(43),
+      codeChallenge: 'P'.repeat(43),
+      configId: '987654321012345',
+    })
+  );
+  assert.strictEqual(bizUrl.searchParams.get('config_id'), '987654321012345');
+  assert.strictEqual(bizUrl.searchParams.has('scope'), false, 'config_id flow must omit raw scope param');
+  assert.strictEqual(bizUrl.searchParams.get('code_challenge_method'), 'S256');
+  assert.strictEqual(bizUrl.searchParams.get('code_challenge'), 'P'.repeat(43));
+  assert.strictEqual(bizUrl.searchParams.get('state'), 'S'.repeat(43));
+  passed++;
+
+  // 11. SUAT exchange skips fb_exchange_token and returns expiresAt: null & tokenType: 'suat'
+  let exchangeCalledFbUpgrade = false;
+  const suatTokens = await exchangeMetaAuthCode(
+    {
+      code: 'AQB_suat_code',
+      codeVerifier: 'v'.repeat(43),
+      redirectUri: 'https://creatorpulse-nywf.onrender.com/auth/callback/instagram',
+      appId: 'app_id_1',
+      appSecret: 'app_secret_1',
+      isBusinessConfigFlow: true,
+    },
+    async (url) => {
+      const u = new URL(String(url));
+      if (u.searchParams.get('grant_type') === 'fb_exchange_token') {
+        exchangeCalledFbUpgrade = true;
+        throw new Error('SUAT must never call fb_exchange_token');
+      }
+      if (u.pathname.endsWith('/oauth/access_token')) {
+        return jsonResponse({ access_token: 'EAAG_suat_never_expires_123456' });
+      }
+      if (u.pathname.endsWith('/me/permissions')) {
+        return jsonResponse({
+          data: [
+            { permission: 'instagram_basic', status: 'granted' },
+            { permission: 'instagram_manage_insights', status: 'granted' },
+            { permission: 'pages_read_engagement', status: 'granted' },
+            { permission: 'ads_management', status: 'granted' }, // must be filtered out
+          ],
+        });
+      }
+      throw new Error(`Unexpected URL: ${u.toString()}`);
+    }
+  );
+  assert.strictEqual(exchangeCalledFbUpgrade, false);
+  assert.strictEqual(suatTokens.isSystemUserToken, true);
+  assert.strictEqual(suatTokens.tokenType, 'suat');
+  assert.strictEqual(suatTokens.expiresAt, null);
+  assert.strictEqual(suatTokens.insightsPermissionGranted, true);
+  assert.strictEqual(suatTokens.grantedScopes.includes('ads_management'), false);
+  assert.strictEqual(suatTokens.grantedScopes.includes('pages_read_engagement'), true);
+
+  // getValidInstagramAccessToken must never refresh a SUAT token
+  let refreshFetchCalled = false;
+  const suatStore: InstagramTokenStore = {
+    async getOwnedAccountWithToken() {
+      return {
+        id: 'acct_suat_1',
+        sessionOwnerId: 'own_suat',
+        externalAccountId: '178414000012345',
+        scopes: ['instagram_basic', 'instagram_manage_insights'],
+        status: 'active',
+        tokenType: 'suat',
+        tokenExpiresAt: null,
+        analyticsPermissionGranted: true,
+        accessTokenEncrypted: encryptSecret('EAAG_suat_stored', instagramTokenAad('own_suat')),
+      };
+    },
+    async saveRefreshedToken() {
+      refreshFetchCalled = true;
+    },
+    async markAccountExpiredAndClearToken() {
+      refreshFetchCalled = true;
+    },
+  };
+  const validSuat = await getValidInstagramAccessToken(
+    { accountId: 'acct_suat_1', sessionOwnerId: 'own_suat', appId: 'a', appSecret: 'b' },
+    {
+      store: suatStore,
+      fetchFn: async () => {
+        refreshFetchCalled = true;
+        throw new Error('SUAT must never call refresh endpoint');
+      },
+    }
+  );
+  assert.strictEqual(validSuat.accessToken, 'EAAG_suat_stored');
+  assert.strictEqual(refreshFetchCalled, false);
+  passed++;
+
+  // 12. /me/assigned_instagram_accounts discovers SUAT accounts without Facebook Page
+  const assignedList = await fetchAssignedInstagramAccounts('EAAG_suat', async (url) => {
+    assert.ok(String(url).includes('/me/assigned_instagram_accounts'));
+    return jsonResponse({
+      data: [
+        {
+          id: '178414000099999',
+          username: 'suat_creator',
+          name: 'SUAT Creator',
+          profile_picture_url: 'https://scontent.cdninstagram.com/pic.jpg',
+          followers_count: 4500,
+          media_count: 32,
+        },
+      ],
+    });
+  });
+  assert.strictEqual(assignedList.length, 1);
+  assert.strictEqual(assignedList[0].igUserId, '178414000099999');
+  assert.strictEqual(assignedList[0].pageId, null);
+  assert.strictEqual(assignedList[0].pageName, null);
+
+  const viaUnified = await fetchConnectedInstagramAccount('EAAG_suat', async (url) => {
+    if (String(url).includes('/me/assigned_instagram_accounts')) {
+      return jsonResponse({
+        data: [{ id: '178414000099999', username: 'suat_creator' }],
+      });
+    }
+    throw new Error('Should not fall back to /me/accounts when assigned IG account exists');
+  });
+  assert.strictEqual(viaUnified.username, 'suat_creator');
+
+  // Empty assigned list falls back cleanly to /me/accounts
+  const viaFallback = await fetchConnectedInstagramAccount('EAAG_user', async (url) => {
+    if (String(url).includes('/me/assigned_instagram_accounts')) {
+      return jsonResponse({ data: [] });
+    }
+    return jsonResponse({
+      data: [
+        {
+          id: '111222',
+          name: 'Fallback Page',
+          instagram_business_account: { id: '178414000055555', username: 'page_creator' },
+        },
+      ],
+    });
+  });
+  assert.strictEqual(viaFallback.username, 'page_creator');
+  assert.strictEqual(viaFallback.pageName, 'Fallback Page');
+  passed++;
+
+  // 13. Diagnostics flags invalid META_LOGIN_CONFIG_ID without exposing its value
+  const badCfgAudit = buildEnvVarAudit(makeFakeEnv({ metaLoginConfigId: 'not_numeric_secret_cfg' }));
+  const badCfgEntry = badCfgAudit.find((v) => v.name === 'META_LOGIN_CONFIG_ID')!;
+  assert.strictEqual(badCfgEntry.status, 'invalid');
+  assert.strictEqual(JSON.stringify(badCfgEntry).includes('not_numeric_secret_cfg'), false);
+  const okCfgAudit = buildEnvVarAudit(makeFakeEnv({ metaLoginConfigId: '987654321012345' }));
+  const okCfgEntry = okCfgAudit.find((v) => v.name === 'META_LOGIN_CONFIG_ID')!;
+  assert.strictEqual(okCfgEntry.status, 'configured');
+  assert.strictEqual(JSON.stringify(okCfgEntry).includes('987654321012345'), false);
   passed++;
 
   console.log(`PASS | INTEGRATIONS_CONFIG_UNIT_SUITE | ${passed}/${passed} checks passed`);
