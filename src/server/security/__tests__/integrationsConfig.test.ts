@@ -58,7 +58,7 @@ function makeFakeEnv(overrides: Partial<ServerEnv> = {}): ServerEnv {
     cspFrameAncestors: [],
     requestTimeoutMs: 15000,
     allowLocalProdTest: false,
-    mongodbUri: 'mongodb+srv://super_secret_user:SuperSecretPass123@cluster99.secret.mongodb.net/creatorpulse',
+    mongodbUri: 'mongodb://localhost:27017/test_db',
     redisUrl: 'rediss://default:RedisTopSecretPass999@redis-cloud-secret.internal:16455',
     tokenEncryptionKey: '',
     tokenEncryptionKeysRaw: `v1:${secretKeyHex}`,
