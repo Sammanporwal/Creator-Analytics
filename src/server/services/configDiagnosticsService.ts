@@ -1,4 +1,6 @@
 import {
+  INSTAGRAM_API_VERSION_RE,
+  META_LOGIN_CONFIG_ID_RE,
   getServerEnv,
   hasStrong32ByteKey,
   parseEncryptionKeyRing,
@@ -124,6 +126,12 @@ export function buildEnvVarAudit(env: ServerEnv = getServerEnv()): EnvVarAuditIt
   const metaRedirectValid = env.metaRedirectUri
     ? validateOAuthRedirectUri('instagram', env.metaRedirectUri).valid
     : null;
+  const metaConfigIdValid = env.metaLoginConfigId
+    ? META_LOGIN_CONFIG_ID_RE.test(env.metaLoginConfigId)
+    : null;
+  const instagramVersionValid = env.instagramApiVersion
+    ? INSTAGRAM_API_VERSION_RE.test(env.instagramApiVersion)
+    : null;
 
   const signingValid = env.signingSecretKey
     ? hasStrong32ByteKey(env.signingSecretKey) &&
@@ -176,7 +184,7 @@ export function buildEnvVarAudit(env: ServerEnv = getServerEnv()): EnvVarAuditIt
         : 'Add YOUTUBE_CLIENT_SECRET from Google Cloud Console in Render Environment Variables.',
     },
 
-    // Instagram / Meta
+    // Instagram API with Unified Login (Facebook Login for Business)
     {
       name: 'META_APP_ID',
       group: 'instagram',
@@ -188,15 +196,15 @@ export function buildEnvVarAudit(env: ServerEnv = getServerEnv()): EnvVarAuditIt
           : 'configured'
         : 'missing',
       message: env.metaAppId
-        ? env.metaAppIdLegacyFallback
-          ? 'Loaded via legacy INSTAGRAM_APP_ID fallback.'
+        ? /\s/.test(env.metaAppId)
+          ? 'Configured, but contains unexpected whitespace.'
           : 'Meta App ID is configured on the server.'
-        : 'Meta App ID is not configured. Instagram OAuth remains disabled.',
+        : 'Meta App ID is not configured. Instagram Unified Login remains disabled.',
       actionNeeded: env.metaAppId
-        ? env.metaAppIdLegacyFallback
-          ? 'Optional: set META_APP_ID directly to replace legacy INSTAGRAM_APP_ID.'
+        ? /\s/.test(env.metaAppId)
+          ? 'Remove unexpected whitespace in Render Environment Variables.'
           : 'No action needed.'
-        : 'Create a Meta Developer app and add META_APP_ID in Render Environment Variables.',
+        : 'Add META_APP_ID from Meta App Dashboard -> App settings -> Basic into Render.',
     },
     {
       name: 'META_APP_SECRET',
@@ -209,15 +217,36 @@ export function buildEnvVarAudit(env: ServerEnv = getServerEnv()): EnvVarAuditIt
           : 'configured'
         : 'missing',
       message: env.metaAppSecret
-        ? env.metaAppSecretLegacyFallback
-          ? 'Loaded via legacy INSTAGRAM_APP_SECRET fallback.'
+        ? /\s/.test(env.metaAppSecret)
+          ? 'Configured, but contains unexpected whitespace.'
           : 'Meta App Secret is configured on the server.'
-        : 'Meta App Secret is not configured. Instagram OAuth remains disabled.',
+        : 'Meta App Secret is not configured. Instagram Unified Login remains disabled.',
       actionNeeded: env.metaAppSecret
-        ? env.metaAppSecretLegacyFallback
-          ? 'Optional: set META_APP_SECRET directly to replace legacy INSTAGRAM_APP_SECRET.'
+        ? /\s/.test(env.metaAppSecret)
+          ? 'Remove unexpected whitespace in Render Environment Variables.'
           : 'No action needed.'
-        : 'Add META_APP_SECRET from Meta Developer Console in Render Environment Variables.',
+        : 'Add META_APP_SECRET from Meta App Dashboard -> App settings -> Basic into Render.',
+    },
+    {
+      name: 'META_LOGIN_CONFIG_ID',
+      group: 'instagram',
+      configured: Boolean(env.metaLoginConfigId),
+      valid: metaConfigIdValid,
+      status: env.metaLoginConfigId
+        ? metaConfigIdValid
+          ? 'configured'
+          : 'invalid'
+        : 'missing',
+      message: env.metaLoginConfigId
+        ? metaConfigIdValid
+          ? 'Numeric Facebook Login for Business configuration ID is set.'
+          : 'META_LOGIN_CONFIG_ID must be a numeric configuration ID.'
+        : 'META_LOGIN_CONFIG_ID is not configured. Unified Login remains disabled.',
+      actionNeeded: env.metaLoginConfigId
+        ? metaConfigIdValid
+          ? 'Ensure the configuration requests instagram_basic and instagram_manage_insights only.'
+          : 'Copy the numeric Configuration ID from API setup with Unified login.'
+        : 'Create a Unified Login configuration (SUAT, Instagram account asset, read-only permissions) and add its ID in Render.',
     },
     {
       name: 'META_REDIRECT_URI',
@@ -231,35 +260,33 @@ export function buildEnvVarAudit(env: ServerEnv = getServerEnv()): EnvVarAuditIt
         : 'optional_unset',
       message: env.metaRedirectUri
         ? metaRedirectValid
-          ? 'Explicit Meta OAuth redirect URI matches APP_URL and callback path.'
+          ? 'Explicit Meta Unified Login redirect URI matches APP_URL and callback path.'
           : 'Configured redirect URI does not match APP_URL origin or /auth/callback/instagram path.'
         : 'Not set explicitly. Server derives /auth/callback/instagram automatically from APP_URL.',
       actionNeeded: env.metaRedirectUri
         ? metaRedirectValid
-          ? 'Ensure this exact URI is registered in your Meta App Valid OAuth Redirect URIs.'
+          ? 'Ensure this exact URI is registered in Facebook Login for Business Valid OAuth Redirect URIs.'
           : 'Set META_REDIRECT_URI to https://<your-domain>/auth/callback/instagram or unset it to derive from APP_URL.'
-        : 'Register <APP_URL>/auth/callback/instagram in Meta Developer Console when enabling Instagram OAuth.',
+        : 'Register <APP_URL>/auth/callback/instagram under Facebook Login for Business settings in Meta Dashboard.',
     },
     {
-      name: 'META_LOGIN_CONFIG_ID',
+      name: 'INSTAGRAM_API_VERSION',
       group: 'instagram',
-      configured: Boolean(env.metaLoginConfigId),
-      valid: env.metaLoginConfigId ? /^\d{5,32}$/.test(env.metaLoginConfigId) : null,
-      status: env.metaLoginConfigId
-        ? /^\d{5,32}$/.test(env.metaLoginConfigId)
+      configured: Boolean(env.instagramApiVersion),
+      valid: instagramVersionValid,
+      status: env.instagramApiVersion
+        ? instagramVersionValid
           ? 'configured'
           : 'invalid'
         : 'optional_unset',
-      message: env.metaLoginConfigId
-        ? /^\d{5,32}$/.test(env.metaLoginConfigId)
-          ? 'Facebook Login for Business configuration ID is set (Unified Login / SUAT mode active).'
-          : 'META_LOGIN_CONFIG_ID must be a numeric Meta configuration ID.'
-        : 'Not set. Legacy scope-based Meta OAuth mode is active.',
-      actionNeeded: env.metaLoginConfigId
-        ? /^\d{5,32}$/.test(env.metaLoginConfigId)
-          ? 'No action needed.'
-          : 'Copy the numeric Configuration ID from Meta Facebook Login for Business into Render.'
-        : 'Set META_LOGIN_CONFIG_ID in Render when using Instagram API with Unified Login (SUAT).',
+      message: env.instagramApiVersion
+        ? instagramVersionValid
+          ? 'Meta Graph API version format is valid.'
+          : 'INSTAGRAM_API_VERSION must match format vXX.0 (for example, v27.0).'
+        : 'Defaults to v27.0.',
+      actionNeeded: env.instagramApiVersion && !instagramVersionValid
+        ? 'Set INSTAGRAM_API_VERSION to a supported version like v27.0 or remove it to use the default.'
+        : 'No action needed.',
     },
 
     // Infrastructure
@@ -561,7 +588,10 @@ export function buildConfigDiagnostics(params: {
   ];
 
   const igConn = params.connectedAccounts.find((a) => a.platform === 'instagram') || null;
-  const igCredsOk = Boolean(env.metaAppId && env.metaAppSecret);
+  const igConfigIdValid = Boolean(
+    env.metaLoginConfigId && META_LOGIN_CONFIG_ID_RE.test(env.metaLoginConfigId)
+  );
+  const igCredsOk = Boolean(env.metaAppId && env.metaAppSecret && igConfigIdValid);
   const igBasicScopeOk = igConn ? igConn.scopes.includes('instagram_basic') : false;
   const igInsightsScopeOk = igConn
     ? igConn.scopes.includes('instagram_manage_insights') ||
@@ -575,34 +605,34 @@ export function buildConfigDiagnostics(params: {
       status: igCredsOk && encryptionReady && env.appUrl ? 'configured' : 'missing',
       summary:
         igCredsOk && encryptionReady && env.appUrl
-          ? 'Meta OAuth credentials, APP_URL, and encryption are configured.'
-          : 'Instagram OAuth is not configured on this server yet.',
+          ? 'Meta Unified Login credentials, config_id, APP_URL, and encryption are configured.'
+          : 'Instagram API with Unified Login is not fully configured on this server yet.',
       actionNeeded:
         igCredsOk && encryptionReady && env.appUrl
-          ? 'Register <APP_URL>/auth/callback/instagram in Meta Developer Console.'
-          : 'Set META_APP_ID and META_APP_SECRET (plus APP_URL and encryption keys) in Render.',
+          ? 'Register <APP_URL>/auth/callback/instagram under Facebook Login for Business Valid OAuth Redirect URIs.'
+          : 'Set META_APP_ID, META_APP_SECRET, and numeric META_LOGIN_CONFIG_ID (plus APP_URL and encryption keys) in Render.',
     },
     {
       id: 'ig_app_id',
       label: 'Meta App ID configuration',
       status: env.metaAppId ? 'configured' : 'missing',
-      summary: env.metaAppId
-        ? env.metaAppIdLegacyFallback
-          ? 'Configured via legacy INSTAGRAM_APP_ID.'
-          : 'META_APP_ID is configured.'
-        : 'META_APP_ID is missing.',
-      actionNeeded: env.metaAppId ? 'No action needed.' : 'Add META_APP_ID in Render Environment Variables.',
+      summary: env.metaAppId ? 'META_APP_ID is configured.' : 'META_APP_ID is missing.',
+      actionNeeded: env.metaAppId
+        ? 'No action needed.'
+        : 'Add META_APP_ID from Meta App Dashboard -> App settings -> Basic.',
     },
     {
-      id: 'ig_app_secret',
-      label: 'Meta App Secret configuration',
-      status: env.metaAppSecret ? 'configured' : 'missing',
-      summary: env.metaAppSecret
-        ? env.metaAppSecretLegacyFallback
-          ? 'Configured via legacy INSTAGRAM_APP_SECRET.'
-          : 'META_APP_SECRET is configured.'
-        : 'META_APP_SECRET is missing.',
-      actionNeeded: env.metaAppSecret ? 'No action needed.' : 'Add META_APP_SECRET in Render Environment Variables.',
+      id: 'ig_config_id',
+      label: 'Unified Login configuration ID',
+      status: igConfigIdValid ? 'configured' : env.metaLoginConfigId ? 'invalid' : 'missing',
+      summary: igConfigIdValid
+        ? 'Numeric META_LOGIN_CONFIG_ID is configured.'
+        : env.metaLoginConfigId
+          ? 'META_LOGIN_CONFIG_ID format is invalid.'
+          : 'META_LOGIN_CONFIG_ID is missing.',
+      actionNeeded: igConfigIdValid
+        ? 'Verify the Meta config grants instagram_basic and instagram_manage_insights only.'
+        : 'Set numeric META_LOGIN_CONFIG_ID from API setup with Unified login.',
     },
     {
       id: 'ig_permissions',
@@ -622,14 +652,14 @@ export function buildConfigDiagnostics(params: {
           ? igBasicScopeOk && igInsightsScopeOk
             ? 'Read-only instagram_basic and instagram_manage_insights scopes granted.'
             : 'Basic access present; instagram_manage_insights is missing or pending Meta App Review.'
-          : 'Requires Meta credentials and an authorized Instagram Professional account.',
+          : 'Requires Unified Login credentials and an assigned Instagram Professional account in a Meta Business Portfolio.',
       actionNeeded: igConn && !igInsightsScopeOk
-        ? 'Request/approve instagram_manage_insights in Meta Developer Console and reconnect.'
+        ? 'Enable/approve instagram_manage_insights in your Meta Unified Login config and reconnect.'
         : params.liveInstagramCheck?.insightsStatus === 'error'
-          ? 'Verify Meta App Review approval and linked Facebook Page permissions.'
+          ? 'Verify Meta App Review approval and Business Portfolio asset assignment.'
           : igCredsOk
-            ? 'Connect an eligible Instagram Creator or Business account linked to a Facebook Page.'
-            : 'Configure Meta App credentials first.',
+            ? 'Connect an eligible Instagram Professional account via Unified Login.'
+            : 'Configure Meta Unified Login credentials first.',
     },
     {
       id: 'ig_connection',
@@ -646,12 +676,12 @@ export function buildConfigDiagnostics(params: {
           : 'No Instagram Professional account is connected in this session.',
       actionNeeded:
         params.liveInstagramCheck?.accountStatus === 'error'
-          ? 'Reconnect your Instagram Professional account and verify its Facebook Page link.'
+          ? 'Reconnect via Meta Unified Login and verify your Business Portfolio assigns an Instagram account.'
           : igConn
             ? 'No action needed.'
             : igCredsOk
               ? 'Click Connect Instagram to authorize.'
-              : 'Configure Meta credentials in Render first.',
+              : 'Configure Meta Unified Login credentials in Render first.',
     },
     {
       id: 'ig_sync',

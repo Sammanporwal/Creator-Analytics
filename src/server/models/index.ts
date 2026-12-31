@@ -95,7 +95,7 @@ export interface IConnectedAccount extends Document {
   platform: SocialPlatform;
   externalAccountId: string;
   accountLabel: string;
-  accountType?: 'personal' | 'creator' | 'business' | 'channel';
+  accountType?: 'personal' | 'creator' | 'business' | 'professional' | 'channel';
   scopes: string[];
   accessTokenEncrypted?: IEncryptedToken;
   refreshTokenEncrypted?: IEncryptedToken;
@@ -119,7 +119,7 @@ const ConnectedAccountSchema = new Schema<IConnectedAccount>(
     accountLabel: { type: String, required: true, trim: true, maxlength: 160 },
     accountType: {
       type: String,
-      enum: ['personal', 'creator', 'business', 'channel'],
+      enum: ['personal', 'creator', 'business', 'professional', 'channel'],
     },
     scopes: { type: [String], default: [] },
     // Hidden by default from normal queries; opt in explicitly via .select('+accessTokenEncrypted +refreshTokenEncrypted').

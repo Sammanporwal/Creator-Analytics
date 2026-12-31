@@ -24,8 +24,6 @@ export const ALLOWED_READONLY_SCOPES: Record<OAuthPlatform, readonly string[]> =
   instagram: [
     'instagram_basic',
     'instagram_manage_insights',
-    'pages_show_list',
-    'pages_read_engagement',
   ],
 } as const;
 

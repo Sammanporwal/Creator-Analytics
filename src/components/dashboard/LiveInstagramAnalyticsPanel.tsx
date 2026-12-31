@@ -24,8 +24,7 @@ interface LiveInstagramAccount {
   igUserId: string;
   username: string;
   name: string;
-  pageId: string | null;
-  pageName: string | null;
+  accountType: 'creator' | 'business' | 'professional';
   profilePictureUrl: string | null;
   followersCount: number | null;
   followsCount: number | null;
@@ -36,24 +35,36 @@ interface InstagramDailyRow {
   date: string;
   reach: number | null;
   followerCount: number | null;
+  views: number | null;
   accountsEngaged: number | null;
   profileViews: number | null;
+}
+
+interface InstagramSummaryTotals {
+  views: number | null;
+  reach: number | null;
+  accountsEngaged: number | null;
+  totalInteractions: number | null;
+  profileViews: number | null;
+  profileLinksTaps: number | null;
 }
 
 interface InstagramMediaItem {
   id: string;
   caption: string;
   mediaType: string;
+  mediaProductType: string | null;
   permalink: string | null;
   timestamp: string | null;
   thumbnailUrl: string | null;
   likeCount: number | null;
   commentsCount: number | null;
   insights: {
+    views: number | null;
     reach: number | null;
     saved: number | null;
     shares: number | null;
-    views: number | null;
+    totalInteractions: number | null;
   };
 }
 
@@ -100,6 +111,8 @@ export function LiveInstagramAnalyticsPanel({
   const [account, setAccount] = useState<LiveInstagramAccount | null>(null);
   const [insightsPermissionGranted, setInsightsPermissionGranted] = useState(true);
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+  const [apiVersion, setApiVersion] = useState<string | null>(null);
+  const [summaryTotals, setSummaryTotals] = useState<InstagramSummaryTotals | null>(null);
   const [dailyRows, setDailyRows] = useState<InstagramDailyRow[]>([]);
   const [dailyNote, setDailyNote] = useState<string | null>(null);
   const [mediaItems, setMediaItems] = useState<InstagramMediaItem[]>([]);
@@ -111,6 +124,7 @@ export function LiveInstagramAnalyticsPanel({
   const [testResult, setTestResult] = useState<{
     overallOk: boolean;
     summary: string;
+    apiHost?: string;
     graphApiVersion: string;
     checks: Array<{ id: string; label: string; ok: boolean; message: string }>;
   } | null>(null);
@@ -206,11 +220,12 @@ export function LiveInstagramAnalyticsPanel({
         }
 
         if (!canQueryInsights) {
+          setSummaryTotals(null);
           setDailyRows([]);
           setDailyError({
             code: 'missing_permission',
             message:
-              'Instagram insights permission (instagram_manage_insights) was not granted or is awaiting Meta App Review approval.',
+              'Instagram insights permission (instagram_manage_insights) was not granted. Reconnect via Meta Unified Login to authorize insights access.',
           });
           setDailyLoading(false);
           return;
@@ -228,6 +243,8 @@ export function LiveInstagramAnalyticsPanel({
 
         const repData = (await repRes.json()) as {
           ok: boolean;
+          apiVersion?: string;
+          summaryTotals?: InstagramSummaryTotals;
           rows?: InstagramDailyRow[];
           note?: string;
           fetchedAt?: string;
@@ -236,13 +253,16 @@ export function LiveInstagramAnalyticsPanel({
         };
 
         if (!repRes.ok || !repData.ok) {
+          setSummaryTotals(null);
           setDailyRows([]);
           setDailyError({
             code: repData.errorCode,
             message:
-              repData.error || 'Instagram daily insights are unavailable from Meta Graph API right now.',
+              repData.error || 'Instagram daily insights are unavailable from Instagram Graph API right now.',
           });
         } else {
+          if (repData.apiVersion) setApiVersion(repData.apiVersion);
+          setSummaryTotals(repData.summaryTotals ?? null);
           setDailyRows(Array.isArray(repData.rows) ? repData.rows : []);
           setDailyNote(repData.note || null);
           if (repData.fetchedAt) setLastSyncedAt(repData.fetchedAt);
@@ -281,6 +301,7 @@ export function LiveInstagramAnalyticsPanel({
         ok: boolean;
         overallOk?: boolean;
         summary?: string;
+        apiHost?: string;
         graphApiVersion?: string;
         checks?: Array<{ id: string; label: string; ok: boolean; message: string }>;
         error?: string;
@@ -289,28 +310,32 @@ export function LiveInstagramAnalyticsPanel({
         setTestResult({
           overallOk: false,
           summary: data.error || 'Connection test could not be completed.',
-          graphApiVersion: 'v21.0',
+          apiHost: 'graph.facebook.com',
+          graphApiVersion: apiVersion || 'latest',
           checks: [],
         });
         return;
       }
+      if (data.graphApiVersion) setApiVersion(data.graphApiVersion);
       setTestResult({
         overallOk: Boolean(data.overallOk),
         summary: data.summary || 'Connection test completed.',
-        graphApiVersion: data.graphApiVersion || 'v21.0',
+        apiHost: data.apiHost || 'graph.facebook.com',
+        graphApiVersion: data.graphApiVersion || apiVersion || 'latest',
         checks: Array.isArray(data.checks) ? data.checks : [],
       });
     } catch {
       setTestResult({
         overallOk: false,
-        summary: 'Network error while testing Instagram Graph API connection.',
-        graphApiVersion: 'v21.0',
+        summary: 'Network error while testing Meta Graph API connection.',
+        apiHost: 'graph.facebook.com',
+        graphApiVersion: apiVersion || 'latest',
         checks: [],
       });
     } finally {
       setTesting(false);
     }
-  }, []);
+  }, [apiVersion]);
 
   const reachChartData = useMemo(
     () =>
@@ -332,9 +357,21 @@ export function LiveInstagramAnalyticsPanel({
   const busy = accountLoading || dailyLoading || mediaLoading;
   const needsReconnect =
     accountError?.code === 'token_expired' ||
+    accountError?.code === 'reauth_required' ||
+    accountError?.code === 'unsupported_account_type' ||
     dailyError?.code === 'token_expired' ||
+    dailyError?.code === 'reauth_required' ||
     dailyError?.code === 'missing_permission';
   const lastSyncLabel = formatTimestamp(lastSyncedAt);
+  const apiSourceLabel = apiVersion ? `graph.facebook.com · ${apiVersion}` : 'graph.facebook.com';
+  const accountTypeLabel =
+    account?.accountType === 'creator'
+      ? 'Creator'
+      : account?.accountType === 'business'
+        ? 'Business'
+        : account?.accountType === 'professional'
+          ? 'Professional'
+          : null;
 
   return (
     <section
@@ -357,13 +394,13 @@ export function LiveInstagramAnalyticsPanel({
           )}
           <div className="min-w-0">
             <p className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
-              Live Connected Data · Meta Graph API v21.0
+              Live Connected Data · Meta Unified Login ({apiSourceLabel})
             </p>
             <h2 className="font-display text-base font-bold text-slate-900 dark:text-white truncate">
               {account ? `@${account.username}` : 'Connected Instagram Account'}
             </h2>
             <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-slate-500 dark:text-slate-400">
-              {account?.pageName && <span className="truncate">Linked Page: {account.pageName}</span>}
+              {accountTypeLabel && <span>Account type: {accountTypeLabel}</span>}
               {lastSyncLabel && (
                 <span className="inline-flex items-center gap-1">
                   <Clock className="w-3 h-3" aria-hidden="true" />
@@ -459,7 +496,7 @@ export function LiveInstagramAnalyticsPanel({
                   <AlertCircle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" aria-hidden="true" />
                 )}
                 <span>
-                  {testResult.summary} (Graph API {testResult.graphApiVersion})
+                  {testResult.summary} ({testResult.apiHost || 'graph.facebook.com'} {testResult.graphApiVersion})
                 </span>
               </div>
               {testResult.checks.length > 0 && (
@@ -506,23 +543,55 @@ export function LiveInstagramAnalyticsPanel({
               <KpiCard
                 label="Followers"
                 value={fmtOpt(account.followersCount)}
-                meta="Meta Graph API v21.0"
+                meta={apiSourceLabel}
               />
               <KpiCard
                 label="Following"
                 value={fmtOpt(account.followsCount)}
-                meta="Meta Graph API v21.0"
+                meta={apiSourceLabel}
               />
               <KpiCard
                 label="Posts & Reels"
                 value={fmtOpt(account.mediaCount)}
-                meta="Meta Graph API v21.0"
+                meta={apiSourceLabel}
               />
             </div>
 
+            {summaryTotals && (
+              <div className="space-y-2.5">
+                <p className="text-xs font-medium text-slate-600 dark:text-slate-400">
+                  {rangeDays}-day account summary ({dateWindow.startDate} to {dateWindow.endDate} · UTC)
+                </p>
+                <div className="grid grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-3">
+                  <KpiCard label="Views" value={fmtOpt(summaryTotals.views)} meta={`${rangeDays}d total`} />
+                  <KpiCard label="Reach" value={fmtOpt(summaryTotals.reach)} meta={`${rangeDays}d total`} />
+                  <KpiCard
+                    label="Accounts engaged"
+                    value={fmtOpt(summaryTotals.accountsEngaged)}
+                    meta={`${rangeDays}d total`}
+                  />
+                  <KpiCard
+                    label="Total interactions"
+                    value={fmtOpt(summaryTotals.totalInteractions)}
+                    meta={`${rangeDays}d total`}
+                  />
+                  <KpiCard
+                    label="Profile views"
+                    value={fmtOpt(summaryTotals.profileViews)}
+                    meta={`${rangeDays}d total`}
+                  />
+                  <KpiCard
+                    label="Profile link taps"
+                    value={fmtOpt(summaryTotals.profileLinksTaps)}
+                    meta={`${rangeDays}d total`}
+                  />
+                </div>
+              </div>
+            )}
+
             {dailyLoading ? (
               <div className="p-4 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#080D1A] text-xs text-slate-600 dark:text-slate-400">
-                Fetching {rangeDays}-day Instagram daily insights from Meta Graph API...
+                Fetching {rangeDays}-day Instagram daily insights from {apiSourceLabel}...
               </div>
             ) : dailyError ? (
               <div
@@ -545,7 +614,7 @@ export function LiveInstagramAnalyticsPanel({
               </div>
             ) : dailyRows.length === 0 ? (
               <div className="p-4 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#080D1A] text-xs text-slate-600 dark:text-slate-400">
-                No daily Instagram insights were returned for {dateWindow.startDate} to {dateWindow.endDate}. Meta Graph API only returns insights for eligible Creator/Business accounts with active insights data.
+                No daily Instagram time-series rows were returned for {dateWindow.startDate} to {dateWindow.endDate}. Meta only returns daily insights for eligible Creator/Business accounts (some metrics require 100+ followers).
               </div>
             ) : (
               <div className="space-y-5">
@@ -563,7 +632,7 @@ export function LiveInstagramAnalyticsPanel({
                         Daily reach &amp; engaged accounts ({rangeDays}d)
                       </h3>
                       <p className="text-xs text-slate-500 dark:text-slate-400">
-                        {dateWindow.startDate} to {dateWindow.endDate} · Meta Graph API v21.0 (UTC)
+                        {dateWindow.startDate} to {dateWindow.endDate} · {apiSourceLabel} (UTC)
                       </p>
                     </div>
                     <MultiSeriesAreaChart
@@ -591,6 +660,7 @@ export function LiveInstagramAnalyticsPanel({
                       <thead className="bg-slate-50 dark:bg-slate-900/60 text-slate-600 dark:text-slate-400 border-b border-slate-200 dark:border-slate-800">
                         <tr>
                           <th className="py-2.5 px-4 font-medium whitespace-nowrap">Date (UTC)</th>
+                          <th className="py-2.5 px-4 font-medium text-right whitespace-nowrap">Views</th>
                           <th className="py-2.5 px-4 font-medium text-right whitespace-nowrap">Reach</th>
                           <th className="py-2.5 px-4 font-medium text-right whitespace-nowrap">Follower delta</th>
                           <th className="py-2.5 px-4 font-medium text-right whitespace-nowrap">Accounts engaged</th>
@@ -602,6 +672,9 @@ export function LiveInstagramAnalyticsPanel({
                           <tr key={row.date} className="hover:bg-slate-50 dark:hover:bg-slate-900/40">
                             <td className="py-2.5 px-4 font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
                               {row.date}
+                            </td>
+                            <td className="py-2.5 px-4 text-right text-slate-800 dark:text-slate-200">
+                              {fmtOpt(row.views)}
                             </td>
                             <td className="py-2.5 px-4 text-right text-slate-800 dark:text-slate-200">
                               {fmtOpt(row.reach)}
@@ -648,12 +721,13 @@ export function LiveInstagramAnalyticsPanel({
                       <tr>
                         <th className="py-2.5 px-4 font-medium">Post / Reel</th>
                         <th className="py-2.5 px-4 font-medium whitespace-nowrap">Type</th>
+                        <th className="py-2.5 px-4 font-medium text-right whitespace-nowrap">Views</th>
+                        <th className="py-2.5 px-4 font-medium text-right whitespace-nowrap">Reach</th>
                         <th className="py-2.5 px-4 font-medium text-right whitespace-nowrap">Likes</th>
                         <th className="py-2.5 px-4 font-medium text-right whitespace-nowrap">Comments</th>
-                        <th className="py-2.5 px-4 font-medium text-right whitespace-nowrap">Reach</th>
                         <th className="py-2.5 px-4 font-medium text-right whitespace-nowrap">Saves</th>
                         <th className="py-2.5 px-4 font-medium text-right whitespace-nowrap">Shares</th>
-                        <th className="py-2.5 px-4 font-medium text-right whitespace-nowrap">Views</th>
+                        <th className="py-2.5 px-4 font-medium text-right whitespace-nowrap">Interactions</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
@@ -683,7 +757,13 @@ export function LiveInstagramAnalyticsPanel({
                             )}
                           </td>
                           <td className="py-2.5 px-4 text-slate-600 dark:text-slate-400 whitespace-nowrap">
-                            {item.mediaType}
+                            {item.mediaProductType || item.mediaType}
+                          </td>
+                          <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-800 dark:text-slate-200">
+                            {fmtOpt(item.insights.views)}
+                          </td>
+                          <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-800 dark:text-slate-200">
+                            {fmtOpt(item.insights.reach)}
                           </td>
                           <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-800 dark:text-slate-200">
                             {fmtOpt(item.likeCount)}
@@ -692,16 +772,13 @@ export function LiveInstagramAnalyticsPanel({
                             {fmtOpt(item.commentsCount)}
                           </td>
                           <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-800 dark:text-slate-200">
-                            {fmtOpt(item.insights.reach)}
-                          </td>
-                          <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-800 dark:text-slate-200">
                             {fmtOpt(item.insights.saved)}
                           </td>
                           <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-800 dark:text-slate-200">
                             {fmtOpt(item.insights.shares)}
                           </td>
                           <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-800 dark:text-slate-200">
-                            {fmtOpt(item.insights.views)}
+                            {fmtOpt(item.insights.totalInteractions)}
                           </td>
                         </tr>
                       ))}

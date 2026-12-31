@@ -44,10 +44,12 @@ import {
 import {
   InstagramOAuthError,
   consumeInstagramOAuthState,
-  exchangeMetaAuthCode,
+  exchangeMetaUnifiedAuthCode,
   instagramTokenAad,
-  revokeMetaPermissions,
+  normalizeInstagramAuthCode,
+  revokeInstagramPermissions,
 } from '../services/instagramOAuthService.js';
+import { META_LOGIN_CONFIG_ID_RE } from '../config/env.js';
 
 export const oauthCallbackRouter = Router();
 
@@ -411,7 +413,7 @@ oauthCallbackRouter.all(
 );
 
 /**
- * Official Meta OAuth 2.0 callback for Instagram Professional accounts.
+ * Official Meta Instagram API with Unified Login callback (Facebook Login for Business -> graph.facebook.com).
  * Mounted at root (`/auth/callback/instagram`) ahead of Vite/SPA fallback handlers.
  */
 oauthCallbackRouter.all(
@@ -444,13 +446,14 @@ oauthCallbackRouter.all(
         success: false,
         errorCode: denied ? 'access_denied' : 'provider_error',
         message: denied
-          ? 'Meta authorization was cancelled. You can continue using Public Analytics without connecting.'
-          : 'Meta could not complete authorization. Please try again.',
+          ? 'Instagram authorization was cancelled. You can continue using Public Analytics without connecting.'
+          : 'Instagram could not complete authorization. Please try again.',
       });
       return;
     }
 
-    const code = typeof req.query.code === 'string' ? req.query.code.trim() : '';
+    const rawCode = typeof req.query.code === 'string' ? req.query.code : '';
+    const code = normalizeInstagramAuthCode(rawCode);
     const state = typeof req.query.state === 'string' ? req.query.state.trim() : '';
     if (!code || code.length > 2048 || !state || state.length > 128) {
       logSecurityEvent(
@@ -468,12 +471,18 @@ oauthCallbackRouter.all(
       return;
     }
 
-    if (!env.metaAppId || !env.metaAppSecret || !isPersistentTokenEncryptionConfigured()) {
+    if (
+      !env.metaAppId ||
+      !env.metaAppSecret ||
+      !env.metaLoginConfigId ||
+      !META_LOGIN_CONFIG_ID_RE.test(env.metaLoginConfigId) ||
+      !isPersistentTokenEncryptionConfigured()
+    ) {
       sendCallbackHtml(res, 400, {
         platform: 'instagram',
         success: false,
         errorCode: 'not_configured',
-        message: 'Meta OAuth is not configured on this server yet.',
+        message: 'Instagram API with Unified Login is not configured on this server yet.',
       });
       return;
     }
@@ -506,26 +515,48 @@ oauthCallbackRouter.all(
         currentSessionTokenHash,
       });
 
-      const tokens = await exchangeMetaAuthCode({
+      const tokens = await exchangeMetaUnifiedAuthCode({
         code,
-        codeVerifier: consumed.codeVerifier,
         redirectUri: consumed.redirectUri,
         appId: env.metaAppId,
         appSecret: env.metaAppSecret,
-        isBusinessConfigFlow: Boolean(env.metaLoginConfigId),
+        apiVersion: env.instagramApiVersion,
       });
 
       let igAccount;
       try {
-        igAccount = await fetchConnectedInstagramAccount(tokens.accessToken);
+        igAccount = await fetchConnectedInstagramAccount(
+          tokens.accessToken,
+          fetch,
+          env.instagramApiVersion
+        );
       } catch (acctErr) {
-        if (acctErr instanceof InstagramApiError && acctErr.code === 'account_not_found') {
-          await revokeMetaPermissions(tokens.accessToken);
+        if (
+          acctErr instanceof InstagramApiError &&
+          (acctErr.code === 'account_not_found' || acctErr.code === 'unsupported_account_type')
+        ) {
+          logSecurityEvent(
+            'warn',
+            'oauth_callback_failed',
+            {
+              platform: 'instagram',
+              stage: 'account_lookup',
+              reason: acctErr.code,
+              tokenTypeCategory: tokens.diagnostics.tokenTypeCategory,
+              tokenValid: tokens.diagnostics.isValid,
+              assignedInstagramTargetCount: tokens.diagnostics.assignedInstagramTargetCount,
+            },
+            logIpKey
+          );
+          await revokeInstagramPermissions();
           sendCallbackHtml(res, 400, {
             platform: 'instagram',
             success: false,
-            errorCode: 'instagram_account_not_found',
-            message: 'No Instagram Creator or Business account linked to a Facebook Page was found.',
+            errorCode:
+              acctErr.code === 'unsupported_account_type'
+                ? 'unsupported_account_type'
+                : 'instagram_account_not_found',
+            message: acctErr.message,
           });
           return;
         }
@@ -538,7 +569,7 @@ oauthCallbackRouter.all(
 
       const igSetFields: Record<string, unknown> = {
         accountLabel: `@${igAccount.username}`.slice(0, 160),
-        accountType: 'business',
+        accountType: igAccount.accountType,
         scopes: tokens.grantedScopes,
         accessTokenEncrypted,
         tokenType: tokens.tokenType,
@@ -546,7 +577,10 @@ oauthCallbackRouter.all(
         status: 'active',
         lastRefreshedAt: now,
       };
-      const igUnsetFields: Record<string, 1> = { revokedAt: 1 };
+      const igUnsetFields: Record<string, 1> = {
+        revokedAt: 1,
+        refreshTokenEncrypted: 1,
+      };
       if (tokens.expiresAt) {
         igSetFields.tokenExpiresAt = tokens.expiresAt;
       } else {

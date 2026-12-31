@@ -9,24 +9,41 @@ interface InstagramSetupGuideProps {
 }
 
 const REQUIRED_ENV_VARS = [
-  { name: 'META_APP_ID', required: true, purpose: 'Meta App ID from developers.facebook.com' },
-  { name: 'META_APP_SECRET', required: true, purpose: 'Meta App Secret (server-side only)' },
+  {
+    name: 'META_APP_ID',
+    required: true,
+    purpose: 'Meta App ID from App settings → Basic',
+  },
+  {
+    name: 'META_APP_SECRET',
+    required: true,
+    purpose: 'Meta App Secret (server-side only)',
+  },
+  {
+    name: 'META_LOGIN_CONFIG_ID',
+    required: true,
+    purpose: 'Numeric Configuration ID from API setup with Unified login (SUAT, Instagram asset)',
+  },
   {
     name: 'META_REDIRECT_URI',
     required: false,
     purpose: 'Optional override (defaults to APP_URL + /auth/callback/instagram)',
   },
+  {
+    name: 'INSTAGRAM_API_VERSION',
+    required: false,
+    purpose: 'Optional Meta Graph API version override (defaults to v27.0)',
+  },
 ];
 
 const REQUIRED_PERMISSIONS = [
-  { scope: 'instagram_basic', description: 'Read basic profile metadata and media list' },
   {
-    scope: 'instagram_manage_insights',
-    description: 'Read daily reach, views, saves, and media insights',
+    scope: 'instagram_basic',
+    description: 'Read assigned Instagram Professional profile metadata and media list',
   },
   {
-    scope: 'pages_show_list',
-    description: 'Locate the Facebook Page linked to your Instagram Professional account',
+    scope: 'instagram_manage_insights',
+    description: 'Read account reach, views, interactions, and per-media insights',
   },
 ];
 
@@ -73,7 +90,7 @@ export function InstagramSetupGuide({
               Instagram Integration Setup Guide
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Official Meta Graph API v21.0 · read-only · names only (no secret values displayed)
+              Official Meta Instagram API with Unified Login (graph.facebook.com) · read-only · names only
             </p>
           </div>
         </div>
@@ -168,7 +185,7 @@ export function InstagramSetupGuide({
         {/* Step 3: Required read-only permissions */}
         <div className="space-y-2">
           <p className="font-semibold text-slate-900 dark:text-slate-100">
-            3. Request read-only Meta permissions
+            3. Enable read-only permissions in your Unified Login config
           </p>
           <ul className="space-y-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0B1120] px-4 py-3">
             {REQUIRED_PERMISSIONS.map((perm) => (
@@ -202,25 +219,25 @@ export function InstagramSetupGuide({
                   Meta for Developers
                   <ExternalLink className="w-3 h-3" aria-hidden="true" />
                 </a>{' '}
-                and add Facebook Login / Instagram Graph API.
+                and open <strong className="text-slate-800 dark:text-slate-200">Use cases → Manage messaging &amp; content on Instagram → Customize → API setup with Unified login</strong>.
               </li>
               <li>
-                Convert your Instagram profile to a <strong className="text-slate-800 dark:text-slate-200">Creator or Business</strong>{' '}
-                (Professional) account and link it to a Facebook Page you manage.
+                Create a Facebook Login for Business configuration with <strong className="text-slate-800 dark:text-slate-200">General</strong> variation,{' '}
+                <strong className="text-slate-800 dark:text-slate-200">System-user access token (SUAT)</strong>,{' '}
+                <strong className="text-slate-800 dark:text-slate-200">Instagram account</strong> as the required business asset, and{' '}
+                <code className="font-mono">instagram_basic</code> / <code className="font-mono">instagram_manage_insights</code> only.
               </li>
               <li>
-                While the app is in Development Mode, add your account under App Roles → Testers;
-                request Meta App Review before enabling public multi-creator access.
+                A <strong className="text-slate-800 dark:text-slate-200">Meta Business Portfolio is required</strong> to assign your Instagram Professional account during login. No Facebook Page is required.
               </li>
               <li>
-                Save <code className="font-mono">META_APP_ID</code> and{' '}
-                <code className="font-mono">META_APP_SECRET</code> in Render, redeploy, then click{' '}
+                Save <code className="font-mono">META_APP_ID</code>, <code className="font-mono">META_APP_SECRET</code>, and{' '}
+                <code className="font-mono">META_LOGIN_CONFIG_ID</code> in Render, redeploy, then click{' '}
                 <strong className="text-slate-800 dark:text-slate-200">Connect Instagram</strong>.
               </li>
             </ol>
             <p className="text-[11px] text-slate-500 dark:text-slate-400 pt-1">
-              CreatorPulse uses official Meta Graph APIs only — personal Instagram accounts are not
-              supported by Meta for insights, and no scraping or mock live data is used.
+              Note: Whether creators without a Facebook profile can complete Unified Login depends on Meta’s live login dialog options for your app — verify this directly during testing before promising Facebook-less onboarding.
             </p>
 
             {/* Collapsible troubleshooting accordion */}
@@ -235,25 +252,29 @@ export function InstagramSetupGuide({
                   className={`w-3.5 h-3.5 transition-transform duration-200 ${troubleshootOpen ? 'rotate-180' : ''}`}
                   aria-hidden="true"
                 />
-                Troubleshooting common Meta setup errors
+                Troubleshooting common Unified Login setup errors
               </button>
               <CollapsibleSection isOpen={troubleshootOpen} className="mt-2">
                 <ul className="space-y-1.5 text-[11px] text-slate-600 dark:text-slate-400 bg-white dark:bg-[#0B1120] border border-slate-200 dark:border-slate-800 rounded-lg p-3.5">
                   <li>
-                    <strong className="text-slate-800 dark:text-slate-200">No Instagram account found:</strong>{' '}
-                    Confirm your IG profile is switched to Creator or Business and linked to a Facebook Page you administer.
+                    <strong className="text-slate-800 dark:text-slate-200">Empty assigned Instagram accounts:</strong>{' '}
+                    Ensure a Business Portfolio and Instagram Professional account were selected during login. In Development Mode, Meta may return an empty list if portfolio ownership or app roles do not match; use <strong>Test Connection</strong> to check token diagnostics.
                   </li>
                   <li>
                     <strong className="text-slate-800 dark:text-slate-200">Redirect URI mismatch:</strong>{' '}
-                    The URI in Facebook Login → Settings must match <code className="font-mono">{PRODUCTION_REDIRECT_URI}</code> exactly (no trailing slash).
+                    The URI in Facebook Login for Business → Settings must match <code className="font-mono">{PRODUCTION_REDIRECT_URI}</code> exactly (no trailing slash).
                   </li>
                   <li>
                     <strong className="text-slate-800 dark:text-slate-200">Missing insights metrics:</strong>{' '}
-                    Meta restricts <code className="font-mono">instagram_manage_insights</code> until approved via App Review or added to Testers in Development Mode.
+                    Ensure <code className="font-mono">instagram_manage_insights</code> is enabled in your configuration (and approved via App Review for non-tester users). Note that some account insights require 100+ followers.
                   </li>
                   <li>
-                    <strong className="text-slate-800 dark:text-slate-200">Token expired (error 190):</strong>{' '}
-                    Long-lived Meta user tokens expire after ~60 days; reconnect to refresh access cleanly.
+                    <strong className="text-slate-800 dark:text-slate-200">Previous token format rejected:</strong>{' '}
+                    Tokens issued under the retired <code className="font-mono">graph.instagram.com</code> flow (<code className="font-mono">ig_long_lived</code>) cannot be reused with Unified Login; click Reconnect Instagram.
+                  </li>
+                  <li>
+                    <strong className="text-slate-800 dark:text-slate-200">Revoking access in Meta:</strong>{' '}
+                    Disconnecting deletes your encrypted token from CreatorPulse immediately. To revoke access completely on Meta, remove CreatorPulse under Meta Settings → Business Integrations.
                   </li>
                 </ul>
               </CollapsibleSection>

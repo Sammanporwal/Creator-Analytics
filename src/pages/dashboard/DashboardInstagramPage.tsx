@@ -77,12 +77,12 @@ export function DashboardInstagramPage() {
             title={
               oauth.instagramConfigured
                 ? 'DEMO DATA · Instagram not connected yet'
-                : 'DEMO DATA · Instagram Graph API not configured'
+                : 'DEMO DATA · Instagram Unified Login not configured'
             }
             description={
               oauth.instagramConfigured
-                ? 'Sample figures are shown below for preview only. Connect your Instagram Creator or Business account above (official Meta Graph API v21.0, read-only) to load your real insights.'
-                : 'Sample figures are shown below for preview only. Meta Graph API credentials (META_APP_ID / META_APP_SECRET) are not configured on this server yet, and no scraping or fake live metrics are used.'
+                ? 'Sample figures are shown below for preview only. Connect your Instagram Professional account above via Meta Instagram API with Unified Login (read-only, Business Portfolio required, no Facebook Page required) to load your real insights.'
+                : 'Sample figures are shown below for preview only. Meta Unified Login credentials (META_APP_ID, META_APP_SECRET, META_LOGIN_CONFIG_ID) are not configured on this server yet, and no scraping or fake live metrics are used.'
             }
           />
 

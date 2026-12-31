@@ -133,7 +133,7 @@ function OptionalOAuthCardContent({ oauth }: { oauth: YouTubeOAuthState }) {
                           : data.configured
                             ? key === 'youtube'
                               ? 'Ready to connect via official Google OAuth (read-only)'
-                              : 'Ready to connect via official Meta Graph API v21.0 OAuth (read-only)'
+                              : 'Ready to connect via official Meta Unified Login (read-only)'
                             : 'Not configured on this server yet · Continue using Public Analytics'}
                       </p>
                     </div>
@@ -191,7 +191,10 @@ function OptionalOAuthCardContent({ oauth }: { oauth: YouTubeOAuthState }) {
                       ))}
                     </ul>
                     <p className="text-[11px] text-slate-500 dark:text-slate-400 pt-1">
-                      You can disconnect and revoke access at any time from Settings or directly in your {key === 'youtube' ? 'Google' : 'Meta'} account security controls. Tokens are encrypted server-side with AES-256-GCM and never exposed to the browser.
+                      {key === 'youtube'
+                        ? 'You can disconnect and revoke access at any time from Settings or directly in your Google account security controls.'
+                        : 'Disconnecting deletes your encrypted token from CreatorPulse immediately; to remove access completely on Meta, revoke CreatorPulse under Meta Settings → Business Integrations.'}{' '}
+                      Tokens are encrypted server-side with AES-256-GCM and never exposed to the browser.
                     </p>
                   </div>
                 )}
@@ -313,8 +316,8 @@ interface InstagramConnectBannerProps {
 }
 
 /**
- * Compact optional Instagram Professional connection bar via official Meta Graph API v21.0.
- * Honestly displays Not Configured when Meta credentials are absent on the server.
+ * Compact optional Instagram Professional connection bar via official Meta Instagram API with Unified Login.
+ * Honestly displays Not Configured when META_APP_ID / META_APP_SECRET / META_LOGIN_CONFIG_ID are absent.
  */
 export function InstagramConnectBanner({ onViewLive, oauth }: InstagramConnectBannerProps) {
   const { status, loadError, feedback, feedbackTone, busyPlatform, refresh, authorize, disconnect } = oauth;
@@ -337,18 +340,18 @@ export function InstagramConnectBanner({ onViewLive, oauth }: InstagramConnectBa
                 ? `Connected: ${instagram.activeConnection?.accountLabel || 'Instagram Professional Account'}`
                 : isConfigured
                   ? 'Connect Instagram Professional account for live insights'
-                  : 'Instagram Graph API · Not configured'}
+                  : 'Instagram Unified Login · Not configured'}
             </p>
             <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
               {instagram?.connected
                 ? instagram.activeConnection?.analyticsPermissionGranted === false
-                  ? 'Connected with basic profile read access. Reconnect once instagram_manage_insights is approved for daily insights.'
-                  : 'Authorized via official Meta Graph API v21.0 (read-only). Disconnect anytime.'
+                  ? 'Connected with basic profile read access. Reconnect once instagram_manage_insights is granted for insights.'
+                  : 'Authorized via Meta Instagram API with Unified Login (read-only). No Facebook Page required.'
                 : loadError
                   ? loadError
                   : isConfigured
-                    ? 'Supports Instagram Creator and Business accounts linked to a Facebook Page via official Meta OAuth (read-only).'
-                    : 'META_APP_ID and META_APP_SECRET are not configured on this server yet. No scraping or fake data is used. Add official Meta credentials in Render to enable live Instagram insights.'}
+                    ? 'Authorize an Instagram Professional account through a Meta Business Portfolio (read-only, no Facebook Page required).'
+                    : 'META_APP_ID, META_APP_SECRET, and META_LOGIN_CONFIG_ID are not configured on this server yet. No scraping or fake data is used. Add official Meta Unified Login credentials in Render to enable live insights.'}
             </p>
           </div>
         </div>

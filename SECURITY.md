@@ -14,7 +14,7 @@ This document describes the production architecture, environment configuration, 
 - **Distributed Rate Limiting:** Redis (`ioredis`) with atomic Lua fixed-window counters and fail-closed outage handling for sensitive operations
 - **Access Model (Phase 1 isolated):**
   - **Guest Public Tracking (`/api/public/*`):** Opaque `cp_...` keys sent via `X-Tracking-Id` (SHA-256 hashed server-side; never valid for private routes).
-  - **Private OAuth Sessions (`/api/private/*`):** Independent `cps_...` 256-bit tokens delivered exclusively via `HttpOnly` cookies (`__Host-cp_session` with `Secure; SameSite=None; Partitioned; Path=/` in production/HTTPS), hashed in `privateSessions`, with rotation and revocation. Google YouTube OAuth is implemented and live-ready; Meta Instagram OAuth is implemented and activates when `META_APP_ID` and `META_APP_SECRET` are configured.
+  - **Private OAuth Sessions (`/api/private/*`):** Independent `cps_...` 256-bit tokens delivered exclusively via `HttpOnly` cookies (`__Host-cp_session` with `Secure; SameSite=None; Partitioned; Path=/` in production/HTTPS), hashed in `privateSessions`, with rotation and revocation. Google YouTube OAuth is implemented and live-ready; Meta Instagram API with Unified Login (`graph.facebook.com/v27.0`, Facebook Login for Business `config_id`) is implemented and activates when `META_APP_ID`, `META_APP_SECRET`, and numeric `META_LOGIN_CONFIG_ID` are configured.
 
 ---
 
@@ -45,9 +45,10 @@ Recommended / Optional:
 | `REQUEST_TIMEOUT_MS` | HTTP request timeout (`3000`–`60000`, default `15000`). |
 | `YOUTUBE_API_KEY` | Server-side YouTube Data API v3 key (optional). |
 | `YOUTUBE_CLIENT_ID` / `YOUTUBE_CLIENT_SECRET` | Optional Google OAuth credentials for YouTube Connected Analytics (`youtube.readonly`, `yt-analytics.readonly`). |
-| `META_APP_ID` / `META_APP_SECRET` | Preferred Meta OAuth credentials for Instagram Professional Analytics (`INSTAGRAM_APP_ID` / `INSTAGRAM_APP_SECRET` supported as legacy fallbacks). |
-| `META_REDIRECT_URI` | Optional explicit Meta OAuth callback URL override; defaults to `${APP_URL}/auth/callback/instagram`. |
-| `META_LOGIN_CONFIG_ID` | Numeric Configuration ID from Meta Facebook Login for Business (enables Unified Login `config_id` + non-expiring SUAT mode). |
+| `META_APP_ID` / `META_APP_SECRET` | Optional Meta App credentials from *App settings → Basic* for Instagram API with Unified Login (`graph.facebook.com`, read-only `instagram_basic` & `instagram_manage_insights`). Requires a Meta Business Portfolio (no Facebook Page required). |
+| `META_LOGIN_CONFIG_ID` | Numeric Configuration ID from *API setup with Unified login* (General, System-user access token / SUAT, Instagram account asset). Token type is verified conditionally via Meta's response and `/debug_token`. Legacy `ig_long_lived` tokens are rejected with `reauth_required`. |
+| `META_REDIRECT_URI` | Optional explicit Meta Unified Login callback URL override; defaults to `${APP_URL}/auth/callback/instagram`. |
+| `INSTAGRAM_API_VERSION` | Optional Meta Graph API version override (`vXX.0`, default `v27.0`). |
 
 ---
 

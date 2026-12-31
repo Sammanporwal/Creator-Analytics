@@ -14,6 +14,9 @@ export interface PlatformOAuthStatus {
   configured: boolean;
   credentialsPresent: boolean;
   connected: boolean;
+  reauthRequired?: boolean;
+  status?: 'connected' | 'disconnected' | 'reauth_required';
+  reauthReason?: string;
   activeConnection: {
     accountLabel: string;
     scopes: string[];
@@ -56,7 +59,11 @@ const OAUTH_ERROR_MESSAGES: Record<string, string> = {
   channel_not_found:
     'No YouTube channel was found on the selected Google account.',
   instagram_account_not_found:
-    'No eligible Instagram Business or Creator account linked to a Facebook Page was found on this Meta account.',
+    'No Instagram Professional account was assigned in your Meta Business Portfolio during Unified Login. Select a Business Portfolio and assign your Creator or Business Instagram account.',
+  unsupported_account_type:
+    'Only Instagram Creator and Business (Professional) accounts are supported by Meta for analytics. Switch your account to Professional in Instagram settings and try again.',
+  reauth_required:
+    'Your previous Instagram connection used an older token format that cannot be reused with Meta Unified Login. Please reconnect.',
   permission_denied:
     'The provider denied read-only API access for this account or project.',
   quota_exceeded:

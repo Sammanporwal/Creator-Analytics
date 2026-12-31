@@ -1,6 +1,11 @@
 import mongoose from 'mongoose';
 import { z } from 'zod';
-import { getServerEnv } from '../config/env.js';
+import {
+  DEFAULT_INSTAGRAM_API_VERSION,
+  INSTAGRAM_API_VERSION_RE,
+  META_LOGIN_CONFIG_ID_RE,
+  getServerEnv,
+} from '../config/env.js';
 import {
   ConnectedAccountModel,
   OAuthStateModel,
@@ -20,58 +25,110 @@ import {
   OAUTH_STATE_TTL_MS,
   filterAllowedReadOnlyScopes,
   generateOpaqueOAuthValue,
-  generatePkcePair,
-  isTokenExpired,
   isValidOpaqueOAuthStateFormat,
   validateOAuthRedirectUri,
 } from '../security/oauth.js';
 
 /**
- * Server-only Meta OAuth 2.0 service for Instagram Professional accounts
- * (Creator / Business accounts linked to a Facebook Page via official Graph API v21.0).
+ * Server-only OAuth 2.0 service for Meta's official Instagram API with Unified Login
+ * (built on Facebook Login for Business using `config_id`).
  *
  * Security invariants:
- * - Official Meta OAuth 2.0 authorization code flow + PKCE S256 + single-use SHA-256 state + browser nonce.
- * - Exchanges short-lived code token for a long-lived token (typically ~60 days) server-side.
+ * - Uses official Meta hosts (`www.facebook.com`, `graph.facebook.com`) and versioned Graph API (default `v27.0`).
+ * - Sends `config_id` with NO raw `scope` parameter and NO undocumented PKCE parameters.
+ * - Single-use SHA-256 hashed state + browser-bound HttpOnly nonce cookie + session-hash binding.
+ * - Classifies token type conditionally from Meta's actual token response and `/debug_token`:
+ *   - `'meta_unified_suat'` ONLY when Meta explicitly confirms `type: 'SYSTEM_USER'` via `/debug_token`
+ *     (persisting `expires_at` when present, or `null` only when Meta explicitly returns `expires_at: 0`).
+ *   - `'meta_unified_user'` (with required positive expiry) ONLY when Meta confirms `type: 'USER'`.
+ *   - Fails closed if `/debug_token` fails, times out, returns `is_valid !== true`, or reports an unknown type/expiry.
+ * - Rejects legacy `'suat'`, `'ig_long_lived'`, `'Bearer'`, and unknown tokenType records with `reauth_required`.
  * - Encrypts access tokens with AES-256-GCM + AAD (`${sessionOwnerId}:instagram`).
- * - Strictly read-only scopes (`instagram_basic`, `instagram_manage_insights`, `pages_show_list`).
- * - Never scrapes Instagram, never fakes credentials, and never exposes tokens/secrets to callers or logs.
+ * - Never logs or exposes access tokens, authorization codes, app secrets, or raw target IDs.
  */
 
-export const META_GRAPH_VERSION = 'v21.0';
-export const META_AUTH_ENDPOINT = `https://www.facebook.com/${META_GRAPH_VERSION}/dialog/oauth`;
-export const META_TOKEN_ENDPOINT = `https://graph.facebook.com/${META_GRAPH_VERSION}/oauth/access_token`;
-export const META_PERMISSIONS_ENDPOINT = `https://graph.facebook.com/${META_GRAPH_VERSION}/me/permissions`;
+export const META_DIALOG_HOST = 'https://www.facebook.com';
+export const META_GRAPH_HOST = 'https://graph.facebook.com';
+export const META_UNIFIED_SUAT_TOKEN_TYPE = 'meta_unified_suat';
+export const META_UNIFIED_USER_TOKEN_TYPE = 'meta_unified_user';
+
+export function isValidUnifiedInstagramTokenType(
+  tokenType?: string | null
+): tokenType is typeof META_UNIFIED_SUAT_TOKEN_TYPE | typeof META_UNIFIED_USER_TOKEN_TYPE {
+  return tokenType === META_UNIFIED_SUAT_TOKEN_TYPE || tokenType === META_UNIFIED_USER_TOKEN_TYPE;
+}
+
+export function evaluateInstagramConnectionRecord(
+  record: {
+    status?: string | null;
+    tokenType?: string | null;
+    tokenExpiresAt?: Date | string | null;
+  },
+  nowMs = Date.now()
+): { valid: boolean; reason: 'ok' | 'inactive' | 'reauth_required' | 'token_expired' } {
+  if (record.status !== 'active') {
+    return { valid: false, reason: 'inactive' };
+  }
+  if (!isValidUnifiedInstagramTokenType(record.tokenType)) {
+    return { valid: false, reason: 'reauth_required' };
+  }
+  const expiresMs =
+    record.tokenExpiresAt instanceof Date
+      ? record.tokenExpiresAt.getTime()
+      : typeof record.tokenExpiresAt === 'string'
+        ? Date.parse(record.tokenExpiresAt)
+        : null;
+  if (record.tokenType === META_UNIFIED_USER_TOKEN_TYPE && (expiresMs === null || !Number.isFinite(expiresMs))) {
+    return { valid: false, reason: 'reauth_required' };
+  }
+  if (expiresMs !== null && (!Number.isFinite(expiresMs) || expiresMs <= nowMs + 60_000)) {
+    return { valid: false, reason: 'token_expired' };
+  }
+  return { valid: true, reason: 'ok' };
+}
 
 const OUTBOUND_TIMEOUT_MS = 10_000;
-const REVOKE_TIMEOUT_MS = 8_000;
 
 export type FetchLike = typeof fetch;
 
-const metaTokenResponseSchema = z.object({
-  access_token: z.string().min(10).max(4096),
-  token_type: z.string().max(64).optional(),
-  expires_in: z.number().finite().positive().max(86_400 * 365).optional(),
-});
+export function resolveInstagramApiVersion(override?: string): string {
+  const candidate = (override ?? getServerEnv().instagramApiVersion ?? DEFAULT_INSTAGRAM_API_VERSION).trim();
+  return INSTAGRAM_API_VERSION_RE.test(candidate) ? candidate : DEFAULT_INSTAGRAM_API_VERSION;
+}
 
-const metaPermissionsResponseSchema = z.object({
-  data: z
-    .array(
-      z.object({
-        permission: z.string(),
-        status: z.string(),
-      })
-    )
-    .optional(),
-});
+export function getMetaUnifiedAuthEndpoint(apiVersion?: string): string {
+  return `${META_DIALOG_HOST}/${resolveInstagramApiVersion(apiVersion)}/dialog/oauth`;
+}
 
-export interface ValidatedMetaTokens {
+export function getMetaTokenExchangeEndpoint(apiVersion?: string): string {
+  return `${META_GRAPH_HOST}/${resolveInstagramApiVersion(apiVersion)}/oauth/access_token`;
+}
+
+export function getMetaDebugTokenEndpoint(apiVersion?: string): string {
+  return `${META_GRAPH_HOST}/${resolveInstagramApiVersion(apiVersion)}/debug_token`;
+}
+
+export interface SafeMetaTokenDiagnostics {
+  inspected: boolean;
+  isValid: boolean | null;
+  tokenTypeCategory: 'system_user' | 'user' | 'unknown';
+  expiresAt: Date | null;
+  expiresAtReported: boolean;
+  scopesReported: boolean;
+  grantedScopes: string[];
+  assignedInstagramTargetCount: number | null;
+  errorCode: string | null;
+}
+
+export interface ValidatedInstagramTokens {
   accessToken: string;
+  tokenType: typeof META_UNIFIED_SUAT_TOKEN_TYPE | typeof META_UNIFIED_USER_TOKEN_TYPE;
+  isSystemUserToken: boolean;
   expiresAt: Date | null;
   grantedScopes: string[];
+  permissionsReported: boolean;
   insightsPermissionGranted: boolean;
-  tokenType: string;
-  isSystemUserToken: boolean;
+  diagnostics: SafeMetaTokenDiagnostics;
 }
 
 export class InstagramOAuthError extends Error {
@@ -83,9 +140,10 @@ export class InstagramOAuthError extends Error {
     | 'nonce_mismatch'
     | 'session_mismatch'
     | 'token_exchange_failed'
-    | 'token_refresh_failed'
     | 'token_revoked'
+    | 'reauth_required'
     | 'missing_required_scope'
+    | 'unsupported_account_type'
     | 'account_not_found';
 
   constructor(code: InstagramOAuthError['code'], safeMessage: string) {
@@ -103,6 +161,13 @@ export function instagramTokenAad(sessionOwnerId: string): string {
   return `${sessionOwnerId}:instagram`;
 }
 
+/**
+ * Strips any trailing `#_` fragment Meta appends to OAuth authorization codes.
+ */
+export function normalizeInstagramAuthCode(rawCode: string): string {
+  return rawCode.trim().replace(/#_$/, '').trim();
+}
+
 export function resolveInstagramRedirectUri(): string {
   const env = getServerEnv();
   const candidate = env.metaRedirectUri || `${env.appUrl}${OAUTH_CALLBACK_PATHS.instagram}`;
@@ -110,33 +175,36 @@ export function resolveInstagramRedirectUri(): string {
   if (!check.valid || !check.uri) {
     throw new InstagramOAuthError(
       'invalid_redirect_uri',
-      'Meta OAuth redirect URI is not properly configured on this server.'
+      'Meta Unified Login redirect URI is not properly configured on this server.'
     );
   }
   return check.uri;
 }
 
-export function buildMetaInstagramAuthUrl(params: {
+/**
+ * Builds the official Facebook Login for Business (Unified Login) authorization URL.
+ * Sends `config_id` and omits raw `scope` and undocumented PKCE parameters.
+ */
+export function buildMetaUnifiedLoginAuthUrl(params: {
   appId: string;
+  configId: string;
   redirectUri: string;
   state: string;
-  codeChallenge: string;
-  configId?: string;
+  apiVersion?: string;
 }): string {
-  const url = new URL(META_AUTH_ENDPOINT);
+  if (!META_LOGIN_CONFIG_ID_RE.test(params.configId)) {
+    throw new InstagramOAuthError(
+      'not_configured',
+      'META_LOGIN_CONFIG_ID must be a numeric configuration ID from Meta App Dashboard.'
+    );
+  }
+  const url = new URL(getMetaUnifiedAuthEndpoint(params.apiVersion));
   url.searchParams.set('client_id', params.appId);
+  url.searchParams.set('config_id', params.configId);
   url.searchParams.set('redirect_uri', params.redirectUri);
   url.searchParams.set('response_type', 'code');
-  const trimmedConfigId = params.configId?.trim();
-  if (trimmedConfigId) {
-    // Facebook Login for Business / Unified Login locks permissions inside the saved configuration ID.
-    url.searchParams.set('config_id', trimmedConfigId);
-  } else {
-    url.searchParams.set('scope', ALLOWED_READONLY_SCOPES.instagram.join(','));
-  }
+  url.searchParams.set('display', 'popup');
   url.searchParams.set('state', params.state);
-  url.searchParams.set('code_challenge', params.codeChallenge);
-  url.searchParams.set('code_challenge_method', 'S256');
   return url.toString();
 }
 
@@ -168,6 +236,7 @@ export const mongoInstagramOAuthStateStore: InstagramOAuthStateStore = {
   async create(doc) {
     await OAuthStateModel.create(doc);
   },
+
   async consumeAtomically(stateHash, now) {
     const consumed = await OAuthStateModel.findOneAndUpdate(
       {
@@ -183,7 +252,7 @@ export const mongoInstagramOAuthStateStore: InstagramOAuthStateStore = {
     return {
       stateHash: consumed.stateHash,
       sessionOwnerId: consumed.sessionOwnerId,
-      existingSessionTokenHash: consumed.existingSessionTokenHash || null,
+      existingSessionTokenHash: consumed.existingSessionTokenHash ?? null,
       browserNonceHash: consumed.browserNonceHash,
       codeVerifierEncrypted: consumed.codeVerifierEncrypted,
       redirectUri: consumed.redirectUri,
@@ -194,25 +263,44 @@ export const mongoInstagramOAuthStateStore: InstagramOAuthStateStore = {
 export async function createInstagramAuthorizationRequest(
   params: {
     appId: string;
+    configId: string;
     redirectUri: string;
     sessionOwnerId: string;
     existingSessionTokenHash?: string;
-    configId?: string;
+    apiVersion?: string;
   },
   store: InstagramOAuthStateStore = mongoInstagramOAuthStateStore
 ): Promise<{
   authorizationUrl: string;
-  browserNonce: string;
   redirectUri: string;
+  browserNonce: string;
   expiresAt: Date;
 }> {
+  const redirectCheck = validateOAuthRedirectUri('instagram', params.redirectUri);
+  if (!redirectCheck.valid || !redirectCheck.uri) {
+    throw new InstagramOAuthError(
+      'invalid_redirect_uri',
+      'Meta Unified Login redirect URI failed origin validation.'
+    );
+  }
+
   const state = generateOpaqueOAuthValue();
   const browserNonce = generateOpaqueOAuthValue();
+  const bindingSecret = generateOpaqueOAuthValue();
   const stateHash = sha256Hex(state);
   const browserNonceHash = sha256Hex(browserNonce);
-  const pkce = generatePkcePair();
   const expiresAt = new Date(Date.now() + OAUTH_STATE_TTL_MS);
-  const codeVerifierEncrypted = encryptSecret(pkce.codeVerifier, stateAad(stateHash));
+
+  const authorizationUrl = buildMetaUnifiedLoginAuthUrl({
+    appId: params.appId,
+    configId: params.configId,
+    redirectUri: redirectCheck.uri,
+    state,
+    apiVersion: params.apiVersion,
+  });
+
+  // Reuse existing required schema field with an encrypted random binding secret (no schema migration required).
+  const codeVerifierEncrypted = encryptSecret(bindingSecret, stateAad(stateHash));
 
   await store.create({
     stateHash,
@@ -221,22 +309,14 @@ export async function createInstagramAuthorizationRequest(
     existingSessionTokenHash: params.existingSessionTokenHash,
     browserNonceHash,
     codeVerifierEncrypted,
-    redirectUri: params.redirectUri,
+    redirectUri: redirectCheck.uri,
     expiresAt,
-  });
-
-  const authorizationUrl = buildMetaInstagramAuthUrl({
-    appId: params.appId,
-    redirectUri: params.redirectUri,
-    state,
-    codeChallenge: pkce.codeChallenge,
-    configId: params.configId,
   });
 
   return {
     authorizationUrl,
+    redirectUri: redirectCheck.uri,
     browserNonce,
-    redirectUri: params.redirectUri,
     expiresAt,
   };
 }
@@ -251,7 +331,6 @@ export async function consumeInstagramOAuthState(
 ): Promise<{
   sessionOwnerId: string;
   existingSessionTokenHash: string | null;
-  codeVerifier: string;
   redirectUri: string;
 }> {
   if (!isValidOpaqueOAuthStateFormat(params.receivedState)) {
@@ -285,16 +364,20 @@ export async function consumeInstagramOAuthState(
     ) {
       throw new InstagramOAuthError(
         'session_mismatch',
-        'OAuth session binding mismatch. Please restart from your active session.'
+        'Your active session changed during authorization. Please restart from the dashboard.'
       );
     }
   }
 
-  const codeVerifier = decryptSecret(consumed.codeVerifierEncrypted, stateAad(consumed.stateHash));
+  try {
+    decryptSecret(consumed.codeVerifierEncrypted, stateAad(stateHash));
+  } catch {
+    throw new InstagramOAuthError('invalid_state', 'Stored OAuth state integrity check failed.');
+  }
+
   return {
     sessionOwnerId: consumed.sessionOwnerId,
-    existingSessionTokenHash: consumed.existingSessionTokenHash || null,
-    codeVerifier,
+    existingSessionTokenHash: consumed.existingSessionTokenHash ?? null,
     redirectUri: consumed.redirectUri,
   };
 }
@@ -314,75 +397,198 @@ async function fetchWithTimeout(
   }
 }
 
-async function fetchGrantedMetaPermissions(
-  accessToken: string,
-  fetchFn: FetchLike
-): Promise<string[]> {
+const tokenExchangeSchema = z.object({
+  access_token: z.string().min(10).max(4096),
+  token_type: z.string().max(64).optional(),
+  expires_in: z.number().finite().positive().max(86_400 * 365).optional(),
+});
+
+const debugTokenResponseSchema = z.object({
+  data: z
+    .object({
+      is_valid: z.boolean().optional(),
+      type: z.string().optional(),
+      expires_at: z.number().finite().nonnegative().optional(),
+      scopes: z.array(z.string()).optional(),
+      granular_scopes: z
+        .array(
+          z.object({
+            scope: z.string(),
+            target_ids: z.array(z.string()).optional(),
+          })
+        )
+        .optional(),
+    })
+    .optional(),
+});
+
+const permissionsResponseSchema = z.object({
+  data: z
+    .array(
+      z.object({
+        permission: z.string(),
+        status: z.string(),
+      })
+    )
+    .optional(),
+});
+
+/**
+ * Safely inspects a Meta token via `GET /debug_token` using server-side app credentials.
+ * Returns ONLY non-secret booleans, enum category, allowlisted scopes, and numeric counts.
+ * Never logs or returns tokens, app secrets, user IDs, or target asset IDs.
+ */
+export async function inspectMetaTokenDiagnostics(
+  params: {
+    accessToken: string;
+    appId: string;
+    appSecret: string;
+    apiVersion?: string;
+  },
+  fetchFn: FetchLike = fetch
+): Promise<SafeMetaTokenDiagnostics> {
+  if (!params.appId || !params.appSecret) {
+    return {
+      inspected: false,
+      isValid: null,
+      tokenTypeCategory: 'unknown',
+      expiresAt: null,
+      expiresAtReported: false,
+      scopesReported: false,
+      grantedScopes: [],
+      assignedInstagramTargetCount: null,
+      errorCode: 'missing_app_credentials',
+    };
+  }
+
   try {
+    const url = new URL(getMetaDebugTokenEndpoint(params.apiVersion));
+    url.searchParams.set('input_token', params.accessToken);
+    url.searchParams.set('access_token', `${params.appId}|${params.appSecret}`);
     const resp = await fetchWithTimeout(
       fetchFn,
-      META_PERMISSIONS_ENDPOINT,
-      {
-        method: 'GET',
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-          Accept: 'application/json',
-        },
-      },
+      url.toString(),
+      { method: 'GET', headers: { Accept: 'application/json' } },
       OUTBOUND_TIMEOUT_MS
     );
-    if (!resp.ok) return [];
-    const json = await resp.json().catch(() => null);
-    const parsed = metaPermissionsResponseSchema.safeParse(json);
-    if (!parsed.success) return [];
-    const granted = (parsed.data.data || [])
-      .filter((entry) => entry.status === 'granted')
-      .map((entry) => entry.permission);
-    return filterAllowedReadOnlyScopes('instagram', granted);
+    const body = (await resp.json().catch(() => null)) as unknown;
+    if (!resp.ok) {
+      return {
+        inspected: true,
+        isValid: null,
+        tokenTypeCategory: 'unknown',
+        expiresAt: null,
+        expiresAtReported: false,
+        scopesReported: false,
+        grantedScopes: [],
+        assignedInstagramTargetCount: null,
+        errorCode: `http_${resp.status}`,
+      };
+    }
+
+    const parsed = debugTokenResponseSchema.safeParse(body);
+    if (!parsed.success || !parsed.data.data) {
+      return {
+        inspected: true,
+        isValid: null,
+        tokenTypeCategory: 'unknown',
+        expiresAt: null,
+        expiresAtReported: false,
+        scopesReported: false,
+        grantedScopes: [],
+        assignedInstagramTargetCount: null,
+        errorCode: 'invalid_debug_response',
+      };
+    }
+
+    const info = parsed.data.data;
+    const rawType = (info.type || '').toUpperCase();
+    const tokenTypeCategory: SafeMetaTokenDiagnostics['tokenTypeCategory'] =
+      rawType === 'SYSTEM_USER' ? 'system_user' : rawType === 'USER' ? 'user' : 'unknown';
+
+    const expiresAtReported = typeof info.expires_at === 'number';
+    const expiresAt =
+      expiresAtReported && info.expires_at! > 0
+        ? new Date(info.expires_at! * 1000)
+        : null;
+
+    const scopesReported = Array.isArray(info.scopes);
+    const grantedScopes = filterAllowedReadOnlyScopes('instagram', info.scopes || []);
+
+    const igGranular = (info.granular_scopes || []).filter(
+      (g) => g.scope === 'instagram_basic' || g.scope === 'instagram_manage_insights'
+    );
+    const targetIdSet = new Set<string>();
+    for (const entry of igGranular) {
+      for (const id of entry.target_ids || []) {
+        if (id) targetIdSet.add(id);
+      }
+    }
+
+    return {
+      inspected: true,
+      isValid: typeof info.is_valid === 'boolean' ? info.is_valid : null,
+      tokenTypeCategory,
+      expiresAt,
+      expiresAtReported,
+      scopesReported,
+      grantedScopes,
+      assignedInstagramTargetCount:
+        Array.isArray(info.granular_scopes) ? targetIdSet.size : null,
+      errorCode: null,
+    };
   } catch {
-    return [];
+    return {
+      inspected: true,
+      isValid: null,
+      tokenTypeCategory: 'unknown',
+      expiresAt: null,
+      expiresAtReported: false,
+      scopesReported: false,
+      grantedScopes: [],
+      assignedInstagramTargetCount: null,
+      errorCode: 'network_error',
+    };
   }
 }
 
 /**
- * Exchanges a Meta authorization code for an access token.
- * - In Facebook Login for Business / Unified Login (SUAT) mode (or when Meta omits `expires_in`),
- *   skips `fb_exchange_token` and marks the token as non-expiring (`expiresAt: null`, `tokenType: 'suat'`).
- * - In legacy User Access Token mode, upgrades short-lived tokens to long-lived (~60 days).
- * Always verifies granted read-only permissions via `/me/permissions`.
+ * Exchanges an authorization code from Meta Unified Login (Facebook Login for Business)
+ * via `GET https://graph.facebook.com/{version}/oauth/access_token`.
+ *
+ * Determines SUAT vs expiring token conditionally from the ACTUAL token response and `/debug_token`.
  */
-export async function exchangeMetaAuthCode(
+export async function exchangeMetaUnifiedAuthCode(
   params: {
     code: string;
-    codeVerifier: string;
     redirectUri: string;
     appId: string;
     appSecret: string;
-    isBusinessConfigFlow?: boolean;
+    apiVersion?: string;
   },
   fetchFn: FetchLike = fetch
-): Promise<ValidatedMetaTokens> {
-  const body = new URLSearchParams({
-    client_id: params.appId,
-    client_secret: params.appSecret,
-    redirect_uri: params.redirectUri,
-    code: params.code,
-    code_verifier: params.codeVerifier,
-  });
+): Promise<ValidatedInstagramTokens> {
+  const cleanCode = normalizeInstagramAuthCode(params.code);
+  if (!cleanCode) {
+    throw new InstagramOAuthError(
+      'token_exchange_failed',
+      'Missing or invalid Meta authorization code.'
+    );
+  }
 
-  let shortResp: globalThis.Response;
+  const version = resolveInstagramApiVersion(params.apiVersion);
+  const exchangeUrl = new URL(getMetaTokenExchangeEndpoint(version));
+  exchangeUrl.searchParams.set('client_id', params.appId);
+  exchangeUrl.searchParams.set('client_secret', params.appSecret);
+  exchangeUrl.searchParams.set('redirect_uri', params.redirectUri);
+  exchangeUrl.searchParams.set('code', cleanCode);
+
+  let resp: globalThis.Response;
   try {
-    shortResp = await fetchWithTimeout(
+    resp = await fetchWithTimeout(
       fetchFn,
-      META_TOKEN_ENDPOINT,
-      {
-        method: 'POST',
-        headers: {
-          Accept: 'application/json',
-          'Content-Type': 'application/x-www-form-urlencoded',
-        },
-        body: body.toString(),
-      },
+      exchangeUrl.toString(),
+      { method: 'GET', headers: { Accept: 'application/json' } },
       OUTBOUND_TIMEOUT_MS
     );
   } catch {
@@ -392,182 +598,200 @@ export async function exchangeMetaAuthCode(
     );
   }
 
-  const shortData = (await shortResp.json().catch(() => null)) as Record<string, unknown> | null;
-  if (!shortResp.ok || !shortData) {
-    const rawErr =
-      shortData?.error && typeof shortData.error === 'object'
-        ? (shortData.error as Record<string, unknown>).code
-        : undefined;
+  const rawBody = (await resp.json().catch(() => null)) as unknown;
+  const parsed = tokenExchangeSchema.safeParse(rawBody);
+  if (!resp.ok || !parsed.success) {
+    const errCode =
+      rawBody && typeof rawBody === 'object' && 'error' in rawBody
+        ? String((rawBody as { error?: { code?: unknown } }).error?.code ?? 'unknown')
+        : `http_${resp.status}`;
     logSecurityEvent('warn', 'oauth_callback_failed', {
       platform: 'instagram',
       stage: 'token_exchange',
-      httpStatus: shortResp.status,
-      providerError:
-        typeof rawErr === 'number' || typeof rawErr === 'string'
-          ? String(rawErr).slice(0, 32)
-          : 'provider_error',
+      httpStatus: resp.status,
+      providerErrorCode: errCode,
     });
     throw new InstagramOAuthError(
       'token_exchange_failed',
-      'Meta authorization code exchange failed. Please restart the connection.'
+      'Meta rejected the authorization code exchange. Verify META_APP_ID, META_APP_SECRET, META_LOGIN_CONFIG_ID, and the registered redirect URI.'
     );
   }
 
-  const shortParsed = metaTokenResponseSchema.safeParse(shortData);
-  if (!shortParsed.success) {
+  const accessToken = parsed.data.access_token;
+  const responseExpiresIn = parsed.data.expires_in;
+
+  // Inspect actual token type/expiration/scopes safely using /debug_token.
+  const diagnostics = await inspectMetaTokenDiagnostics(
+    {
+      accessToken,
+      appId: params.appId,
+      appSecret: params.appSecret,
+      apiVersion: version,
+    },
+    fetchFn
+  );
+
+  // Fail closed when /debug_token cannot reliably establish token validity and type.
+  if (!diagnostics.inspected || diagnostics.errorCode !== null) {
+    logSecurityEvent('warn', 'oauth_callback_failed', {
+      platform: 'instagram',
+      stage: 'token_inspection',
+      reason: diagnostics.errorCode || 'debug_token_unavailable',
+    });
     throw new InstagramOAuthError(
       'token_exchange_failed',
-      'Meta returned an unexpected token response.'
+      'Unable to verify Meta token validity and expiration metadata. Please try again.'
     );
   }
 
-  let finalToken = shortParsed.data.access_token;
-  let expiresAt: Date | null;
-  let tokenType = shortParsed.data.token_type || 'Bearer';
-  const isSystemUserToken =
-    Boolean(params.isBusinessConfigFlow) || shortParsed.data.expires_in === undefined;
-
-  if (isSystemUserToken) {
-    // Business Integration System User Access Tokens (SUAT) never expire and must not use fb_exchange_token.
-    expiresAt = null;
-    tokenType = 'suat';
-  } else {
-    let expiresIn = shortParsed.data.expires_in ?? 3600;
-    try {
-      const longUrl = new URL(META_TOKEN_ENDPOINT);
-      longUrl.searchParams.set('grant_type', 'fb_exchange_token');
-      longUrl.searchParams.set('client_id', params.appId);
-      longUrl.searchParams.set('client_secret', params.appSecret);
-      longUrl.searchParams.set('fb_exchange_token', shortParsed.data.access_token);
-      const longResp = await fetchWithTimeout(
-        fetchFn,
-        longUrl.toString(),
-        { method: 'GET', headers: { Accept: 'application/json' } },
-        OUTBOUND_TIMEOUT_MS
-      );
-      if (longResp.ok) {
-        const longJson = await longResp.json().catch(() => null);
-        const longParsed = metaTokenResponseSchema.safeParse(longJson);
-        if (longParsed.success) {
-          finalToken = longParsed.data.access_token;
-          expiresIn = longParsed.data.expires_in ?? 60 * 86_400;
-          tokenType = longParsed.data.token_type || tokenType;
-        }
-      }
-    } catch {
-      // Keep validated short-lived token if long-lived upgrade times out.
-    }
-    expiresAt = new Date(Date.now() + expiresIn * 1000);
+  if (diagnostics.isValid === false) {
+    logSecurityEvent('warn', 'oauth_callback_failed', {
+      platform: 'instagram',
+      stage: 'token_inspection',
+      reason: 'token_invalid',
+    });
+    throw new InstagramOAuthError(
+      'token_revoked',
+      'Meta reported that the issued authorization token is invalid or revoked.'
+    );
   }
 
-  const grantedScopes = await fetchGrantedMetaPermissions(finalToken, fetchFn);
+  if (diagnostics.isValid !== true) {
+    throw new InstagramOAuthError(
+      'token_exchange_failed',
+      'Meta did not confirm token validity. Please try again.'
+    );
+  }
+
+  // Strictly determine tokenType and expiration from Meta's confirmed response — never assume non-expiring SUAT.
+  const nowMs = Date.now();
+  const responseExpiryDate =
+    typeof responseExpiresIn === 'number' && responseExpiresIn > 0
+      ? new Date(nowMs + responseExpiresIn * 1000)
+      : null;
+
+  let tokenType: ValidatedInstagramTokens['tokenType'];
+  let expiresAt: Date | null;
+  if (diagnostics.tokenTypeCategory === 'system_user') {
+    tokenType = META_UNIFIED_SUAT_TOKEN_TYPE;
+    if (diagnostics.expiresAt) {
+      expiresAt = diagnostics.expiresAt;
+    } else if (responseExpiryDate) {
+      expiresAt = responseExpiryDate;
+    } else if (diagnostics.expiresAtReported) {
+      // Meta explicitly reported expires_at: 0 (non-expiring System User token).
+      expiresAt = null;
+    } else {
+      throw new InstagramOAuthError(
+        'token_exchange_failed',
+        'Meta did not confirm expiration metadata for the issued System User token.'
+      );
+    }
+  } else if (diagnostics.tokenTypeCategory === 'user') {
+    tokenType = META_UNIFIED_USER_TOKEN_TYPE;
+    expiresAt = diagnostics.expiresAt ?? responseExpiryDate;
+    if (!expiresAt) {
+      throw new InstagramOAuthError(
+        'token_exchange_failed',
+        'Meta did not provide an expiration timestamp for the issued user token.'
+      );
+    }
+  } else {
+    throw new InstagramOAuthError(
+      'token_exchange_failed',
+      'Meta returned an unrecognized token type for Unified Login.'
+    );
+  }
+
+  if (expiresAt && expiresAt.getTime() <= nowMs + 60_000) {
+    throw new InstagramOAuthError(
+      'token_revoked',
+      'The authorization token issued by Meta is already expired or expiring immediately.'
+    );
+  }
+
+  // Verify granted permissions via /me/permissions, falling back to /debug_token when scopes are reported.
+  let rawGranted: string[] = [];
+  let permissionsReported = false;
+  try {
+    const permUrl = new URL(`${META_GRAPH_HOST}/${version}/me/permissions`);
+    const permResp = await fetchWithTimeout(
+      fetchFn,
+      permUrl.toString(),
+      {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          Accept: 'application/json',
+        },
+      },
+      OUTBOUND_TIMEOUT_MS
+    );
+    if (permResp.ok) {
+      const permJson = (await permResp.json().catch(() => null)) as unknown;
+      const permParsed = permissionsResponseSchema.safeParse(permJson);
+      if (permParsed.success && Array.isArray(permParsed.data.data)) {
+        permissionsReported = true;
+        rawGranted = permParsed.data.data
+          .filter((p) => p.status.toLowerCase() === 'granted')
+          .map((p) => p.permission);
+      }
+    }
+  } catch {
+    // Fall back to /debug_token scopes below if explicitly reported.
+  }
+
+  if (!permissionsReported && diagnostics.scopesReported) {
+    permissionsReported = true;
+    rawGranted = diagnostics.grantedScopes;
+  }
+
+  if (!permissionsReported) {
+    throw new InstagramOAuthError(
+      'missing_required_scope',
+      'Unable to verify required Instagram read-only permissions (instagram_basic) with Meta. Please try again.'
+    );
+  }
+
+  const grantedScopes = filterAllowedReadOnlyScopes('instagram', rawGranted);
+
   if (!grantedScopes.includes('instagram_basic')) {
     throw new InstagramOAuthError(
       'missing_required_scope',
-      'Required read-only Instagram permission (instagram_basic) was not granted.'
+      'Required read-only permission (instagram_basic) was not granted. Please authorize instagram_basic and try again.'
     );
   }
 
   const insightsPermissionGranted = grantedScopes.includes('instagram_manage_insights');
 
   return {
-    accessToken: finalToken,
+    accessToken,
+    tokenType,
+    isSystemUserToken: tokenType === META_UNIFIED_SUAT_TOKEN_TYPE,
     expiresAt,
     grantedScopes,
+    permissionsReported,
     insightsPermissionGranted,
-    tokenType,
-    isSystemUserToken,
+    diagnostics,
   };
 }
 
 /**
- * Refreshes a long-lived Meta user token using `fb_exchange_token` when supported.
+ * Remote Meta revocation is intentionally not executed here:
+ * - Meta Business Integration System User Access Tokens (`meta_unified_suat`) cannot be reliably
+ *   revoked via `DELETE /me/permissions`.
+ * - For consistency and non-blocking disconnect semantics, expiring `meta_unified_user` tokens are
+ *   also not remotely revoked here.
+ *
+ * CreatorPulse always deletes encrypted tokens, invalidates cached snapshots, and ends the local
+ * session immediately. Users revoke the Meta grant permanently in:
+ * Meta Settings -> Business Integrations.
  */
-export async function refreshMetaLongLivedToken(
-  params: {
-    accessToken: string;
-    appId: string;
-    appSecret: string;
-    existingScopes: string[];
-  },
-  fetchFn: FetchLike = fetch
-): Promise<ValidatedMetaTokens> {
-  const url = new URL(META_TOKEN_ENDPOINT);
-  url.searchParams.set('grant_type', 'fb_exchange_token');
-  url.searchParams.set('client_id', params.appId);
-  url.searchParams.set('client_secret', params.appSecret);
-  url.searchParams.set('fb_exchange_token', params.accessToken);
-
-  let resp: globalThis.Response;
-  try {
-    resp = await fetchWithTimeout(
-      fetchFn,
-      url.toString(),
-      { method: 'GET', headers: { Accept: 'application/json' } },
-      OUTBOUND_TIMEOUT_MS
-    );
-  } catch {
-    throw new InstagramOAuthError(
-      'token_refresh_failed',
-      'Unable to refresh Instagram authorization right now.'
-    );
-  }
-
-  const json = await resp.json().catch(() => null);
-  if (!resp.ok) {
-    const isRevoked = resp.status === 400 || resp.status === 401;
-    throw new InstagramOAuthError(
-      isRevoked ? 'token_revoked' : 'token_refresh_failed',
-      isRevoked
-        ? 'Your Meta authorization has expired or been revoked. Please reconnect Instagram.'
-        : 'Unable to refresh Instagram authorization right now.'
-    );
-  }
-
-  const parsed = metaTokenResponseSchema.safeParse(json);
-  if (!parsed.success) {
-    throw new InstagramOAuthError(
-      'token_refresh_failed',
-      'Invalid token refresh response from Meta.'
-    );
-  }
-
-  const grantedScopes = filterAllowedReadOnlyScopes('instagram', params.existingScopes);
-  return {
-    accessToken: parsed.data.access_token,
-    expiresAt: new Date(Date.now() + (parsed.data.expires_in ?? 60 * 86_400) * 1000),
-    grantedScopes,
-    insightsPermissionGranted: grantedScopes.includes('instagram_manage_insights'),
-    tokenType: parsed.data.token_type || 'Bearer',
-    isSystemUserToken: false,
-  };
-}
-
-/**
- * Revokes granted Meta permissions server-side using Authorization Bearer header.
- */
-export async function revokeMetaPermissions(
-  accessToken: string,
-  fetchFn: FetchLike = fetch
-): Promise<boolean> {
-  if (!accessToken) return false;
-  try {
-    const resp = await fetchWithTimeout(
-      fetchFn,
-      META_PERMISSIONS_ENDPOINT,
-      {
-        method: 'DELETE',
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-          Accept: 'application/json',
-        },
-      },
-      REVOKE_TIMEOUT_MS
-    );
-    return resp.ok;
-  } catch {
-    return false;
-  }
+export async function revokeInstagramPermissions(): Promise<{
+  supported: false;
+  revoked: false;
+}> {
+  return { supported: false, revoked: false };
 }
 
 export interface InstagramTokenStore {
@@ -582,16 +806,10 @@ export interface InstagramTokenStore {
     status: string;
     tokenType?: string | null;
     tokenExpiresAt?: Date | null;
+    lastRefreshedAt?: Date | null;
     analyticsPermissionGranted: boolean;
     accessTokenEncrypted?: EncryptedSecretPayload | null;
   } | null>;
-  saveRefreshedToken(params: {
-    accountId: string;
-    sessionOwnerId: string;
-    accessTokenEncrypted: EncryptedSecretPayload;
-    tokenExpiresAt: Date;
-    refreshedAt: Date;
-  }): Promise<void>;
   markAccountExpiredAndClearToken(params: {
     accountId: string;
     sessionOwnerId: string;
@@ -607,7 +825,7 @@ export const mongoInstagramTokenStore: InstagramTokenStore = {
       status: 'active',
     })
       .select(
-        '+accessTokenEncrypted sessionOwnerId externalAccountId scopes status tokenType tokenExpiresAt analyticsPermissionGranted'
+        '+accessTokenEncrypted sessionOwnerId externalAccountId scopes status tokenType tokenExpiresAt lastRefreshedAt analyticsPermissionGranted'
       )
       .lean();
     if (!doc) return null;
@@ -619,22 +837,10 @@ export const mongoInstagramTokenStore: InstagramTokenStore = {
       status: doc.status,
       tokenType: doc.tokenType || null,
       tokenExpiresAt: doc.tokenExpiresAt || null,
+      lastRefreshedAt: doc.lastRefreshedAt || null,
       analyticsPermissionGranted: Boolean(doc.analyticsPermissionGranted),
       accessTokenEncrypted: doc.accessTokenEncrypted || null,
     };
-  },
-
-  async saveRefreshedToken(params) {
-    await ConnectedAccountModel.updateOne(
-      { _id: params.accountId, sessionOwnerId: params.sessionOwnerId, platform: 'instagram' },
-      {
-        $set: {
-          accessTokenEncrypted: params.accessTokenEncrypted,
-          tokenExpiresAt: params.tokenExpiresAt,
-          lastRefreshedAt: params.refreshedAt,
-        },
-      }
-    );
   },
 
   async markAccountExpiredAndClearToken({ accountId, sessionOwnerId }) {
@@ -652,21 +858,18 @@ export async function getValidInstagramAccessToken(
   params: {
     accountId: string;
     sessionOwnerId: string;
-    appId?: string;
-    appSecret?: string;
   },
-  deps: { store?: InstagramTokenStore; fetchFn?: FetchLike } = {}
+  deps: { store?: InstagramTokenStore; nowFn?: () => number } = {}
 ): Promise<{
   accessToken: string;
   externalAccountId: string;
   scopes: string[];
+  tokenType: typeof META_UNIFIED_SUAT_TOKEN_TYPE | typeof META_UNIFIED_USER_TOKEN_TYPE;
   insightsPermissionGranted: boolean;
+  tokenExpiresAt: Date | null;
 }> {
   const store = deps.store ?? mongoInstagramTokenStore;
-  const fetchFn = deps.fetchFn ?? fetch;
-  const env = getServerEnv();
-  const appId = params.appId ?? env.metaAppId;
-  const appSecret = params.appSecret ?? env.metaAppSecret;
+  const nowMs = (deps.nowFn ?? Date.now)();
 
   const account = await store.getOwnedAccountWithToken({
     accountId: params.accountId,
@@ -681,64 +884,46 @@ export async function getValidInstagramAccessToken(
     throw new InstagramOAuthError('account_not_found', 'Connected Instagram account not found.');
   }
 
+  // Strictly reject legacy ('suat', 'ig_long_lived', 'Bearer') or unrecognized token formats.
+  if (!isValidUnifiedInstagramTokenType(account.tokenType)) {
+    throw new InstagramOAuthError(
+      'reauth_required',
+      'This Instagram connection used an older token format and cannot be reused with Unified Login. Please reconnect.'
+    );
+  }
+
+  // Enforce missing expiry fail-closed for user tokens.
+  if (account.tokenType === META_UNIFIED_USER_TOKEN_TYPE && !account.tokenExpiresAt) {
+    throw new InstagramOAuthError(
+      'reauth_required',
+      'This Instagram user token is missing expiration metadata and requires reconnection.'
+    );
+  }
+
+  // Enforce tokenExpiresAt for ALL token types (including expiring SUAT tokens).
+  if (
+    account.tokenExpiresAt &&
+    account.tokenExpiresAt.getTime() <= nowMs + 60_000
+  ) {
+    await store.markAccountExpiredAndClearToken({
+      accountId: account.id,
+      sessionOwnerId: account.sessionOwnerId,
+    });
+    throw new InstagramOAuthError(
+      'token_revoked',
+      'Your Instagram authorization has expired. Please reconnect via Meta Unified Login.'
+    );
+  }
+
   const aad = instagramTokenAad(account.sessionOwnerId);
   const currentToken = decryptSecret(account.accessTokenEncrypted, aad);
 
-  if (
-    account.tokenType === 'suat' ||
-    !account.tokenExpiresAt ||
-    !isTokenExpired(account.tokenExpiresAt, 24 * 60 * 60_000)
-  ) {
-    return {
-      accessToken: currentToken,
-      externalAccountId: account.externalAccountId,
-      scopes: account.scopes,
-      insightsPermissionGranted: account.analyticsPermissionGranted,
-    };
-  }
-
-  if (!appId || !appSecret) {
-    throw new InstagramOAuthError(
-      'not_configured',
-      'Meta OAuth credentials are not configured on this server.'
-    );
-  }
-
-  try {
-    const refreshed = await refreshMetaLongLivedToken(
-      {
-        accessToken: currentToken,
-        appId,
-        appSecret,
-        existingScopes: account.scopes,
-      },
-      fetchFn
-    );
-    await store.saveRefreshedToken({
-      accountId: account.id,
-      sessionOwnerId: account.sessionOwnerId,
-      accessTokenEncrypted: encryptSecret(refreshed.accessToken, aad),
-      tokenExpiresAt: refreshed.expiresAt ?? new Date(Date.now() + 60 * 86_400 * 1000),
-      refreshedAt: new Date(),
-    });
-    logSecurityEvent('info', 'oauth_token_refreshed', { platform: 'instagram' });
-    return {
-      accessToken: refreshed.accessToken,
-      externalAccountId: account.externalAccountId,
-      scopes: refreshed.grantedScopes,
-      insightsPermissionGranted: refreshed.insightsPermissionGranted,
-    };
-  } catch (err) {
-    if (err instanceof InstagramOAuthError && err.code === 'token_revoked') {
-      await store.markAccountExpiredAndClearToken({
-        accountId: account.id,
-        sessionOwnerId: account.sessionOwnerId,
-      });
-    }
-    logSecurityEvent('warn', 'oauth_token_refresh_failed', {
-      platform: 'instagram',
-      reason: err instanceof InstagramOAuthError ? err.code : 'refresh_error',
-    });
-    throw err;
-  }
+  return {
+    accessToken: currentToken,
+    externalAccountId: account.externalAccountId,
+    scopes: account.scopes,
+    tokenType: account.tokenType,
+    insightsPermissionGranted: account.analyticsPermissionGranted,
+    tokenExpiresAt: account.tokenExpiresAt || null,
+  };
 }

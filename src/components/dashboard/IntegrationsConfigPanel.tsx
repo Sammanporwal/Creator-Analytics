@@ -345,7 +345,7 @@ export function IntegrationsConfigPanel({ oauthStatus }: IntegrationsConfigPanel
 
             <DiagnosticSectionCard
               icon={<Instagram className="w-4 h-4 text-fuchsia-700 dark:text-fuchsia-400" aria-hidden="true" />}
-              title="Instagram Integration (Meta Graph API v21.0)"
+              title="Instagram Integration (Meta Unified Login)"
               overallStatus={diag.instagram.overallStatus}
               items={diag.instagram.items}
             />

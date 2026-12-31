@@ -24,6 +24,8 @@ export interface ServerEnv {
   youtubeClientSecret: string;
   instagramAppId: string;
   instagramAppSecret: string;
+  instagramRedirectUri: string;
+  instagramApiVersion: string;
   metaAppId: string;
   metaAppSecret: string;
   metaRedirectUri: string;
@@ -42,6 +44,9 @@ export interface ServerEnv {
 const KEY_VERSION_RE = /^[a-zA-Z0-9_-]{2,32}$/;
 const PLACEHOLDER_RE = /^(MY_|CHANGE_ME|REPLACE_|EXAMPLE|TODO|PLACEHOLDER)/i;
 const VALID_HOST_RE = /^[a-z0-9.-]+(:\d{1,5})?$/i;
+export const DEFAULT_INSTAGRAM_API_VERSION = 'v27.0';
+export const INSTAGRAM_API_VERSION_RE = /^v\d{2,3}\.0$/;
+export const META_LOGIN_CONFIG_ID_RE = /^\d{6,32}$/;
 
 function parseList(raw: string | undefined): string[] {
   if (!raw) return [];
@@ -186,12 +191,14 @@ export function getServerEnv(source: NodeJS.ProcessEnv = process.env): ServerEnv
     youtubeClientSecret: (source.YOUTUBE_CLIENT_SECRET || '').trim(),
     instagramAppId: (source.INSTAGRAM_APP_ID || '').trim(),
     instagramAppSecret: (source.INSTAGRAM_APP_SECRET || '').trim(),
-    metaAppId: (source.META_APP_ID || source.INSTAGRAM_APP_ID || '').trim(),
-    metaAppSecret: (source.META_APP_SECRET || source.INSTAGRAM_APP_SECRET || '').trim(),
+    instagramRedirectUri: (source.INSTAGRAM_REDIRECT_URI || '').trim(),
+    instagramApiVersion: (source.INSTAGRAM_API_VERSION || DEFAULT_INSTAGRAM_API_VERSION).trim(),
+    metaAppId: (source.META_APP_ID || '').trim(),
+    metaAppSecret: (source.META_APP_SECRET || '').trim(),
     metaRedirectUri: (source.META_REDIRECT_URI || '').trim(),
     metaLoginConfigId: (source.META_LOGIN_CONFIG_ID || '').trim(),
-    metaAppIdLegacyFallback: !source.META_APP_ID?.trim() && Boolean(source.INSTAGRAM_APP_ID?.trim()),
-    metaAppSecretLegacyFallback: !source.META_APP_SECRET?.trim() && Boolean(source.INSTAGRAM_APP_SECRET?.trim()),
+    metaAppIdLegacyFallback: false,
+    metaAppSecretLegacyFallback: false,
     trustProxy: parseTrustProxy(source.TRUST_PROXY),
     trustCloudflareHeaders: source.TRUST_CLOUDFLARE_HEADERS === 'true',
     allowedHosts: parseList(source.ALLOWED_HOSTS),
@@ -327,9 +334,14 @@ export function validateProductionEnv(env: ServerEnv = getServerEnv()): {
     warnings.push('REDIS_URL is not configured; distributed rate limiting is inactive.');
   }
 
-  // 7. Optional Meta Facebook Login for Business configuration ID
-  if (env.metaLoginConfigId && !/^\d{5,32}$/.test(env.metaLoginConfigId)) {
-    errors.push('META_LOGIN_CONFIG_ID must be a numeric Meta Login for Business configuration ID.');
+  // 7. Optional Instagram API version validation
+  if (env.instagramApiVersion && !INSTAGRAM_API_VERSION_RE.test(env.instagramApiVersion)) {
+    errors.push('INSTAGRAM_API_VERSION must match format vXX.0 (for example, v27.0).');
+  }
+
+  // 8. Meta Unified Login (Facebook Login for Business) configuration ID format check
+  if (env.metaLoginConfigId && !META_LOGIN_CONFIG_ID_RE.test(env.metaLoginConfigId)) {
+    errors.push('META_LOGIN_CONFIG_ID must be a numeric configuration ID from Meta App Dashboard.');
   }
 
   return { valid: errors.length === 0, errors, warnings };
@@ -378,8 +390,13 @@ export function getIntegrationReadiness() {
       configured: Boolean(env.youtubeClientId && env.youtubeClientSecret),
     },
     instagramOAuth: {
-      provider: 'Meta OAuth for Instagram Professional (Optional)',
-      configured: Boolean(env.metaAppId && env.metaAppSecret),
+      provider: 'Instagram API with Unified Login (Optional)',
+      configured: Boolean(
+        env.metaAppId &&
+          env.metaAppSecret &&
+          env.metaLoginConfigId &&
+          META_LOGIN_CONFIG_ID_RE.test(env.metaLoginConfigId)
+      ),
     },
   };
 }

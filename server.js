@@ -10,6 +10,9 @@ import { fileURLToPath } from "url";
 var KEY_VERSION_RE = /^[a-zA-Z0-9_-]{2,32}$/;
 var PLACEHOLDER_RE = /^(MY_|CHANGE_ME|REPLACE_|EXAMPLE|TODO|PLACEHOLDER)/i;
 var VALID_HOST_RE = /^[a-z0-9.-]+(:\d{1,5})?$/i;
+var DEFAULT_INSTAGRAM_API_VERSION = "v27.0";
+var INSTAGRAM_API_VERSION_RE = /^v\d{2,3}\.0$/;
+var META_LOGIN_CONFIG_ID_RE = /^\d{6,32}$/;
 function parseList(raw) {
   if (!raw) return [];
   return raw.split(",").map((s) => s.trim()).filter(Boolean);
@@ -123,12 +126,14 @@ function getServerEnv(source = process.env) {
     youtubeClientSecret: (source.YOUTUBE_CLIENT_SECRET || "").trim(),
     instagramAppId: (source.INSTAGRAM_APP_ID || "").trim(),
     instagramAppSecret: (source.INSTAGRAM_APP_SECRET || "").trim(),
-    metaAppId: (source.META_APP_ID || source.INSTAGRAM_APP_ID || "").trim(),
-    metaAppSecret: (source.META_APP_SECRET || source.INSTAGRAM_APP_SECRET || "").trim(),
+    instagramRedirectUri: (source.INSTAGRAM_REDIRECT_URI || "").trim(),
+    instagramApiVersion: (source.INSTAGRAM_API_VERSION || DEFAULT_INSTAGRAM_API_VERSION).trim(),
+    metaAppId: (source.META_APP_ID || "").trim(),
+    metaAppSecret: (source.META_APP_SECRET || "").trim(),
     metaRedirectUri: (source.META_REDIRECT_URI || "").trim(),
     metaLoginConfigId: (source.META_LOGIN_CONFIG_ID || "").trim(),
-    metaAppIdLegacyFallback: !source.META_APP_ID?.trim() && Boolean(source.INSTAGRAM_APP_ID?.trim()),
-    metaAppSecretLegacyFallback: !source.META_APP_SECRET?.trim() && Boolean(source.INSTAGRAM_APP_SECRET?.trim()),
+    metaAppIdLegacyFallback: false,
+    metaAppSecretLegacyFallback: false,
     trustProxy: parseTrustProxy(source.TRUST_PROXY),
     trustCloudflareHeaders: source.TRUST_CLOUDFLARE_HEADERS === "true",
     allowedHosts: parseList(source.ALLOWED_HOSTS),
@@ -228,8 +233,11 @@ function validateProductionEnv(env2 = getServerEnv()) {
   } else {
     warnings.push("REDIS_URL is not configured; distributed rate limiting is inactive.");
   }
-  if (env2.metaLoginConfigId && !/^\d{5,32}$/.test(env2.metaLoginConfigId)) {
-    errors.push("META_LOGIN_CONFIG_ID must be a numeric Meta Login for Business configuration ID.");
+  if (env2.instagramApiVersion && !INSTAGRAM_API_VERSION_RE.test(env2.instagramApiVersion)) {
+    errors.push("INSTAGRAM_API_VERSION must match format vXX.0 (for example, v27.0).");
+  }
+  if (env2.metaLoginConfigId && !META_LOGIN_CONFIG_ID_RE.test(env2.metaLoginConfigId)) {
+    errors.push("META_LOGIN_CONFIG_ID must be a numeric configuration ID from Meta App Dashboard.");
   }
   return { valid: errors.length === 0, errors, warnings };
 }
@@ -272,8 +280,10 @@ function getIntegrationReadiness() {
       configured: Boolean(env2.youtubeClientId && env2.youtubeClientSecret)
     },
     instagramOAuth: {
-      provider: "Meta OAuth for Instagram Professional (Optional)",
-      configured: Boolean(env2.metaAppId && env2.metaAppSecret)
+      provider: "Instagram API with Unified Login (Optional)",
+      configured: Boolean(
+        env2.metaAppId && env2.metaAppSecret && env2.metaLoginConfigId && META_LOGIN_CONFIG_ID_RE.test(env2.metaLoginConfigId)
+      )
     }
   };
 }
@@ -288,6 +298,9 @@ var SENSITIVE_VALUE_PATTERNS = [
   /cp_[A-Za-z0-9_-]{20,}/g,
   /Bearer\s+[A-Za-z0-9._~+/-]+=*/gi,
   /ya29\.[A-Za-z0-9._-]+/g,
+  /IGAA[A-Za-z0-9._-]+/g,
+  /IGQV[A-Za-z0-9._-]+/g,
+  /EAA[A-Za-z0-9._-]{8,}/g,
   /1\/\/[A-Za-z0-9._-]{16,}/g,
   /GOCSPX-[A-Za-z0-9._-]+/g,
   /([?&]code=)[^&\s"']+/gi,
@@ -606,7 +619,7 @@ var ConnectedAccountSchema = new Schema(
     accountLabel: { type: String, required: true, trim: true, maxlength: 160 },
     accountType: {
       type: String,
-      enum: ["personal", "creator", "business", "channel"]
+      enum: ["personal", "creator", "business", "professional", "channel"]
     },
     scopes: { type: [String], default: [] },
     // Hidden by default from normal queries; opt in explicitly via .select('+accessTokenEncrypted +refreshTokenEncrypted').
@@ -1852,9 +1865,7 @@ var ALLOWED_READONLY_SCOPES = {
   ],
   instagram: [
     "instagram_basic",
-    "instagram_manage_insights",
-    "pages_show_list",
-    "pages_read_engagement"
+    "instagram_manage_insights"
   ]
 };
 var OAUTH_CALLBACK_PATHS = {
@@ -3970,25 +3981,43 @@ import { z as z4 } from "zod";
 // src/server/services/instagramOAuthService.ts
 import mongoose4 from "mongoose";
 import { z as z3 } from "zod";
-var META_GRAPH_VERSION = "v21.0";
-var META_AUTH_ENDPOINT = `https://www.facebook.com/${META_GRAPH_VERSION}/dialog/oauth`;
-var META_TOKEN_ENDPOINT = `https://graph.facebook.com/${META_GRAPH_VERSION}/oauth/access_token`;
-var META_PERMISSIONS_ENDPOINT = `https://graph.facebook.com/${META_GRAPH_VERSION}/me/permissions`;
+var META_DIALOG_HOST = "https://www.facebook.com";
+var META_GRAPH_HOST = "https://graph.facebook.com";
+var META_UNIFIED_SUAT_TOKEN_TYPE = "meta_unified_suat";
+var META_UNIFIED_USER_TOKEN_TYPE = "meta_unified_user";
+function isValidUnifiedInstagramTokenType(tokenType) {
+  return tokenType === META_UNIFIED_SUAT_TOKEN_TYPE || tokenType === META_UNIFIED_USER_TOKEN_TYPE;
+}
+function evaluateInstagramConnectionRecord(record, nowMs = Date.now()) {
+  if (record.status !== "active") {
+    return { valid: false, reason: "inactive" };
+  }
+  if (!isValidUnifiedInstagramTokenType(record.tokenType)) {
+    return { valid: false, reason: "reauth_required" };
+  }
+  const expiresMs = record.tokenExpiresAt instanceof Date ? record.tokenExpiresAt.getTime() : typeof record.tokenExpiresAt === "string" ? Date.parse(record.tokenExpiresAt) : null;
+  if (record.tokenType === META_UNIFIED_USER_TOKEN_TYPE && (expiresMs === null || !Number.isFinite(expiresMs))) {
+    return { valid: false, reason: "reauth_required" };
+  }
+  if (expiresMs !== null && (!Number.isFinite(expiresMs) || expiresMs <= nowMs + 6e4)) {
+    return { valid: false, reason: "token_expired" };
+  }
+  return { valid: true, reason: "ok" };
+}
 var OUTBOUND_TIMEOUT_MS2 = 1e4;
-var REVOKE_TIMEOUT_MS2 = 8e3;
-var metaTokenResponseSchema = z3.object({
-  access_token: z3.string().min(10).max(4096),
-  token_type: z3.string().max(64).optional(),
-  expires_in: z3.number().finite().positive().max(86400 * 365).optional()
-});
-var metaPermissionsResponseSchema = z3.object({
-  data: z3.array(
-    z3.object({
-      permission: z3.string(),
-      status: z3.string()
-    })
-  ).optional()
-});
+function resolveInstagramApiVersion(override) {
+  const candidate = (override ?? getServerEnv().instagramApiVersion ?? DEFAULT_INSTAGRAM_API_VERSION).trim();
+  return INSTAGRAM_API_VERSION_RE.test(candidate) ? candidate : DEFAULT_INSTAGRAM_API_VERSION;
+}
+function getMetaUnifiedAuthEndpoint(apiVersion) {
+  return `${META_DIALOG_HOST}/${resolveInstagramApiVersion(apiVersion)}/dialog/oauth`;
+}
+function getMetaTokenExchangeEndpoint(apiVersion) {
+  return `${META_GRAPH_HOST}/${resolveInstagramApiVersion(apiVersion)}/oauth/access_token`;
+}
+function getMetaDebugTokenEndpoint(apiVersion) {
+  return `${META_GRAPH_HOST}/${resolveInstagramApiVersion(apiVersion)}/debug_token`;
+}
 var InstagramOAuthError = class extends Error {
   constructor(code, safeMessage) {
     super(safeMessage);
@@ -4002,6 +4031,9 @@ function stateAad2(stateHash) {
 function instagramTokenAad(sessionOwnerId) {
   return `${sessionOwnerId}:instagram`;
 }
+function normalizeInstagramAuthCode(rawCode) {
+  return rawCode.trim().replace(/#_$/, "").trim();
+}
 function resolveInstagramRedirectUri() {
   const env2 = getServerEnv();
   const candidate = env2.metaRedirectUri || `${env2.appUrl}${OAUTH_CALLBACK_PATHS.instagram}`;
@@ -4009,25 +4041,25 @@ function resolveInstagramRedirectUri() {
   if (!check.valid || !check.uri) {
     throw new InstagramOAuthError(
       "invalid_redirect_uri",
-      "Meta OAuth redirect URI is not properly configured on this server."
+      "Meta Unified Login redirect URI is not properly configured on this server."
     );
   }
   return check.uri;
 }
-function buildMetaInstagramAuthUrl(params) {
-  const url = new URL(META_AUTH_ENDPOINT);
+function buildMetaUnifiedLoginAuthUrl(params) {
+  if (!META_LOGIN_CONFIG_ID_RE.test(params.configId)) {
+    throw new InstagramOAuthError(
+      "not_configured",
+      "META_LOGIN_CONFIG_ID must be a numeric configuration ID from Meta App Dashboard."
+    );
+  }
+  const url = new URL(getMetaUnifiedAuthEndpoint(params.apiVersion));
   url.searchParams.set("client_id", params.appId);
+  url.searchParams.set("config_id", params.configId);
   url.searchParams.set("redirect_uri", params.redirectUri);
   url.searchParams.set("response_type", "code");
-  const trimmedConfigId = params.configId?.trim();
-  if (trimmedConfigId) {
-    url.searchParams.set("config_id", trimmedConfigId);
-  } else {
-    url.searchParams.set("scope", ALLOWED_READONLY_SCOPES.instagram.join(","));
-  }
+  url.searchParams.set("display", "popup");
   url.searchParams.set("state", params.state);
-  url.searchParams.set("code_challenge", params.codeChallenge);
-  url.searchParams.set("code_challenge_method", "S256");
   return url.toString();
 }
 var mongoInstagramOAuthStateStore = {
@@ -4049,7 +4081,7 @@ var mongoInstagramOAuthStateStore = {
     return {
       stateHash: consumed.stateHash,
       sessionOwnerId: consumed.sessionOwnerId,
-      existingSessionTokenHash: consumed.existingSessionTokenHash || null,
+      existingSessionTokenHash: consumed.existingSessionTokenHash ?? null,
       browserNonceHash: consumed.browserNonceHash,
       codeVerifierEncrypted: consumed.codeVerifierEncrypted,
       redirectUri: consumed.redirectUri
@@ -4057,13 +4089,27 @@ var mongoInstagramOAuthStateStore = {
   }
 };
 async function createInstagramAuthorizationRequest(params, store = mongoInstagramOAuthStateStore) {
+  const redirectCheck = validateOAuthRedirectUri("instagram", params.redirectUri);
+  if (!redirectCheck.valid || !redirectCheck.uri) {
+    throw new InstagramOAuthError(
+      "invalid_redirect_uri",
+      "Meta Unified Login redirect URI failed origin validation."
+    );
+  }
   const state = generateOpaqueOAuthValue();
   const browserNonce = generateOpaqueOAuthValue();
+  const bindingSecret = generateOpaqueOAuthValue();
   const stateHash = sha256Hex(state);
   const browserNonceHash = sha256Hex(browserNonce);
-  const pkce = generatePkcePair();
   const expiresAt = new Date(Date.now() + OAUTH_STATE_TTL_MS);
-  const codeVerifierEncrypted = encryptSecret(pkce.codeVerifier, stateAad2(stateHash));
+  const authorizationUrl = buildMetaUnifiedLoginAuthUrl({
+    appId: params.appId,
+    configId: params.configId,
+    redirectUri: redirectCheck.uri,
+    state,
+    apiVersion: params.apiVersion
+  });
+  const codeVerifierEncrypted = encryptSecret(bindingSecret, stateAad2(stateHash));
   await store.create({
     stateHash,
     platform: "instagram",
@@ -4071,20 +4117,13 @@ async function createInstagramAuthorizationRequest(params, store = mongoInstagra
     existingSessionTokenHash: params.existingSessionTokenHash,
     browserNonceHash,
     codeVerifierEncrypted,
-    redirectUri: params.redirectUri,
+    redirectUri: redirectCheck.uri,
     expiresAt
-  });
-  const authorizationUrl = buildMetaInstagramAuthUrl({
-    appId: params.appId,
-    redirectUri: params.redirectUri,
-    state,
-    codeChallenge: pkce.codeChallenge,
-    configId: params.configId
   });
   return {
     authorizationUrl,
+    redirectUri: redirectCheck.uri,
     browserNonce,
-    redirectUri: params.redirectUri,
     expiresAt
   };
 }
@@ -4114,15 +4153,18 @@ async function consumeInstagramOAuthState(params, store = mongoInstagramOAuthSta
     if (!params.currentSessionTokenHash || !timingSafeEqualHex(consumed.existingSessionTokenHash, params.currentSessionTokenHash)) {
       throw new InstagramOAuthError(
         "session_mismatch",
-        "OAuth session binding mismatch. Please restart from your active session."
+        "Your active session changed during authorization. Please restart from the dashboard."
       );
     }
   }
-  const codeVerifier = decryptSecret(consumed.codeVerifierEncrypted, stateAad2(consumed.stateHash));
+  try {
+    decryptSecret(consumed.codeVerifierEncrypted, stateAad2(stateHash));
+  } catch {
+    throw new InstagramOAuthError("invalid_state", "Stored OAuth state integrity check failed.");
+  }
   return {
     sessionOwnerId: consumed.sessionOwnerId,
-    existingSessionTokenHash: consumed.existingSessionTokenHash || null,
-    codeVerifier,
+    existingSessionTokenHash: consumed.existingSessionTokenHash ?? null,
     redirectUri: consumed.redirectUri
   };
 }
@@ -4135,11 +4177,254 @@ async function fetchWithTimeout2(fetchFn, url, init, timeoutMs) {
     clearTimeout(timer);
   }
 }
-async function fetchGrantedMetaPermissions(accessToken, fetchFn) {
+var tokenExchangeSchema = z3.object({
+  access_token: z3.string().min(10).max(4096),
+  token_type: z3.string().max(64).optional(),
+  expires_in: z3.number().finite().positive().max(86400 * 365).optional()
+});
+var debugTokenResponseSchema = z3.object({
+  data: z3.object({
+    is_valid: z3.boolean().optional(),
+    type: z3.string().optional(),
+    expires_at: z3.number().finite().nonnegative().optional(),
+    scopes: z3.array(z3.string()).optional(),
+    granular_scopes: z3.array(
+      z3.object({
+        scope: z3.string(),
+        target_ids: z3.array(z3.string()).optional()
+      })
+    ).optional()
+  }).optional()
+});
+var permissionsResponseSchema = z3.object({
+  data: z3.array(
+    z3.object({
+      permission: z3.string(),
+      status: z3.string()
+    })
+  ).optional()
+});
+async function inspectMetaTokenDiagnostics(params, fetchFn = fetch) {
+  if (!params.appId || !params.appSecret) {
+    return {
+      inspected: false,
+      isValid: null,
+      tokenTypeCategory: "unknown",
+      expiresAt: null,
+      expiresAtReported: false,
+      scopesReported: false,
+      grantedScopes: [],
+      assignedInstagramTargetCount: null,
+      errorCode: "missing_app_credentials"
+    };
+  }
   try {
+    const url = new URL(getMetaDebugTokenEndpoint(params.apiVersion));
+    url.searchParams.set("input_token", params.accessToken);
+    url.searchParams.set("access_token", `${params.appId}|${params.appSecret}`);
     const resp = await fetchWithTimeout2(
       fetchFn,
-      META_PERMISSIONS_ENDPOINT,
+      url.toString(),
+      { method: "GET", headers: { Accept: "application/json" } },
+      OUTBOUND_TIMEOUT_MS2
+    );
+    const body = await resp.json().catch(() => null);
+    if (!resp.ok) {
+      return {
+        inspected: true,
+        isValid: null,
+        tokenTypeCategory: "unknown",
+        expiresAt: null,
+        expiresAtReported: false,
+        scopesReported: false,
+        grantedScopes: [],
+        assignedInstagramTargetCount: null,
+        errorCode: `http_${resp.status}`
+      };
+    }
+    const parsed = debugTokenResponseSchema.safeParse(body);
+    if (!parsed.success || !parsed.data.data) {
+      return {
+        inspected: true,
+        isValid: null,
+        tokenTypeCategory: "unknown",
+        expiresAt: null,
+        expiresAtReported: false,
+        scopesReported: false,
+        grantedScopes: [],
+        assignedInstagramTargetCount: null,
+        errorCode: "invalid_debug_response"
+      };
+    }
+    const info = parsed.data.data;
+    const rawType = (info.type || "").toUpperCase();
+    const tokenTypeCategory = rawType === "SYSTEM_USER" ? "system_user" : rawType === "USER" ? "user" : "unknown";
+    const expiresAtReported = typeof info.expires_at === "number";
+    const expiresAt = expiresAtReported && info.expires_at > 0 ? new Date(info.expires_at * 1e3) : null;
+    const scopesReported = Array.isArray(info.scopes);
+    const grantedScopes = filterAllowedReadOnlyScopes("instagram", info.scopes || []);
+    const igGranular = (info.granular_scopes || []).filter(
+      (g) => g.scope === "instagram_basic" || g.scope === "instagram_manage_insights"
+    );
+    const targetIdSet = /* @__PURE__ */ new Set();
+    for (const entry of igGranular) {
+      for (const id of entry.target_ids || []) {
+        if (id) targetIdSet.add(id);
+      }
+    }
+    return {
+      inspected: true,
+      isValid: typeof info.is_valid === "boolean" ? info.is_valid : null,
+      tokenTypeCategory,
+      expiresAt,
+      expiresAtReported,
+      scopesReported,
+      grantedScopes,
+      assignedInstagramTargetCount: Array.isArray(info.granular_scopes) ? targetIdSet.size : null,
+      errorCode: null
+    };
+  } catch {
+    return {
+      inspected: true,
+      isValid: null,
+      tokenTypeCategory: "unknown",
+      expiresAt: null,
+      expiresAtReported: false,
+      scopesReported: false,
+      grantedScopes: [],
+      assignedInstagramTargetCount: null,
+      errorCode: "network_error"
+    };
+  }
+}
+async function exchangeMetaUnifiedAuthCode(params, fetchFn = fetch) {
+  const cleanCode = normalizeInstagramAuthCode(params.code);
+  if (!cleanCode) {
+    throw new InstagramOAuthError(
+      "token_exchange_failed",
+      "Missing or invalid Meta authorization code."
+    );
+  }
+  const version = resolveInstagramApiVersion(params.apiVersion);
+  const exchangeUrl = new URL(getMetaTokenExchangeEndpoint(version));
+  exchangeUrl.searchParams.set("client_id", params.appId);
+  exchangeUrl.searchParams.set("client_secret", params.appSecret);
+  exchangeUrl.searchParams.set("redirect_uri", params.redirectUri);
+  exchangeUrl.searchParams.set("code", cleanCode);
+  let resp;
+  try {
+    resp = await fetchWithTimeout2(
+      fetchFn,
+      exchangeUrl.toString(),
+      { method: "GET", headers: { Accept: "application/json" } },
+      OUTBOUND_TIMEOUT_MS2
+    );
+  } catch {
+    throw new InstagramOAuthError(
+      "token_exchange_failed",
+      "Unable to reach Meta authorization server. Please try again."
+    );
+  }
+  const rawBody = await resp.json().catch(() => null);
+  const parsed = tokenExchangeSchema.safeParse(rawBody);
+  if (!resp.ok || !parsed.success) {
+    const errCode = rawBody && typeof rawBody === "object" && "error" in rawBody ? String(rawBody.error?.code ?? "unknown") : `http_${resp.status}`;
+    logSecurityEvent("warn", "oauth_callback_failed", {
+      platform: "instagram",
+      stage: "token_exchange",
+      httpStatus: resp.status,
+      providerErrorCode: errCode
+    });
+    throw new InstagramOAuthError(
+      "token_exchange_failed",
+      "Meta rejected the authorization code exchange. Verify META_APP_ID, META_APP_SECRET, META_LOGIN_CONFIG_ID, and the registered redirect URI."
+    );
+  }
+  const accessToken = parsed.data.access_token;
+  const responseExpiresIn = parsed.data.expires_in;
+  const diagnostics = await inspectMetaTokenDiagnostics(
+    {
+      accessToken,
+      appId: params.appId,
+      appSecret: params.appSecret,
+      apiVersion: version
+    },
+    fetchFn
+  );
+  if (!diagnostics.inspected || diagnostics.errorCode !== null) {
+    logSecurityEvent("warn", "oauth_callback_failed", {
+      platform: "instagram",
+      stage: "token_inspection",
+      reason: diagnostics.errorCode || "debug_token_unavailable"
+    });
+    throw new InstagramOAuthError(
+      "token_exchange_failed",
+      "Unable to verify Meta token validity and expiration metadata. Please try again."
+    );
+  }
+  if (diagnostics.isValid === false) {
+    logSecurityEvent("warn", "oauth_callback_failed", {
+      platform: "instagram",
+      stage: "token_inspection",
+      reason: "token_invalid"
+    });
+    throw new InstagramOAuthError(
+      "token_revoked",
+      "Meta reported that the issued authorization token is invalid or revoked."
+    );
+  }
+  if (diagnostics.isValid !== true) {
+    throw new InstagramOAuthError(
+      "token_exchange_failed",
+      "Meta did not confirm token validity. Please try again."
+    );
+  }
+  const nowMs = Date.now();
+  const responseExpiryDate = typeof responseExpiresIn === "number" && responseExpiresIn > 0 ? new Date(nowMs + responseExpiresIn * 1e3) : null;
+  let tokenType;
+  let expiresAt;
+  if (diagnostics.tokenTypeCategory === "system_user") {
+    tokenType = META_UNIFIED_SUAT_TOKEN_TYPE;
+    if (diagnostics.expiresAt) {
+      expiresAt = diagnostics.expiresAt;
+    } else if (responseExpiryDate) {
+      expiresAt = responseExpiryDate;
+    } else if (diagnostics.expiresAtReported) {
+      expiresAt = null;
+    } else {
+      throw new InstagramOAuthError(
+        "token_exchange_failed",
+        "Meta did not confirm expiration metadata for the issued System User token."
+      );
+    }
+  } else if (diagnostics.tokenTypeCategory === "user") {
+    tokenType = META_UNIFIED_USER_TOKEN_TYPE;
+    expiresAt = diagnostics.expiresAt ?? responseExpiryDate;
+    if (!expiresAt) {
+      throw new InstagramOAuthError(
+        "token_exchange_failed",
+        "Meta did not provide an expiration timestamp for the issued user token."
+      );
+    }
+  } else {
+    throw new InstagramOAuthError(
+      "token_exchange_failed",
+      "Meta returned an unrecognized token type for Unified Login."
+    );
+  }
+  if (expiresAt && expiresAt.getTime() <= nowMs + 6e4) {
+    throw new InstagramOAuthError(
+      "token_revoked",
+      "The authorization token issued by Meta is already expired or expiring immediately."
+    );
+  }
+  let rawGranted = [];
+  let permissionsReported = false;
+  try {
+    const permUrl = new URL(`${META_GRAPH_HOST}/${version}/me/permissions`);
+    const permResp = await fetchWithTimeout2(
+      fetchFn,
+      permUrl.toString(),
       {
         method: "GET",
         headers: {
@@ -4149,181 +4434,47 @@ async function fetchGrantedMetaPermissions(accessToken, fetchFn) {
       },
       OUTBOUND_TIMEOUT_MS2
     );
-    if (!resp.ok) return [];
-    const json = await resp.json().catch(() => null);
-    const parsed = metaPermissionsResponseSchema.safeParse(json);
-    if (!parsed.success) return [];
-    const granted = (parsed.data.data || []).filter((entry) => entry.status === "granted").map((entry) => entry.permission);
-    return filterAllowedReadOnlyScopes("instagram", granted);
-  } catch {
-    return [];
-  }
-}
-async function exchangeMetaAuthCode(params, fetchFn = fetch) {
-  const body = new URLSearchParams({
-    client_id: params.appId,
-    client_secret: params.appSecret,
-    redirect_uri: params.redirectUri,
-    code: params.code,
-    code_verifier: params.codeVerifier
-  });
-  let shortResp;
-  try {
-    shortResp = await fetchWithTimeout2(
-      fetchFn,
-      META_TOKEN_ENDPOINT,
-      {
-        method: "POST",
-        headers: {
-          Accept: "application/json",
-          "Content-Type": "application/x-www-form-urlencoded"
-        },
-        body: body.toString()
-      },
-      OUTBOUND_TIMEOUT_MS2
-    );
-  } catch {
-    throw new InstagramOAuthError(
-      "token_exchange_failed",
-      "Unable to reach Meta authorization server. Please try again."
-    );
-  }
-  const shortData = await shortResp.json().catch(() => null);
-  if (!shortResp.ok || !shortData) {
-    const rawErr = shortData?.error && typeof shortData.error === "object" ? shortData.error.code : void 0;
-    logSecurityEvent("warn", "oauth_callback_failed", {
-      platform: "instagram",
-      stage: "token_exchange",
-      httpStatus: shortResp.status,
-      providerError: typeof rawErr === "number" || typeof rawErr === "string" ? String(rawErr).slice(0, 32) : "provider_error"
-    });
-    throw new InstagramOAuthError(
-      "token_exchange_failed",
-      "Meta authorization code exchange failed. Please restart the connection."
-    );
-  }
-  const shortParsed = metaTokenResponseSchema.safeParse(shortData);
-  if (!shortParsed.success) {
-    throw new InstagramOAuthError(
-      "token_exchange_failed",
-      "Meta returned an unexpected token response."
-    );
-  }
-  let finalToken = shortParsed.data.access_token;
-  let expiresAt;
-  let tokenType = shortParsed.data.token_type || "Bearer";
-  const isSystemUserToken = Boolean(params.isBusinessConfigFlow) || shortParsed.data.expires_in === void 0;
-  if (isSystemUserToken) {
-    expiresAt = null;
-    tokenType = "suat";
-  } else {
-    let expiresIn = shortParsed.data.expires_in ?? 3600;
-    try {
-      const longUrl = new URL(META_TOKEN_ENDPOINT);
-      longUrl.searchParams.set("grant_type", "fb_exchange_token");
-      longUrl.searchParams.set("client_id", params.appId);
-      longUrl.searchParams.set("client_secret", params.appSecret);
-      longUrl.searchParams.set("fb_exchange_token", shortParsed.data.access_token);
-      const longResp = await fetchWithTimeout2(
-        fetchFn,
-        longUrl.toString(),
-        { method: "GET", headers: { Accept: "application/json" } },
-        OUTBOUND_TIMEOUT_MS2
-      );
-      if (longResp.ok) {
-        const longJson = await longResp.json().catch(() => null);
-        const longParsed = metaTokenResponseSchema.safeParse(longJson);
-        if (longParsed.success) {
-          finalToken = longParsed.data.access_token;
-          expiresIn = longParsed.data.expires_in ?? 60 * 86400;
-          tokenType = longParsed.data.token_type || tokenType;
-        }
+    if (permResp.ok) {
+      const permJson = await permResp.json().catch(() => null);
+      const permParsed = permissionsResponseSchema.safeParse(permJson);
+      if (permParsed.success && Array.isArray(permParsed.data.data)) {
+        permissionsReported = true;
+        rawGranted = permParsed.data.data.filter((p) => p.status.toLowerCase() === "granted").map((p) => p.permission);
       }
-    } catch {
     }
-    expiresAt = new Date(Date.now() + expiresIn * 1e3);
+  } catch {
   }
-  const grantedScopes = await fetchGrantedMetaPermissions(finalToken, fetchFn);
+  if (!permissionsReported && diagnostics.scopesReported) {
+    permissionsReported = true;
+    rawGranted = diagnostics.grantedScopes;
+  }
+  if (!permissionsReported) {
+    throw new InstagramOAuthError(
+      "missing_required_scope",
+      "Unable to verify required Instagram read-only permissions (instagram_basic) with Meta. Please try again."
+    );
+  }
+  const grantedScopes = filterAllowedReadOnlyScopes("instagram", rawGranted);
   if (!grantedScopes.includes("instagram_basic")) {
     throw new InstagramOAuthError(
       "missing_required_scope",
-      "Required read-only Instagram permission (instagram_basic) was not granted."
+      "Required read-only permission (instagram_basic) was not granted. Please authorize instagram_basic and try again."
     );
   }
   const insightsPermissionGranted = grantedScopes.includes("instagram_manage_insights");
   return {
-    accessToken: finalToken,
+    accessToken,
+    tokenType,
+    isSystemUserToken: tokenType === META_UNIFIED_SUAT_TOKEN_TYPE,
     expiresAt,
     grantedScopes,
+    permissionsReported,
     insightsPermissionGranted,
-    tokenType,
-    isSystemUserToken
+    diagnostics
   };
 }
-async function refreshMetaLongLivedToken(params, fetchFn = fetch) {
-  const url = new URL(META_TOKEN_ENDPOINT);
-  url.searchParams.set("grant_type", "fb_exchange_token");
-  url.searchParams.set("client_id", params.appId);
-  url.searchParams.set("client_secret", params.appSecret);
-  url.searchParams.set("fb_exchange_token", params.accessToken);
-  let resp;
-  try {
-    resp = await fetchWithTimeout2(
-      fetchFn,
-      url.toString(),
-      { method: "GET", headers: { Accept: "application/json" } },
-      OUTBOUND_TIMEOUT_MS2
-    );
-  } catch {
-    throw new InstagramOAuthError(
-      "token_refresh_failed",
-      "Unable to refresh Instagram authorization right now."
-    );
-  }
-  const json = await resp.json().catch(() => null);
-  if (!resp.ok) {
-    const isRevoked = resp.status === 400 || resp.status === 401;
-    throw new InstagramOAuthError(
-      isRevoked ? "token_revoked" : "token_refresh_failed",
-      isRevoked ? "Your Meta authorization has expired or been revoked. Please reconnect Instagram." : "Unable to refresh Instagram authorization right now."
-    );
-  }
-  const parsed = metaTokenResponseSchema.safeParse(json);
-  if (!parsed.success) {
-    throw new InstagramOAuthError(
-      "token_refresh_failed",
-      "Invalid token refresh response from Meta."
-    );
-  }
-  const grantedScopes = filterAllowedReadOnlyScopes("instagram", params.existingScopes);
-  return {
-    accessToken: parsed.data.access_token,
-    expiresAt: new Date(Date.now() + (parsed.data.expires_in ?? 60 * 86400) * 1e3),
-    grantedScopes,
-    insightsPermissionGranted: grantedScopes.includes("instagram_manage_insights"),
-    tokenType: parsed.data.token_type || "Bearer",
-    isSystemUserToken: false
-  };
-}
-async function revokeMetaPermissions(accessToken, fetchFn = fetch) {
-  if (!accessToken) return false;
-  try {
-    const resp = await fetchWithTimeout2(
-      fetchFn,
-      META_PERMISSIONS_ENDPOINT,
-      {
-        method: "DELETE",
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-          Accept: "application/json"
-        }
-      },
-      REVOKE_TIMEOUT_MS2
-    );
-    return resp.ok;
-  } catch {
-    return false;
-  }
+async function revokeInstagramPermissions() {
+  return { supported: false, revoked: false };
 }
 var mongoInstagramTokenStore = {
   async getOwnedAccountWithToken({ accountId, sessionOwnerId }) {
@@ -4333,7 +4484,7 @@ var mongoInstagramTokenStore = {
       platform: "instagram",
       status: "active"
     }).select(
-      "+accessTokenEncrypted sessionOwnerId externalAccountId scopes status tokenType tokenExpiresAt analyticsPermissionGranted"
+      "+accessTokenEncrypted sessionOwnerId externalAccountId scopes status tokenType tokenExpiresAt lastRefreshedAt analyticsPermissionGranted"
     ).lean();
     if (!doc) return null;
     return {
@@ -4344,21 +4495,10 @@ var mongoInstagramTokenStore = {
       status: doc.status,
       tokenType: doc.tokenType || null,
       tokenExpiresAt: doc.tokenExpiresAt || null,
+      lastRefreshedAt: doc.lastRefreshedAt || null,
       analyticsPermissionGranted: Boolean(doc.analyticsPermissionGranted),
       accessTokenEncrypted: doc.accessTokenEncrypted || null
     };
-  },
-  async saveRefreshedToken(params) {
-    await ConnectedAccountModel.updateOne(
-      { _id: params.accountId, sessionOwnerId: params.sessionOwnerId, platform: "instagram" },
-      {
-        $set: {
-          accessTokenEncrypted: params.accessTokenEncrypted,
-          tokenExpiresAt: params.tokenExpiresAt,
-          lastRefreshedAt: params.refreshedAt
-        }
-      }
-    );
   },
   async markAccountExpiredAndClearToken({ accountId, sessionOwnerId }) {
     await ConnectedAccountModel.updateOne(
@@ -4372,10 +4512,7 @@ var mongoInstagramTokenStore = {
 };
 async function getValidInstagramAccessToken(params, deps = {}) {
   const store = deps.store ?? mongoInstagramTokenStore;
-  const fetchFn = deps.fetchFn ?? fetch;
-  const env2 = getServerEnv();
-  const appId = params.appId ?? env2.metaAppId;
-  const appSecret = params.appSecret ?? env2.metaAppSecret;
+  const nowMs = (deps.nowFn ?? Date.now)();
   const account = await store.getOwnedAccountWithToken({
     accountId: params.accountId,
     sessionOwnerId: params.sessionOwnerId
@@ -4383,66 +4520,47 @@ async function getValidInstagramAccessToken(params, deps = {}) {
   if (!account || account.status !== "active" || account.sessionOwnerId !== params.sessionOwnerId || !account.accessTokenEncrypted) {
     throw new InstagramOAuthError("account_not_found", "Connected Instagram account not found.");
   }
+  if (!isValidUnifiedInstagramTokenType(account.tokenType)) {
+    throw new InstagramOAuthError(
+      "reauth_required",
+      "This Instagram connection used an older token format and cannot be reused with Unified Login. Please reconnect."
+    );
+  }
+  if (account.tokenType === META_UNIFIED_USER_TOKEN_TYPE && !account.tokenExpiresAt) {
+    throw new InstagramOAuthError(
+      "reauth_required",
+      "This Instagram user token is missing expiration metadata and requires reconnection."
+    );
+  }
+  if (account.tokenExpiresAt && account.tokenExpiresAt.getTime() <= nowMs + 6e4) {
+    await store.markAccountExpiredAndClearToken({
+      accountId: account.id,
+      sessionOwnerId: account.sessionOwnerId
+    });
+    throw new InstagramOAuthError(
+      "token_revoked",
+      "Your Instagram authorization has expired. Please reconnect via Meta Unified Login."
+    );
+  }
   const aad = instagramTokenAad(account.sessionOwnerId);
   const currentToken = decryptSecret(account.accessTokenEncrypted, aad);
-  if (account.tokenType === "suat" || !account.tokenExpiresAt || !isTokenExpired(account.tokenExpiresAt, 24 * 60 * 6e4)) {
-    return {
-      accessToken: currentToken,
-      externalAccountId: account.externalAccountId,
-      scopes: account.scopes,
-      insightsPermissionGranted: account.analyticsPermissionGranted
-    };
-  }
-  if (!appId || !appSecret) {
-    throw new InstagramOAuthError(
-      "not_configured",
-      "Meta OAuth credentials are not configured on this server."
-    );
-  }
-  try {
-    const refreshed = await refreshMetaLongLivedToken(
-      {
-        accessToken: currentToken,
-        appId,
-        appSecret,
-        existingScopes: account.scopes
-      },
-      fetchFn
-    );
-    await store.saveRefreshedToken({
-      accountId: account.id,
-      sessionOwnerId: account.sessionOwnerId,
-      accessTokenEncrypted: encryptSecret(refreshed.accessToken, aad),
-      tokenExpiresAt: refreshed.expiresAt ?? new Date(Date.now() + 60 * 86400 * 1e3),
-      refreshedAt: /* @__PURE__ */ new Date()
-    });
-    logSecurityEvent("info", "oauth_token_refreshed", { platform: "instagram" });
-    return {
-      accessToken: refreshed.accessToken,
-      externalAccountId: account.externalAccountId,
-      scopes: refreshed.grantedScopes,
-      insightsPermissionGranted: refreshed.insightsPermissionGranted
-    };
-  } catch (err) {
-    if (err instanceof InstagramOAuthError && err.code === "token_revoked") {
-      await store.markAccountExpiredAndClearToken({
-        accountId: account.id,
-        sessionOwnerId: account.sessionOwnerId
-      });
-    }
-    logSecurityEvent("warn", "oauth_token_refresh_failed", {
-      platform: "instagram",
-      reason: err instanceof InstagramOAuthError ? err.code : "refresh_error"
-    });
-    throw err;
-  }
+  return {
+    accessToken: currentToken,
+    externalAccountId: account.externalAccountId,
+    scopes: account.scopes,
+    tokenType: account.tokenType,
+    insightsPermissionGranted: account.analyticsPermissionGranted,
+    tokenExpiresAt: account.tokenExpiresAt || null
+  };
 }
 
 // src/server/services/instagramAnalyticsService.ts
-var GRAPH_BASE = `https://graph.facebook.com/${META_GRAPH_VERSION}`;
 var API_TIMEOUT_MS2 = 1e4;
 var DATE_RE2 = /^\d{4}-\d{2}-\d{2}$/;
 var MAX_DAILY_RANGE_DAYS = 30;
+function getInstagramGraphBase(apiVersion) {
+  return `${META_GRAPH_HOST}/${resolveInstagramApiVersion(apiVersion)}`;
+}
 var InstagramApiError = class extends Error {
   constructor(code, safeMessage, httpStatus = 502) {
     super(safeMessage);
@@ -4460,41 +4578,41 @@ function safeHttpsUrl(raw) {
     return null;
   }
 }
-var metaErrorSchema = z4.object({
+var igErrorSchema = z4.object({
   error: z4.object({
     code: z4.number().optional(),
     error_subcode: z4.number().optional(),
     type: z4.string().optional()
   }).optional()
 });
-function classifyMetaApiError(status, body) {
-  const parsed = metaErrorSchema.safeParse(body);
+function classifyInstagramApiError(status, body) {
+  const parsed = igErrorSchema.safeParse(body);
   const code = parsed.success ? parsed.data.error?.code : void 0;
   if (status === 401 || code === 190) {
     return new InstagramApiError(
       "token_expired",
-      "Your Instagram authorization has expired. Please reconnect your account.",
+      "Your Instagram authorization has expired or been revoked. Please reconnect via Meta Unified Login.",
       401
     );
   }
   if (status === 429 || code === 4 || code === 17 || code === 32 || code === 613) {
     return new InstagramApiError(
       "quota_exceeded",
-      "Meta API rate limit reached. Please try again later.",
+      "Meta Graph API rate limit reached. Please try again later.",
       429
     );
   }
   if (status === 403 || code === 10 || code === 200) {
     return new InstagramApiError(
       "missing_permission",
-      "Instagram insights permission is missing or awaiting Meta App Review approval.",
+      "Instagram insights permission (instagram_manage_insights) is missing or awaiting Meta App Review approval.",
       403
     );
   }
   if (status === 404) {
     return new InstagramApiError(
       "account_not_found",
-      "No eligible Instagram Professional account was found.",
+      "No assigned Instagram Professional account was found.",
       404
     );
   }
@@ -4504,7 +4622,7 @@ function classifyMetaApiError(status, body) {
     502
   );
 }
-async function fetchMetaJson(fetchFn, url, accessToken) {
+async function fetchInstagramJson(fetchFn, url, accessToken) {
   const { result } = await withHttpRetry(
     async () => {
       const controller = new AbortController();
@@ -4533,46 +4651,28 @@ async function fetchMetaJson(fetchFn, url, accessToken) {
   );
   return { ok: result.ok, status: result.status, data: result.data };
 }
-var accountsResponseSchema = z4.object({
-  data: z4.array(
-    z4.object({
-      id: z4.string(),
-      name: z4.string().optional(),
-      instagram_business_account: z4.object({
-        id: z4.string(),
-        username: z4.string().optional(),
-        name: z4.string().optional(),
-        profile_picture_url: z4.string().optional(),
-        followers_count: z4.number().finite().nonnegative().optional(),
-        follows_count: z4.number().finite().nonnegative().optional(),
-        media_count: z4.number().finite().nonnegative().optional()
-      }).optional()
-    })
-  ).optional()
+var assignedAccountEntrySchema = z4.object({
+  id: z4.string(),
+  username: z4.string().optional(),
+  name: z4.string().optional(),
+  profile_picture_url: z4.string().optional(),
+  followers_count: z4.number().finite().nonnegative().optional(),
+  follows_count: z4.number().finite().nonnegative().optional(),
+  media_count: z4.number().finite().nonnegative().optional()
 });
-var assignedIgAccountsResponseSchema = z4.object({
-  data: z4.array(
-    z4.object({
-      id: z4.string(),
-      username: z4.string().optional(),
-      name: z4.string().optional(),
-      profile_picture_url: z4.string().optional(),
-      followers_count: z4.number().finite().nonnegative().optional(),
-      follows_count: z4.number().finite().nonnegative().optional(),
-      media_count: z4.number().finite().nonnegative().optional(),
-      instagram_business_account: z4.unknown().optional()
-    })
-  ).optional()
+var assignedAccountsResponseSchema = z4.object({
+  data: z4.array(assignedAccountEntrySchema).optional()
 });
-async function fetchAssignedInstagramAccounts(accessToken, fetchFn = fetch) {
-  const url = new URL(`${GRAPH_BASE}/me/assigned_instagram_accounts`);
+async function fetchAssignedInstagramAccounts(accessToken, fetchFn = fetch, apiVersion) {
+  const graphBase = getInstagramGraphBase(apiVersion);
+  const url = new URL(`${graphBase}/me/assigned_instagram_accounts`);
   url.searchParams.set(
     "fields",
     "id,username,name,profile_picture_url,followers_count,follows_count,media_count"
   );
   let result;
   try {
-    result = await fetchMetaJson(fetchFn, url.toString(), accessToken);
+    result = await fetchInstagramJson(fetchFn, url.toString(), accessToken);
   } catch {
     throw new InstagramApiError(
       "api_unavailable",
@@ -4581,90 +4681,73 @@ async function fetchAssignedInstagramAccounts(accessToken, fetchFn = fetch) {
     );
   }
   if (!result.ok) {
-    const err = classifyMetaApiError(result.status, result.data);
-    if (err.code === "token_expired" || err.code === "quota_exceeded") {
-      logSecurityEvent("warn", "instagram_api_error", {
-        platform: "instagram",
-        endpoint: "assigned_instagram_accounts",
-        category: err.code,
-        httpStatus: result.status
-      });
-      throw err;
-    }
-    return [];
-  }
-  const parsed = assignedIgAccountsResponseSchema.safeParse(result.data);
-  if (!parsed.success) return [];
-  return (parsed.data.data || []).filter((ig) => /^\d{5,32}$/.test(ig.id) && ig.instagram_business_account === void 0).map((ig) => ({
-    igUserId: ig.id,
-    username: ig.username || ig.id,
-    name: ig.name || ig.username || "Instagram Professional Account",
-    pageId: null,
-    pageName: null,
-    profilePictureUrl: safeHttpsUrl(ig.profile_picture_url),
-    followersCount: typeof ig.followers_count === "number" ? Math.trunc(ig.followers_count) : null,
-    followsCount: typeof ig.follows_count === "number" ? Math.trunc(ig.follows_count) : null,
-    mediaCount: typeof ig.media_count === "number" ? Math.trunc(ig.media_count) : null
-  }));
-}
-async function fetchConnectedInstagramAccount(accessToken, fetchFn = fetch) {
-  const assigned = await fetchAssignedInstagramAccounts(accessToken, fetchFn);
-  if (assigned.length > 0) {
-    return assigned[0];
-  }
-  const url = new URL(`${GRAPH_BASE}/me/accounts`);
-  url.searchParams.set(
-    "fields",
-    "id,name,instagram_business_account{id,username,name,profile_picture_url,followers_count,follows_count,media_count}"
-  );
-  let result;
-  try {
-    result = await fetchMetaJson(fetchFn, url.toString(), accessToken);
-  } catch {
-    throw new InstagramApiError(
-      "api_unavailable",
-      "Unable to reach Meta Graph API right now.",
-      502
-    );
-  }
-  if (!result.ok) {
-    const err = classifyMetaApiError(result.status, result.data);
+    const err = classifyInstagramApiError(result.status, result.data);
     logSecurityEvent("warn", "instagram_api_error", {
       platform: "instagram",
-      endpoint: "me_accounts",
+      endpoint: "assigned_instagram_accounts",
       category: err.code,
       httpStatus: result.status
     });
     throw err;
   }
-  const parsed = accountsResponseSchema.safeParse(result.data);
+  const parsed = assignedAccountsResponseSchema.safeParse(result.data);
   if (!parsed.success) {
     throw new InstagramApiError(
       "api_unavailable",
-      "Unexpected response format from Meta Graph API.",
+      "Unexpected response from Meta assigned Instagram accounts endpoint.",
       502
     );
   }
-  const pageWithIg = (parsed.data.data || []).find((p) => Boolean(p.instagram_business_account?.id));
-  const ig = pageWithIg?.instagram_business_account;
-  if (!pageWithIg || !ig) {
+  const accounts = [];
+  for (const item of parsed.data.data || []) {
+    const id = item.id.trim();
+    if (!/^\d{5,32}$/.test(id)) continue;
+    accounts.push({
+      igUserId: id,
+      username: item.username || id,
+      name: item.name || item.username || "Instagram Professional Account",
+      accountType: "professional",
+      profilePictureUrl: safeHttpsUrl(item.profile_picture_url),
+      followersCount: typeof item.followers_count === "number" ? Math.trunc(item.followers_count) : null,
+      followsCount: typeof item.follows_count === "number" ? Math.trunc(item.follows_count) : null,
+      mediaCount: typeof item.media_count === "number" ? Math.trunc(item.media_count) : null
+    });
+  }
+  return accounts;
+}
+async function fetchConnectedInstagramAccount(accessToken, fetchFn = fetch, apiVersion, preferredIgUserId) {
+  const accounts = await fetchAssignedInstagramAccounts(accessToken, fetchFn, apiVersion);
+  if (accounts.length === 0) {
+    logSecurityEvent("warn", "instagram_api_error", {
+      platform: "instagram",
+      endpoint: "assigned_instagram_accounts",
+      category: "empty_assigned_accounts",
+      httpStatus: 200
+    });
     throw new InstagramApiError(
       "account_not_found",
-      "No Instagram Business or Creator account was assigned in your Meta Business portfolio or linked to a Facebook Page.",
+      "No Instagram Professional account was assigned in your Meta Business Portfolio during Unified Login. Ensure you selected a Business Portfolio and assigned a Creator or Business Instagram account (note: in Development Mode Meta may return an empty list if the portfolio or app role does not match).",
       404
     );
   }
-  return {
-    igUserId: ig.id,
-    username: ig.username || ig.id,
-    name: ig.name || ig.username || "Instagram Professional Account",
-    pageId: pageWithIg.id,
-    pageName: pageWithIg.name || "Linked Page",
-    profilePictureUrl: safeHttpsUrl(ig.profile_picture_url),
-    followersCount: typeof ig.followers_count === "number" ? Math.trunc(ig.followers_count) : null,
-    followsCount: typeof ig.follows_count === "number" ? Math.trunc(ig.follows_count) : null,
-    mediaCount: typeof ig.media_count === "number" ? Math.trunc(ig.media_count) : null
-  };
+  if (preferredIgUserId) {
+    const matched = accounts.find((a) => a.igUserId === preferredIgUserId);
+    if (!matched) {
+      logSecurityEvent("warn", "instagram_api_error", {
+        platform: "instagram",
+        endpoint: "assigned_instagram_accounts",
+        category: "preferred_account_mismatch",
+        httpStatus: 200
+      });
+      throw new InstagramApiError(
+        "account_not_found",
+        "The previously connected Instagram Professional account is no longer assigned to this Meta authorization. Please reconnect.",
+        404
+      );
+    }
+    return matched;
+  }
+  return accounts[0];
 }
 function validateInstagramDateRange(startDateRaw, endDateRaw) {
   const today = /* @__PURE__ */ new Date();
@@ -4688,7 +4771,7 @@ function validateInstagramDateRange(startDateRaw, endDateRaw) {
   if (requestedDays > MAX_DAILY_RANGE_DAYS) {
     throw new InstagramApiError(
       "invalid_date_range",
-      `Meta daily insights requests support up to ${MAX_DAILY_RANGE_DAYS} days per window.`,
+      `Instagram daily insights requests support up to ${MAX_DAILY_RANGE_DAYS} days per window.`,
       400
     );
   }
@@ -4709,32 +4792,56 @@ var insightsResponseSchema = z4.object({
           value: z4.union([z4.number(), z4.string()]).optional(),
           end_time: z4.string().optional()
         })
-      ).optional()
+      ).optional(),
+      total_value: z4.object({
+        value: z4.union([z4.number(), z4.string()]).optional()
+      }).optional()
     })
   ).optional()
 });
-async function fetchInstagramDailyInsights(accessToken, igUserId, params, fetchFn = fetch) {
+function parseNumericMetric(raw) {
+  if (raw === void 0) return null;
+  const num = typeof raw === "number" ? raw : Number(raw);
+  return Number.isFinite(num) ? num : null;
+}
+async function fetchInstagramDailyInsights(accessToken, igUserId, params, fetchFn = fetch, apiVersion) {
   if (!/^\d{5,32}$/.test(igUserId)) {
     throw new InstagramApiError("account_not_found", "Invalid Instagram account identifier.", 400);
   }
+  const version = resolveInstagramApiVersion(apiVersion);
+  const graphBase = getInstagramGraphBase(version);
   const range = validateInstagramDateRange(params.startDate, params.endDate);
   const byDate = /* @__PURE__ */ new Map();
-  const metricGroups = [
-    { metrics: "reach,follower_count", metricType: "time_series" },
-    { metrics: "accounts_engaged,profile_views", metricType: "time_series" }
+  const summaryTotals = {
+    views: null,
+    reach: null,
+    accountsEngaged: null,
+    totalInteractions: null,
+    profileViews: null,
+    profileLinksTaps: null
+  };
+  const queries = [
+    { metric: "reach", metricType: "time_series" },
+    { metric: "follower_count", metricType: "time_series" },
+    { metric: "views", metricType: "total_value" },
+    { metric: "accounts_engaged", metricType: "total_value" },
+    { metric: "total_interactions", metricType: "total_value" },
+    { metric: "profile_views", metricType: "total_value" },
+    { metric: "profile_links_taps", metricType: "total_value" }
   ];
   let lastError = null;
-  for (const group of metricGroups) {
-    const url = new URL(`${GRAPH_BASE}/${encodeURIComponent(igUserId)}/insights`);
-    url.searchParams.set("metric", group.metrics);
+  let anySuccess = false;
+  for (const query of queries) {
+    const url = new URL(`${graphBase}/${encodeURIComponent(igUserId)}/insights`);
+    url.searchParams.set("metric", query.metric);
     url.searchParams.set("period", "day");
-    url.searchParams.set("metric_type", group.metricType);
+    url.searchParams.set("metric_type", query.metricType);
     url.searchParams.set("since", String(range.sinceUnix));
     url.searchParams.set("until", String(range.untilUnix));
     try {
-      const result = await fetchMetaJson(fetchFn, url.toString(), accessToken);
+      const result = await fetchInstagramJson(fetchFn, url.toString(), accessToken);
       if (!result.ok) {
-        const err = classifyMetaApiError(result.status, result.data);
+        const err = classifyInstagramApiError(result.status, result.data);
         if (err.code === "token_expired" || err.code === "quota_exceeded") {
           throw err;
         }
@@ -4743,21 +4850,35 @@ async function fetchInstagramDailyInsights(accessToken, igUserId, params, fetchF
       }
       const parsed = insightsResponseSchema.safeParse(result.data);
       if (!parsed.success) continue;
+      anySuccess = true;
       for (const metric of parsed.data.data || []) {
+        if (query.metricType === "total_value") {
+          const totalNum = parseNumericMetric(metric.total_value?.value);
+          if (totalNum !== null) {
+            if (metric.name === "views") summaryTotals.views = totalNum;
+            if (metric.name === "accounts_engaged") summaryTotals.accountsEngaged = totalNum;
+            if (metric.name === "total_interactions") summaryTotals.totalInteractions = totalNum;
+            if (metric.name === "profile_views") summaryTotals.profileViews = totalNum;
+            if (metric.name === "profile_links_taps") summaryTotals.profileLinksTaps = totalNum;
+          }
+          continue;
+        }
         for (const entry of metric.values || []) {
           const date = typeof entry.end_time === "string" ? entry.end_time.slice(0, 10) : "";
           if (!DATE_RE2.test(date)) continue;
-          const num = typeof entry.value === "number" ? entry.value : Number(entry.value);
-          if (!Number.isFinite(num)) continue;
+          const num = parseNumericMetric(entry.value);
+          if (num === null) continue;
           const row = byDate.get(date) || {
             date,
             reach: null,
             followerCount: null,
+            views: null,
             accountsEngaged: null,
             profileViews: null
           };
           if (metric.name === "reach") row.reach = num;
           if (metric.name === "follower_count") row.followerCount = num;
+          if (metric.name === "views") row.views = num;
           if (metric.name === "accounts_engaged") row.accountsEngaged = num;
           if (metric.name === "profile_views") row.profileViews = num;
           byDate.set(date, row);
@@ -4773,17 +4894,24 @@ async function fetchInstagramDailyInsights(accessToken, igUserId, params, fetchF
     }
   }
   const rows = Array.from(byDate.values()).sort((a, b) => a.date.localeCompare(b.date));
-  if (rows.length === 0 && lastError) {
+  const reachValues = rows.map((r) => r.reach).filter((v) => typeof v === "number");
+  if (reachValues.length > 0) {
+    summaryTotals.reach = reachValues.reduce((sum, v) => sum + v, 0);
+  }
+  const hasSummaryValue = Object.values(summaryTotals).some((v) => v !== null);
+  if (!anySuccess && rows.length === 0 && !hasSummaryValue && lastError) {
     throw lastError;
   }
   return {
+    apiVersion: version,
     startDate: range.startDate,
     endDate: range.endDate,
     requestedDays: range.requestedDays,
     returnedDays: rows.length,
-    metricsAvailable: rows.length > 0,
+    metricsAvailable: rows.length > 0 || hasSummaryValue,
     fetchedAt: (/* @__PURE__ */ new Date()).toISOString(),
-    note: "Instagram daily insights come directly from Meta Graph API v21.0 (UTC) and require an eligible Creator or Business account with approved instagram_manage_insights permission. Missing metrics are reported honestly as unavailable.",
+    note: `Instagram insights come directly from graph.facebook.com (${version}, UTC) via Instagram API with Unified Login. Daily requests support up to 30 days per window, and some metrics require 100+ followers. Unavailable metrics remain honestly marked as unavailable.`,
+    summaryTotals,
     rows
   };
 }
@@ -4793,6 +4921,7 @@ var mediaResponseSchema = z4.object({
       id: z4.string(),
       caption: z4.string().optional(),
       media_type: z4.string().optional(),
+      media_product_type: z4.string().optional(),
       permalink: z4.string().optional(),
       timestamp: z4.string().optional(),
       thumbnail_url: z4.string().optional(),
@@ -4814,20 +4943,22 @@ var mediaInsightsSchema = z4.object({
     })
   ).optional()
 });
-async function fetchInstagramMediaWithInsights(accessToken, igUserId, limit = 10, fetchFn = fetch) {
+async function fetchInstagramMediaWithInsights(accessToken, igUserId, limit = 10, fetchFn = fetch, apiVersion) {
   if (!/^\d{5,32}$/.test(igUserId)) {
     throw new InstagramApiError("account_not_found", "Invalid Instagram account identifier.", 400);
   }
+  const version = resolveInstagramApiVersion(apiVersion);
+  const graphBase = getInstagramGraphBase(version);
   const safeLimit = Math.max(1, Math.min(25, Math.trunc(limit)));
-  const url = new URL(`${GRAPH_BASE}/${encodeURIComponent(igUserId)}/media`);
+  const url = new URL(`${graphBase}/${encodeURIComponent(igUserId)}/media`);
   url.searchParams.set(
     "fields",
-    "id,caption,media_type,permalink,timestamp,thumbnail_url,media_url,like_count,comments_count"
+    "id,caption,media_type,media_product_type,permalink,timestamp,thumbnail_url,media_url,like_count,comments_count"
   );
   url.searchParams.set("limit", String(safeLimit));
-  const result = await fetchMetaJson(fetchFn, url.toString(), accessToken);
+  const result = await fetchInstagramJson(fetchFn, url.toString(), accessToken);
   if (!result.ok) {
-    throw classifyMetaApiError(result.status, result.data);
+    throw classifyInstagramApiError(result.status, result.data);
   }
   const parsed = mediaResponseSchema.safeParse(result.data);
   if (!parsed.success) {
@@ -4839,22 +4970,28 @@ async function fetchInstagramMediaWithInsights(accessToken, igUserId, limit = 10
   }
   const items = [];
   for (const media of parsed.data.data || []) {
-    const insights = { reach: null, saved: null, shares: null, views: null };
+    const insights = {
+      views: null,
+      reach: null,
+      saved: null,
+      shares: null,
+      totalInteractions: null
+    };
     try {
-      const insUrl = new URL(`${GRAPH_BASE}/${encodeURIComponent(media.id)}/insights`);
-      insUrl.searchParams.set("metric", "reach,saved,shares,views");
-      const insRes = await fetchMetaJson(fetchFn, insUrl.toString(), accessToken);
+      const insUrl = new URL(`${graphBase}/${encodeURIComponent(media.id)}/insights`);
+      insUrl.searchParams.set("metric", "views,reach,saved,shares,total_interactions");
+      const insRes = await fetchInstagramJson(fetchFn, insUrl.toString(), accessToken);
       if (insRes.ok) {
         const insParsed = mediaInsightsSchema.safeParse(insRes.data);
         if (insParsed.success) {
           for (const entry of insParsed.data.data || []) {
-            const rawVal = entry.values?.[0]?.value;
-            const val = typeof rawVal === "number" ? rawVal : Number(rawVal);
-            if (!Number.isFinite(val)) continue;
+            const val = parseNumericMetric(entry.values?.[0]?.value);
+            if (val === null) continue;
+            if (entry.name === "views") insights.views = val;
             if (entry.name === "reach") insights.reach = val;
             if (entry.name === "saved") insights.saved = val;
             if (entry.name === "shares") insights.shares = val;
-            if (entry.name === "views") insights.views = val;
+            if (entry.name === "total_interactions") insights.totalInteractions = val;
           }
         }
       }
@@ -4864,6 +5001,7 @@ async function fetchInstagramMediaWithInsights(accessToken, igUserId, limit = 10
       id: media.id,
       caption: (media.caption || "").slice(0, 240) || "Untitled Instagram media",
       mediaType: media.media_type || "MEDIA",
+      mediaProductType: media.media_product_type || null,
       permalink: safeHttpsUrl(media.permalink),
       timestamp: media.timestamp || null,
       thumbnailUrl: safeHttpsUrl(media.thumbnail_url || media.media_url),
@@ -4874,38 +5012,65 @@ async function fetchInstagramMediaWithInsights(accessToken, igUserId, limit = 10
   }
   return {
     items,
-    fetchedAt: (/* @__PURE__ */ new Date()).toISOString()
+    fetchedAt: (/* @__PURE__ */ new Date()).toISOString(),
+    apiVersion: version
   };
 }
-async function testInstagramConnection(accessToken, expectedIgUserId, fetchFn = fetch) {
+async function testInstagramConnection(accessToken, expectedIgUserId, fetchFn = fetch, apiVersion, appCredentials) {
+  const version = resolveInstagramApiVersion(apiVersion);
   const checks = [];
   let accountReachable = false;
   let insightsReachable = false;
   let mediaReachable = false;
   let username = null;
-  let pageName = null;
+  let accountType = null;
   let resolvedIgId = expectedIgUserId || "";
+  let tokenDiagnostics = null;
+  if (appCredentials?.appId && appCredentials?.appSecret) {
+    tokenDiagnostics = await inspectMetaTokenDiagnostics(
+      {
+        accessToken,
+        appId: appCredentials.appId,
+        appSecret: appCredentials.appSecret,
+        apiVersion: version
+      },
+      fetchFn
+    );
+    const countLabel = tokenDiagnostics.assignedInstagramTargetCount === null ? "target count unavailable" : `${tokenDiagnostics.assignedInstagramTargetCount} assigned Instagram asset${tokenDiagnostics.assignedInstagramTargetCount === 1 ? "" : "s"} in granular_scopes`;
+    checks.push({
+      id: "token",
+      label: "Meta token diagnostics",
+      ok: tokenDiagnostics.isValid === true,
+      message: tokenDiagnostics.isValid === true ? `Valid ${tokenDiagnostics.tokenTypeCategory === "system_user" ? "System User (SUAT)" : tokenDiagnostics.tokenTypeCategory} token (${countLabel}).` : `Token inspection status: ${tokenDiagnostics.errorCode || "invalid or unreadable"}.`
+    });
+  }
   try {
-    const account = await fetchConnectedInstagramAccount(accessToken, fetchFn);
+    const account = await fetchConnectedInstagramAccount(
+      accessToken,
+      fetchFn,
+      version,
+      expectedIgUserId
+    );
     accountReachable = true;
     username = account.username;
-    pageName = account.pageName;
+    accountType = account.accountType;
     resolvedIgId = account.igUserId;
     checks.push({
       id: "account",
-      label: "Instagram Professional profile",
+      label: "Assigned Instagram account",
       ok: true,
-      message: account.pageName ? `Verified @${account.username} linked to Page "${account.pageName}".` : `Verified @${account.username} via Meta Business portfolio assignment.`
+      message: `Verified @${account.username} via graph.facebook.com/${version}/me/assigned_instagram_accounts.`
     });
   } catch (err) {
+    const extraHint = tokenDiagnostics && tokenDiagnostics.assignedInstagramTargetCount === 0 ? " Meta /debug_token also reports 0 assigned Instagram target assets on this token." : "";
     checks.push({
       id: "account",
-      label: "Instagram Professional profile",
+      label: "Assigned Instagram account",
       ok: false,
-      message: err instanceof InstagramApiError ? err.message : "Unable to verify Instagram Professional account linkage."
+      message: `${err instanceof InstagramApiError ? err.message : "Unable to retrieve assigned Instagram Professional account."}${extraHint}`
     });
   }
-  if (resolvedIgId && /^\d{5,32}$/.test(resolvedIgId)) {
+  if (accountReachable && resolvedIgId && /^\d{5,32}$/.test(resolvedIgId)) {
     const end = /* @__PURE__ */ new Date();
     const start = new Date(end.getTime() - 2 * 24 * 60 * 60 * 1e3);
     try {
@@ -4916,25 +5081,32 @@ async function testInstagramConnection(accessToken, expectedIgUserId, fetchFn = 
           startDate: start.toISOString().slice(0, 10),
           endDate: end.toISOString().slice(0, 10)
         },
-        fetchFn
+        fetchFn,
+        version
       );
       insightsReachable = true;
       checks.push({
         id: "insights",
         label: "Account insights permission",
         ok: true,
-        message: insights.returnedDays > 0 ? `Insights endpoint responded (${insights.returnedDays} daily row${insights.returnedDays === 1 ? "" : "s"}).` : "Insights endpoint reachable (0 rows returned for the last 3 days)."
+        message: insights.metricsAvailable ? `Insights endpoint responded (${insights.returnedDays} daily row${insights.returnedDays === 1 ? "" : "s"}).` : "Insights endpoint reachable (no metrics returned for the last 3 days \u2014 accounts under 100 followers may have restricted insights)."
       });
     } catch (err) {
       checks.push({
         id: "insights",
         label: "Account insights permission",
         ok: false,
-        message: err instanceof InstagramApiError ? err.message : "Insights check failed. Confirm instagram_manage_insights is approved."
+        message: err instanceof InstagramApiError ? err.message : "Insights check failed. Confirm instagram_manage_insights is enabled and granted."
       });
     }
     try {
-      const media = await fetchInstagramMediaWithInsights(accessToken, resolvedIgId, 1, fetchFn);
+      const media = await fetchInstagramMediaWithInsights(
+        accessToken,
+        resolvedIgId,
+        1,
+        fetchFn,
+        version
+      );
       mediaReachable = true;
       checks.push({
         id: "media",
@@ -4956,27 +5128,29 @@ async function testInstagramConnection(accessToken, expectedIgUserId, fetchFn = 
         id: "insights",
         label: "Account insights permission",
         ok: false,
-        message: "Skipped until an eligible Instagram Professional account is linked."
+        message: "Skipped until an assigned Instagram Professional account is returned."
       },
       {
         id: "media",
         label: "Recent media endpoint",
         ok: false,
-        message: "Skipped until an eligible Instagram Professional account is linked."
+        message: "Skipped until an assigned Instagram Professional account is returned."
       }
     );
   }
   const overallOk = accountReachable && insightsReachable && mediaReachable;
   return {
     checkedAt: (/* @__PURE__ */ new Date()).toISOString(),
-    graphApiVersion: META_GRAPH_VERSION,
+    apiHost: "graph.facebook.com",
+    graphApiVersion: version,
     overallOk,
     accountReachable,
     insightsReachable,
     mediaReachable,
     username,
-    pageName,
-    summary: overallOk ? "All Instagram Professional API checks passed." : accountReachable ? "Account connected, but one or more insights/media checks need attention." : "Unable to reach an eligible Instagram Professional account.",
+    accountType,
+    tokenDiagnostics,
+    summary: overallOk ? "All Instagram API with Unified Login checks passed." : accountReachable ? "Account assigned, but one or more insights/media checks need attention." : "No assigned Instagram Professional account could be verified.",
     checks
   };
 }
@@ -5165,6 +5339,8 @@ function buildEnvVarAudit(env2 = getServerEnv()) {
     (o) => !o.includes("*") && isValidHttpsOrLocalUrl(o, env2.isProduction)
   );
   const metaRedirectValid = env2.metaRedirectUri ? validateOAuthRedirectUri("instagram", env2.metaRedirectUri).valid : null;
+  const metaConfigIdValid = env2.metaLoginConfigId ? META_LOGIN_CONFIG_ID_RE.test(env2.metaLoginConfigId) : null;
+  const instagramVersionValid = env2.instagramApiVersion ? INSTAGRAM_API_VERSION_RE.test(env2.instagramApiVersion) : null;
   const signingValid = env2.signingSecretKey ? hasStrong32ByteKey(env2.signingSecretKey) && env2.signingSecretKey !== env2.tokenEncryptionKey && !keyRing.entries.some((e) => e.key === env2.signingSecretKey) : null;
   return [
     // YouTube
@@ -5186,15 +5362,15 @@ function buildEnvVarAudit(env2 = getServerEnv()) {
       message: env2.youtubeClientSecret ? /\s/.test(env2.youtubeClientSecret) ? "Configured, but contains unexpected whitespace." : "Google OAuth Client Secret is set on the server." : "Google OAuth Client Secret is not configured.",
       actionNeeded: env2.youtubeClientSecret ? /\s/.test(env2.youtubeClientSecret) ? "Remove unexpected whitespace in Render Environment Variables." : "No action needed." : "Add YOUTUBE_CLIENT_SECRET from Google Cloud Console in Render Environment Variables."
     },
-    // Instagram / Meta
+    // Instagram API with Unified Login (Facebook Login for Business)
     {
       name: "META_APP_ID",
       group: "instagram",
       configured: Boolean(env2.metaAppId),
       valid: env2.metaAppId ? !/\s/.test(env2.metaAppId) : null,
       status: env2.metaAppId ? /\s/.test(env2.metaAppId) ? "invalid" : "configured" : "missing",
-      message: env2.metaAppId ? env2.metaAppIdLegacyFallback ? "Loaded via legacy INSTAGRAM_APP_ID fallback." : "Meta App ID is configured on the server." : "Meta App ID is not configured. Instagram OAuth remains disabled.",
-      actionNeeded: env2.metaAppId ? env2.metaAppIdLegacyFallback ? "Optional: set META_APP_ID directly to replace legacy INSTAGRAM_APP_ID." : "No action needed." : "Create a Meta Developer app and add META_APP_ID in Render Environment Variables."
+      message: env2.metaAppId ? /\s/.test(env2.metaAppId) ? "Configured, but contains unexpected whitespace." : "Meta App ID is configured on the server." : "Meta App ID is not configured. Instagram Unified Login remains disabled.",
+      actionNeeded: env2.metaAppId ? /\s/.test(env2.metaAppId) ? "Remove unexpected whitespace in Render Environment Variables." : "No action needed." : "Add META_APP_ID from Meta App Dashboard -> App settings -> Basic into Render."
     },
     {
       name: "META_APP_SECRET",
@@ -5202,8 +5378,17 @@ function buildEnvVarAudit(env2 = getServerEnv()) {
       configured: Boolean(env2.metaAppSecret),
       valid: env2.metaAppSecret ? !/\s/.test(env2.metaAppSecret) : null,
       status: env2.metaAppSecret ? /\s/.test(env2.metaAppSecret) ? "invalid" : "configured" : "missing",
-      message: env2.metaAppSecret ? env2.metaAppSecretLegacyFallback ? "Loaded via legacy INSTAGRAM_APP_SECRET fallback." : "Meta App Secret is configured on the server." : "Meta App Secret is not configured. Instagram OAuth remains disabled.",
-      actionNeeded: env2.metaAppSecret ? env2.metaAppSecretLegacyFallback ? "Optional: set META_APP_SECRET directly to replace legacy INSTAGRAM_APP_SECRET." : "No action needed." : "Add META_APP_SECRET from Meta Developer Console in Render Environment Variables."
+      message: env2.metaAppSecret ? /\s/.test(env2.metaAppSecret) ? "Configured, but contains unexpected whitespace." : "Meta App Secret is configured on the server." : "Meta App Secret is not configured. Instagram Unified Login remains disabled.",
+      actionNeeded: env2.metaAppSecret ? /\s/.test(env2.metaAppSecret) ? "Remove unexpected whitespace in Render Environment Variables." : "No action needed." : "Add META_APP_SECRET from Meta App Dashboard -> App settings -> Basic into Render."
+    },
+    {
+      name: "META_LOGIN_CONFIG_ID",
+      group: "instagram",
+      configured: Boolean(env2.metaLoginConfigId),
+      valid: metaConfigIdValid,
+      status: env2.metaLoginConfigId ? metaConfigIdValid ? "configured" : "invalid" : "missing",
+      message: env2.metaLoginConfigId ? metaConfigIdValid ? "Numeric Facebook Login for Business configuration ID is set." : "META_LOGIN_CONFIG_ID must be a numeric configuration ID." : "META_LOGIN_CONFIG_ID is not configured. Unified Login remains disabled.",
+      actionNeeded: env2.metaLoginConfigId ? metaConfigIdValid ? "Ensure the configuration requests instagram_basic and instagram_manage_insights only." : "Copy the numeric Configuration ID from API setup with Unified login." : "Create a Unified Login configuration (SUAT, Instagram account asset, read-only permissions) and add its ID in Render."
     },
     {
       name: "META_REDIRECT_URI",
@@ -5211,17 +5396,17 @@ function buildEnvVarAudit(env2 = getServerEnv()) {
       configured: Boolean(env2.metaRedirectUri),
       valid: metaRedirectValid,
       status: env2.metaRedirectUri ? metaRedirectValid ? "configured" : "invalid" : "optional_unset",
-      message: env2.metaRedirectUri ? metaRedirectValid ? "Explicit Meta OAuth redirect URI matches APP_URL and callback path." : "Configured redirect URI does not match APP_URL origin or /auth/callback/instagram path." : "Not set explicitly. Server derives /auth/callback/instagram automatically from APP_URL.",
-      actionNeeded: env2.metaRedirectUri ? metaRedirectValid ? "Ensure this exact URI is registered in your Meta App Valid OAuth Redirect URIs." : "Set META_REDIRECT_URI to https://<your-domain>/auth/callback/instagram or unset it to derive from APP_URL." : "Register <APP_URL>/auth/callback/instagram in Meta Developer Console when enabling Instagram OAuth."
+      message: env2.metaRedirectUri ? metaRedirectValid ? "Explicit Meta Unified Login redirect URI matches APP_URL and callback path." : "Configured redirect URI does not match APP_URL origin or /auth/callback/instagram path." : "Not set explicitly. Server derives /auth/callback/instagram automatically from APP_URL.",
+      actionNeeded: env2.metaRedirectUri ? metaRedirectValid ? "Ensure this exact URI is registered in Facebook Login for Business Valid OAuth Redirect URIs." : "Set META_REDIRECT_URI to https://<your-domain>/auth/callback/instagram or unset it to derive from APP_URL." : "Register <APP_URL>/auth/callback/instagram under Facebook Login for Business settings in Meta Dashboard."
     },
     {
-      name: "META_LOGIN_CONFIG_ID",
+      name: "INSTAGRAM_API_VERSION",
       group: "instagram",
-      configured: Boolean(env2.metaLoginConfigId),
-      valid: env2.metaLoginConfigId ? /^\d{5,32}$/.test(env2.metaLoginConfigId) : null,
-      status: env2.metaLoginConfigId ? /^\d{5,32}$/.test(env2.metaLoginConfigId) ? "configured" : "invalid" : "optional_unset",
-      message: env2.metaLoginConfigId ? /^\d{5,32}$/.test(env2.metaLoginConfigId) ? "Facebook Login for Business configuration ID is set (Unified Login / SUAT mode active)." : "META_LOGIN_CONFIG_ID must be a numeric Meta configuration ID." : "Not set. Legacy scope-based Meta OAuth mode is active.",
-      actionNeeded: env2.metaLoginConfigId ? /^\d{5,32}$/.test(env2.metaLoginConfigId) ? "No action needed." : "Copy the numeric Configuration ID from Meta Facebook Login for Business into Render." : "Set META_LOGIN_CONFIG_ID in Render when using Instagram API with Unified Login (SUAT)."
+      configured: Boolean(env2.instagramApiVersion),
+      valid: instagramVersionValid,
+      status: env2.instagramApiVersion ? instagramVersionValid ? "configured" : "invalid" : "optional_unset",
+      message: env2.instagramApiVersion ? instagramVersionValid ? "Meta Graph API version format is valid." : "INSTAGRAM_API_VERSION must match format vXX.0 (for example, v27.0)." : "Defaults to v27.0.",
+      actionNeeded: env2.instagramApiVersion && !instagramVersionValid ? "Set INSTAGRAM_API_VERSION to a supported version like v27.0 or remove it to use the default." : "No action needed."
     },
     // Infrastructure
     {
@@ -5355,7 +5540,10 @@ function buildConfigDiagnostics(params) {
     }
   ];
   const igConn = params.connectedAccounts.find((a) => a.platform === "instagram") || null;
-  const igCredsOk = Boolean(env2.metaAppId && env2.metaAppSecret);
+  const igConfigIdValid = Boolean(
+    env2.metaLoginConfigId && META_LOGIN_CONFIG_ID_RE.test(env2.metaLoginConfigId)
+  );
+  const igCredsOk = Boolean(env2.metaAppId && env2.metaAppSecret && igConfigIdValid);
   const igBasicScopeOk = igConn ? igConn.scopes.includes("instagram_basic") : false;
   const igInsightsScopeOk = igConn ? igConn.scopes.includes("instagram_manage_insights") || Boolean(igConn.analyticsPermissionGranted) : false;
   const igItems = [
@@ -5363,36 +5551,36 @@ function buildConfigDiagnostics(params) {
       id: "ig_oauth_config",
       label: "OAuth configuration status",
       status: igCredsOk && encryptionReady && env2.appUrl ? "configured" : "missing",
-      summary: igCredsOk && encryptionReady && env2.appUrl ? "Meta OAuth credentials, APP_URL, and encryption are configured." : "Instagram OAuth is not configured on this server yet.",
-      actionNeeded: igCredsOk && encryptionReady && env2.appUrl ? "Register <APP_URL>/auth/callback/instagram in Meta Developer Console." : "Set META_APP_ID and META_APP_SECRET (plus APP_URL and encryption keys) in Render."
+      summary: igCredsOk && encryptionReady && env2.appUrl ? "Meta Unified Login credentials, config_id, APP_URL, and encryption are configured." : "Instagram API with Unified Login is not fully configured on this server yet.",
+      actionNeeded: igCredsOk && encryptionReady && env2.appUrl ? "Register <APP_URL>/auth/callback/instagram under Facebook Login for Business Valid OAuth Redirect URIs." : "Set META_APP_ID, META_APP_SECRET, and numeric META_LOGIN_CONFIG_ID (plus APP_URL and encryption keys) in Render."
     },
     {
       id: "ig_app_id",
       label: "Meta App ID configuration",
       status: env2.metaAppId ? "configured" : "missing",
-      summary: env2.metaAppId ? env2.metaAppIdLegacyFallback ? "Configured via legacy INSTAGRAM_APP_ID." : "META_APP_ID is configured." : "META_APP_ID is missing.",
-      actionNeeded: env2.metaAppId ? "No action needed." : "Add META_APP_ID in Render Environment Variables."
+      summary: env2.metaAppId ? "META_APP_ID is configured." : "META_APP_ID is missing.",
+      actionNeeded: env2.metaAppId ? "No action needed." : "Add META_APP_ID from Meta App Dashboard -> App settings -> Basic."
     },
     {
-      id: "ig_app_secret",
-      label: "Meta App Secret configuration",
-      status: env2.metaAppSecret ? "configured" : "missing",
-      summary: env2.metaAppSecret ? env2.metaAppSecretLegacyFallback ? "Configured via legacy INSTAGRAM_APP_SECRET." : "META_APP_SECRET is configured." : "META_APP_SECRET is missing.",
-      actionNeeded: env2.metaAppSecret ? "No action needed." : "Add META_APP_SECRET in Render Environment Variables."
+      id: "ig_config_id",
+      label: "Unified Login configuration ID",
+      status: igConfigIdValid ? "configured" : env2.metaLoginConfigId ? "invalid" : "missing",
+      summary: igConfigIdValid ? "Numeric META_LOGIN_CONFIG_ID is configured." : env2.metaLoginConfigId ? "META_LOGIN_CONFIG_ID format is invalid." : "META_LOGIN_CONFIG_ID is missing.",
+      actionNeeded: igConfigIdValid ? "Verify the Meta config grants instagram_basic and instagram_manage_insights only." : "Set numeric META_LOGIN_CONFIG_ID from API setup with Unified login."
     },
     {
       id: "ig_permissions",
       label: "API permission status",
       status: params.liveInstagramCheck ? params.liveInstagramCheck.insightsStatus : igConn ? igBasicScopeOk && igInsightsScopeOk ? "configured" : "error" : igCredsOk ? "disconnected" : "missing",
-      summary: params.liveInstagramCheck ? params.liveInstagramCheck.insightsSummary : igConn ? igBasicScopeOk && igInsightsScopeOk ? "Read-only instagram_basic and instagram_manage_insights scopes granted." : "Basic access present; instagram_manage_insights is missing or pending Meta App Review." : "Requires Meta credentials and an authorized Instagram Professional account.",
-      actionNeeded: igConn && !igInsightsScopeOk ? "Request/approve instagram_manage_insights in Meta Developer Console and reconnect." : params.liveInstagramCheck?.insightsStatus === "error" ? "Verify Meta App Review approval and linked Facebook Page permissions." : igCredsOk ? "Connect an eligible Instagram Creator or Business account linked to a Facebook Page." : "Configure Meta App credentials first."
+      summary: params.liveInstagramCheck ? params.liveInstagramCheck.insightsSummary : igConn ? igBasicScopeOk && igInsightsScopeOk ? "Read-only instagram_basic and instagram_manage_insights scopes granted." : "Basic access present; instagram_manage_insights is missing or pending Meta App Review." : "Requires Unified Login credentials and an assigned Instagram Professional account in a Meta Business Portfolio.",
+      actionNeeded: igConn && !igInsightsScopeOk ? "Enable/approve instagram_manage_insights in your Meta Unified Login config and reconnect." : params.liveInstagramCheck?.insightsStatus === "error" ? "Verify Meta App Review approval and Business Portfolio asset assignment." : igCredsOk ? "Connect an eligible Instagram Professional account via Unified Login." : "Configure Meta Unified Login credentials first."
     },
     {
       id: "ig_connection",
       label: "Account connection status",
       status: params.liveInstagramCheck ? params.liveInstagramCheck.accountStatus : igConn ? "connected" : "disconnected",
       summary: params.liveInstagramCheck ? params.liveInstagramCheck.accountSummary : igConn ? `Connected to ${igConn.accountLabel}.` : "No Instagram Professional account is connected in this session.",
-      actionNeeded: params.liveInstagramCheck?.accountStatus === "error" ? "Reconnect your Instagram Professional account and verify its Facebook Page link." : igConn ? "No action needed." : igCredsOk ? "Click Connect Instagram to authorize." : "Configure Meta credentials in Render first."
+      actionNeeded: params.liveInstagramCheck?.accountStatus === "error" ? "Reconnect via Meta Unified Login and verify your Business Portfolio assigns an Instagram account." : igConn ? "No action needed." : igCredsOk ? "Click Connect Instagram to authorize." : "Configure Meta Unified Login credentials in Render first."
     },
     {
       id: "ig_sync",
@@ -5507,24 +5695,19 @@ var PLATFORM_OAUTH_SPECS = {
     ]
   },
   instagram: {
-    providerName: "Meta OAuth for Instagram Professional Accounts",
-    accountRequirement: "Eligible Instagram Creator or Business account linked to a Facebook Page.",
-    authorizationEndpoint: "https://www.facebook.com/v21.0/dialog/oauth",
+    providerName: "Instagram API with Unified Login",
+    accountRequirement: "Eligible Instagram Professional account assigned in a Meta Business Portfolio (no Facebook Page required).",
+    authorizationEndpoint: getMetaUnifiedAuthEndpoint(),
     callbackPath: OAUTH_CALLBACK_PATHS.instagram,
     scopes: [
       {
         scope: ALLOWED_READONLY_SCOPES.instagram[0],
-        label: "Read basic professional profile information and media metadata (read-only).",
+        label: "Read assigned Instagram Professional profile details, follower count, and media list (read-only).",
         readOnly: true
       },
       {
         scope: ALLOWED_READONLY_SCOPES.instagram[1],
-        label: "Read reach, saves, shares, and account insights where permitted (read-only).",
-        readOnly: true
-      },
-      {
-        scope: ALLOWED_READONLY_SCOPES.instagram[2],
-        label: "Discover the Facebook Page linked to your Instagram Professional account (read-only).",
+        label: "Read views, reach, engagement, profile activity, saves, and shares where supported (read-only).",
         readOnly: true
       }
     ]
@@ -5699,7 +5882,7 @@ function handleYouTubeEndpointError(res, err, pathLabel) {
 }
 function handleInstagramEndpointError(res, err, pathLabel) {
   if (err instanceof InstagramOAuthError) {
-    const status = err.code === "token_revoked" || err.code === "account_not_found" ? 401 : err.code === "not_configured" ? 501 : 502;
+    const status = err.code === "token_revoked" || err.code === "account_not_found" || err.code === "reauth_required" ? 401 : err.code === "unsupported_account_type" || err.code === "missing_required_scope" ? 403 : err.code === "not_configured" ? 501 : 502;
     res.status(status).json({
       ok: false,
       accessMode: "connected",
@@ -5752,6 +5935,8 @@ privateApiRouter.all("/oauth/status", allowMethods(["GET"]), privateApiLimiter, 
           accountLabel: 1,
           scopes: 1,
           status: 1,
+          tokenType: 1,
+          tokenExpiresAt: 1,
           analyticsPermissionGranted: 1,
           lastRefreshedAt: 1,
           lastSyncedAt: 1
@@ -5761,6 +5946,8 @@ privateApiRouter.all("/oauth/status", allowMethods(["GET"]), privateApiLimiter, 
           accountLabel: d.accountLabel,
           scopes: d.scopes,
           status: d.status,
+          tokenType: d.tokenType || null,
+          tokenExpiresAt: d.tokenExpiresAt || null,
           analyticsPermissionGranted: Boolean(d.analyticsPermissionGranted),
           lastRefreshedAt: d.lastRefreshedAt ? d.lastRefreshedAt.toISOString() : null,
           lastSyncedAt: d.lastSyncedAt ? d.lastSyncedAt.toISOString() : null
@@ -5774,8 +5961,23 @@ privateApiRouter.all("/oauth/status", allowMethods(["GET"]), privateApiLimiter, 
     });
   }
   const youtubeConfigured = Boolean(env2.youtubeClientId && env2.youtubeClientSecret);
-  const instagramConfigured = Boolean(env2.metaAppId && env2.metaAppSecret);
+  const instagramConfigured = Boolean(
+    env2.metaAppId && env2.metaAppSecret && env2.metaLoginConfigId && META_LOGIN_CONFIG_ID_RE.test(env2.metaLoginConfigId)
+  );
   const appUrlConfigured = Boolean(env2.appUrl);
+  const ytActiveRaw = activeConnections.find((c) => c.platform === "youtube") || null;
+  const igActiveRaw = activeConnections.find((c) => c.platform === "instagram") || null;
+  const igEval = igActiveRaw ? evaluateInstagramConnectionRecord(igActiveRaw) : null;
+  const igConnected = Boolean(igActiveRaw && igEval?.valid);
+  const igReauthRequired = Boolean(igActiveRaw && igEval && !igEval.valid);
+  const toPublicConnection = (c) => ({
+    accountLabel: c.accountLabel,
+    scopes: c.scopes,
+    status: c.status,
+    analyticsPermissionGranted: c.analyticsPermissionGranted,
+    lastRefreshedAt: c.lastRefreshedAt,
+    lastSyncedAt: c.lastSyncedAt
+  });
   res.json({
     ok: true,
     optional: true,
@@ -5786,15 +5988,19 @@ privateApiRouter.all("/oauth/status", allowMethods(["GET"]), privateApiLimiter, 
         ...PLATFORM_OAUTH_SPECS.youtube,
         configured: youtubeConfigured && encryptionConfigured && appUrlConfigured,
         credentialsPresent: youtubeConfigured,
-        connected: activeConnections.some((c) => c.platform === "youtube"),
-        activeConnection: activeConnections.find((c) => c.platform === "youtube") || null
+        connected: Boolean(ytActiveRaw),
+        activeConnection: ytActiveRaw ? toPublicConnection(ytActiveRaw) : null
       },
       instagram: {
         ...PLATFORM_OAUTH_SPECS.instagram,
+        authorizationEndpoint: getMetaUnifiedAuthEndpoint(env2.instagramApiVersion),
         configured: instagramConfigured && encryptionConfigured && appUrlConfigured,
         credentialsPresent: instagramConfigured,
-        connected: activeConnections.some((c) => c.platform === "instagram"),
-        activeConnection: activeConnections.find((c) => c.platform === "instagram") || null
+        connected: igConnected,
+        reauthRequired: igReauthRequired,
+        status: igConnected ? "connected" : igReauthRequired ? "reauth_required" : "disconnected",
+        ...igReauthRequired && igEval ? { reauthReason: igEval.reason } : {},
+        activeConnection: igConnected && igActiveRaw ? toPublicConnection(igActiveRaw) : null
       }
     }
   });
@@ -5875,13 +6081,17 @@ privateApiRouter.all(
         const igDoc = docs.find((d) => d.platform === "instagram");
         if (igDoc) {
           try {
+            const env2 = getServerEnv();
             const igToken = await getValidInstagramAccessToken({
               accountId: String(igDoc._id),
               sessionOwnerId: session.sessionOwnerId
             });
             const probe = await testInstagramConnection(
               igToken.accessToken,
-              igToken.externalAccountId
+              igToken.externalAccountId,
+              fetch,
+              env2.instagramApiVersion,
+              env2.metaAppId && env2.metaAppSecret ? { appId: env2.metaAppId, appSecret: env2.metaAppSecret } : void 0
             );
             const insightsCheck = probe.checks.find((c) => c.id === "insights");
             const accountCheck = probe.checks.find((c) => c.id === "account");
@@ -5938,7 +6148,9 @@ privateApiRouter.all("/oauth/:platform/authorize", allowMethods(["POST"]), priva
   const platform = platformCheck.data;
   const spec = PLATFORM_OAUTH_SPECS[platform];
   const env2 = getServerEnv();
-  const credentialsPresent = platform === "youtube" ? Boolean(env2.youtubeClientId && env2.youtubeClientSecret) : Boolean(env2.metaAppId && env2.metaAppSecret);
+  const credentialsPresent = platform === "youtube" ? Boolean(env2.youtubeClientId && env2.youtubeClientSecret) : Boolean(
+    env2.metaAppId && env2.metaAppSecret && env2.metaLoginConfigId && META_LOGIN_CONFIG_ID_RE.test(env2.metaLoginConfigId)
+  );
   const encryptionReady = isPersistentTokenEncryptionConfigured();
   const appUrlReady = Boolean(env2.appUrl);
   logSecurityEvent("info", "oauth_connect_requested", {
@@ -5997,10 +6209,11 @@ privateApiRouter.all("/oauth/:platform/authorize", allowMethods(["POST"]), priva
       existingSessionTokenHash
     }) : await createInstagramAuthorizationRequest({
       appId: env2.metaAppId,
+      configId: env2.metaLoginConfigId,
       redirectUri: resolveInstagramRedirectUri(),
       sessionOwnerId,
       existingSessionTokenHash,
-      configId: env2.metaLoginConfigId || void 0
+      apiVersion: env2.instagramApiVersion
     });
     const secureCookie = env2.isProduction || req.secure;
     res.append(
@@ -6043,25 +6256,8 @@ privateApiRouter.all(
     try {
       let providerRevoked = false;
       if (platform === "instagram") {
-        const ownedIgDocs = await ConnectedAccountModel.find({
-          _id: mongoose5.trusted({ $in: session.connectedAccountIds }),
-          sessionOwnerId: session.sessionOwnerId,
-          platform: "instagram",
-          status: "active"
-        }).select("+accessTokenEncrypted sessionOwnerId").lean();
-        const revokeTasks = ownedIgDocs.map(async (doc) => {
-          if (!doc.accessTokenEncrypted) return false;
-          try {
-            const token = decryptSecret(doc.accessTokenEncrypted, instagramTokenAad(doc.sessionOwnerId));
-            return await revokeMetaPermissions(token);
-          } catch {
-            return false;
-          }
-        });
-        const settled = await Promise.allSettled(revokeTasks);
-        providerRevoked = settled.some(
-          (entry) => entry.status === "fulfilled" && entry.value === true
-        );
+        const revokeRes = await revokeInstagramPermissions();
+        providerRevoked = revokeRes.revoked;
       }
       if (platform === "youtube") {
         const ownedDocs = await ConnectedAccountModel.find({
@@ -6143,7 +6339,7 @@ privateApiRouter.all(
         status: "revoked",
         revokedCount: result.modifiedCount,
         providerRevoked,
-        note: providerRevoked ? "Authorization revoked with the provider, encrypted tokens cleared, and local session ended." : "Local access revoked and encrypted tokens cleared. To remove the grant completely on the provider side, also revoke CreatorPulse in your Google or Meta account security settings."
+        note: providerRevoked ? "Authorization revoked with the provider, encrypted tokens cleared, and local session ended." : platform === "instagram" ? "Local Instagram access revoked, encrypted tokens cleared, and cached data invalidated. To remove access completely on Meta, revoke CreatorPulse under Meta Settings -> Business Integrations." : "Local access revoked and encrypted tokens cleared. To remove the grant completely on the provider side, also revoke CreatorPulse in your Google account security settings."
       });
     } catch (err) {
       logSecurityEvent("error", "api_error", {
@@ -6449,7 +6645,12 @@ privateApiRouter.all(
           accountId: account.id,
           forceRefresh
         },
-        () => fetchConnectedInstagramAccount(tokenResult.accessToken)
+        () => fetchConnectedInstagramAccount(
+          tokenResult.accessToken,
+          fetch,
+          getServerEnv().instagramApiVersion,
+          tokenResult.externalAccountId
+        )
       );
       if (cached2.cacheStatus === "fresh") {
         await ConnectedAccountModel.updateOne(
@@ -6503,7 +6704,7 @@ privateApiRouter.all(
           ok: false,
           accessMode: "connected",
           errorCode: "missing_permission",
-          error: "Instagram insights permission (instagram_manage_insights) was not granted or is pending Meta App Review."
+          error: "Instagram insights permission (instagram_manage_insights) was not granted or is awaiting Meta App Review."
         });
         return;
       }
@@ -6518,7 +6719,9 @@ privateApiRouter.all(
         () => fetchInstagramDailyInsights(
           tokenResult.accessToken,
           tokenResult.externalAccountId,
-          { startDate: range.startDate, endDate: range.endDate }
+          { startDate: range.startDate, endDate: range.endDate },
+          fetch,
+          getServerEnv().instagramApiVersion
         )
       );
       if (cached2.cacheStatus === "fresh") {
@@ -6572,7 +6775,9 @@ privateApiRouter.all(
         () => fetchInstagramMediaWithInsights(
           tokenResult.accessToken,
           tokenResult.externalAccountId,
-          limit
+          limit,
+          fetch,
+          getServerEnv().instagramApiVersion
         )
       );
       res.json({
@@ -6607,9 +6812,13 @@ privateApiRouter.all(
         accountId: account.id,
         sessionOwnerId: account.sessionOwnerId
       });
+      const env2 = getServerEnv();
       const probe = await testInstagramConnection(
         tokenResult.accessToken,
-        tokenResult.externalAccountId
+        tokenResult.externalAccountId,
+        fetch,
+        env2.instagramApiVersion,
+        env2.metaAppId && env2.metaAppSecret ? { appId: env2.metaAppId, appSecret: env2.metaAppSecret } : void 0
       );
       res.json({
         ok: true,
@@ -6668,7 +6877,12 @@ privateApiRouter.all(
         accountId: account.id,
         sessionOwnerId: account.sessionOwnerId
       });
-      const igAccount = await fetchConnectedInstagramAccount(tokenResult.accessToken);
+      const igAccount = await fetchConnectedInstagramAccount(
+        tokenResult.accessToken,
+        fetch,
+        getServerEnv().instagramApiVersion,
+        tokenResult.externalAccountId
+      );
       await ConnectedAccountModel.updateOne(
         { _id: account.id, sessionOwnerId: account.sessionOwnerId, platform: "instagram" },
         { $set: { accountLabel: `@${igAccount.username}`.slice(0, 160), lastSyncedAt: /* @__PURE__ */ new Date() } }
@@ -6734,7 +6948,12 @@ privateApiRouter.all(
         accountId: account.id,
         sessionOwnerId: account.sessionOwnerId
       });
-      const igAccount = await fetchConnectedInstagramAccount(tokenResult.accessToken);
+      const igAccount = await fetchConnectedInstagramAccount(
+        tokenResult.accessToken,
+        fetch,
+        getServerEnv().instagramApiVersion,
+        tokenResult.externalAccountId
+      );
       await ConnectedAccountModel.updateOne(
         { _id: account.id, sessionOwnerId: account.sessionOwnerId, platform: "instagram" },
         { $set: { accountLabel: `@${igAccount.username}`.slice(0, 160), lastSyncedAt: /* @__PURE__ */ new Date() } }
@@ -7801,11 +8020,12 @@ oauthCallbackRouter.all(
         platform: "instagram",
         success: false,
         errorCode: denied ? "access_denied" : "provider_error",
-        message: denied ? "Meta authorization was cancelled. You can continue using Public Analytics without connecting." : "Meta could not complete authorization. Please try again."
+        message: denied ? "Instagram authorization was cancelled. You can continue using Public Analytics without connecting." : "Instagram could not complete authorization. Please try again."
       });
       return;
     }
-    const code = typeof req.query.code === "string" ? req.query.code.trim() : "";
+    const rawCode = typeof req.query.code === "string" ? req.query.code : "";
+    const code = normalizeInstagramAuthCode(rawCode);
     const state = typeof req.query.state === "string" ? req.query.state.trim() : "";
     if (!code || code.length > 2048 || !state || state.length > 128) {
       logSecurityEvent(
@@ -7822,12 +8042,12 @@ oauthCallbackRouter.all(
       });
       return;
     }
-    if (!env2.metaAppId || !env2.metaAppSecret || !isPersistentTokenEncryptionConfigured()) {
+    if (!env2.metaAppId || !env2.metaAppSecret || !env2.metaLoginConfigId || !META_LOGIN_CONFIG_ID_RE.test(env2.metaLoginConfigId) || !isPersistentTokenEncryptionConfigured()) {
       sendCallbackHtml(res, 400, {
         platform: "instagram",
         success: false,
         errorCode: "not_configured",
-        message: "Meta OAuth is not configured on this server yet."
+        message: "Instagram API with Unified Login is not configured on this server yet."
       });
       return;
     }
@@ -7851,25 +8071,41 @@ oauthCallbackRouter.all(
         cookieNonce,
         currentSessionTokenHash
       });
-      const tokens = await exchangeMetaAuthCode({
+      const tokens = await exchangeMetaUnifiedAuthCode({
         code,
-        codeVerifier: consumed.codeVerifier,
         redirectUri: consumed.redirectUri,
         appId: env2.metaAppId,
         appSecret: env2.metaAppSecret,
-        isBusinessConfigFlow: Boolean(env2.metaLoginConfigId)
+        apiVersion: env2.instagramApiVersion
       });
       let igAccount;
       try {
-        igAccount = await fetchConnectedInstagramAccount(tokens.accessToken);
+        igAccount = await fetchConnectedInstagramAccount(
+          tokens.accessToken,
+          fetch,
+          env2.instagramApiVersion
+        );
       } catch (acctErr) {
-        if (acctErr instanceof InstagramApiError && acctErr.code === "account_not_found") {
-          await revokeMetaPermissions(tokens.accessToken);
+        if (acctErr instanceof InstagramApiError && (acctErr.code === "account_not_found" || acctErr.code === "unsupported_account_type")) {
+          logSecurityEvent(
+            "warn",
+            "oauth_callback_failed",
+            {
+              platform: "instagram",
+              stage: "account_lookup",
+              reason: acctErr.code,
+              tokenTypeCategory: tokens.diagnostics.tokenTypeCategory,
+              tokenValid: tokens.diagnostics.isValid,
+              assignedInstagramTargetCount: tokens.diagnostics.assignedInstagramTargetCount
+            },
+            logIpKey
+          );
+          await revokeInstagramPermissions();
           sendCallbackHtml(res, 400, {
             platform: "instagram",
             success: false,
-            errorCode: "instagram_account_not_found",
-            message: "No Instagram Creator or Business account linked to a Facebook Page was found."
+            errorCode: acctErr.code === "unsupported_account_type" ? "unsupported_account_type" : "instagram_account_not_found",
+            message: acctErr.message
           });
           return;
         }
@@ -7880,7 +8116,7 @@ oauthCallbackRouter.all(
       const now = /* @__PURE__ */ new Date();
       const igSetFields = {
         accountLabel: `@${igAccount.username}`.slice(0, 160),
-        accountType: "business",
+        accountType: igAccount.accountType,
         scopes: tokens.grantedScopes,
         accessTokenEncrypted,
         tokenType: tokens.tokenType,
@@ -7888,7 +8124,10 @@ oauthCallbackRouter.all(
         status: "active",
         lastRefreshedAt: now
       };
-      const igUnsetFields = { revokedAt: 1 };
+      const igUnsetFields = {
+        revokedAt: 1,
+        refreshTokenEncrypted: 1
+      };
       if (tokens.expiresAt) {
         igSetFields.tokenExpiresAt = tokens.expiresAt;
       } else {

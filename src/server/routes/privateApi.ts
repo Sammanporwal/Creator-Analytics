@@ -57,13 +57,15 @@ import {
   validateInstagramDateRange,
 } from '../services/instagramAnalyticsService.js';
 import { instagramSnapshotCache } from '../services/instagramSnapshotCache.js';
+import { META_LOGIN_CONFIG_ID_RE } from '../config/env.js';
 import {
   InstagramOAuthError,
   createInstagramAuthorizationRequest,
+  evaluateInstagramConnectionRecord,
+  getMetaUnifiedAuthEndpoint,
   getValidInstagramAccessToken,
-  instagramTokenAad,
   resolveInstagramRedirectUri,
-  revokeMetaPermissions,
+  revokeInstagramPermissions,
 } from '../services/instagramOAuthService.js';
 import {
   buildConfigDiagnostics,
@@ -137,24 +139,20 @@ const PLATFORM_OAUTH_SPECS: Record<
     ],
   },
   instagram: {
-    providerName: 'Meta OAuth for Instagram Professional Accounts',
-    accountRequirement: 'Eligible Instagram Creator or Business account linked to a Facebook Page.',
-    authorizationEndpoint: 'https://www.facebook.com/v21.0/dialog/oauth',
+    providerName: 'Instagram API with Unified Login',
+    accountRequirement:
+      'Eligible Instagram Professional account assigned in a Meta Business Portfolio (no Facebook Page required).',
+    authorizationEndpoint: getMetaUnifiedAuthEndpoint(),
     callbackPath: OAUTH_CALLBACK_PATHS.instagram,
     scopes: [
       {
         scope: ALLOWED_READONLY_SCOPES.instagram[0],
-        label: 'Read basic professional profile information and media metadata (read-only).',
+        label: 'Read assigned Instagram Professional profile details, follower count, and media list (read-only).',
         readOnly: true,
       },
       {
         scope: ALLOWED_READONLY_SCOPES.instagram[1],
-        label: 'Read reach, saves, shares, and account insights where permitted (read-only).',
-        readOnly: true,
-      },
-      {
-        scope: ALLOWED_READONLY_SCOPES.instagram[2],
-        label: 'Discover the Facebook Page linked to your Instagram Professional account (read-only).',
+        label: 'Read views, reach, engagement, profile activity, saves, and shares where supported (read-only).',
         readOnly: true,
       },
     ],
@@ -396,11 +394,15 @@ function handleYouTubeEndpointError(res: Response, err: unknown, pathLabel: stri
 function handleInstagramEndpointError(res: Response, err: unknown, pathLabel: string) {
   if (err instanceof InstagramOAuthError) {
     const status =
-      err.code === 'token_revoked' || err.code === 'account_not_found'
+      err.code === 'token_revoked' ||
+      err.code === 'account_not_found' ||
+      err.code === 'reauth_required'
         ? 401
-        : err.code === 'not_configured'
-          ? 501
-          : 502;
+        : err.code === 'unsupported_account_type' || err.code === 'missing_required_scope'
+          ? 403
+          : err.code === 'not_configured'
+            ? 501
+            : 502;
     res.status(status).json({
       ok: false,
       accessMode: 'connected',
@@ -445,6 +447,8 @@ privateApiRouter.all('/oauth/status', allowMethods(['GET']), privateApiLimiter, 
     accountLabel: string;
     scopes: string[];
     status: string;
+    tokenType?: string | null;
+    tokenExpiresAt?: Date | null;
     analyticsPermissionGranted?: boolean;
     lastRefreshedAt?: string | null;
     lastSyncedAt?: string | null;
@@ -470,6 +474,8 @@ privateApiRouter.all('/oauth/status', allowMethods(['GET']), privateApiLimiter, 
             accountLabel: 1,
             scopes: 1,
             status: 1,
+            tokenType: 1,
+            tokenExpiresAt: 1,
             analyticsPermissionGranted: 1,
             lastRefreshedAt: 1,
             lastSyncedAt: 1,
@@ -480,6 +486,8 @@ privateApiRouter.all('/oauth/status', allowMethods(['GET']), privateApiLimiter, 
           accountLabel: d.accountLabel,
           scopes: d.scopes,
           status: d.status,
+          tokenType: d.tokenType || null,
+          tokenExpiresAt: d.tokenExpiresAt || null,
           analyticsPermissionGranted: Boolean(d.analyticsPermissionGranted),
           lastRefreshedAt: d.lastRefreshedAt ? d.lastRefreshedAt.toISOString() : null,
           lastSyncedAt: d.lastSyncedAt ? d.lastSyncedAt.toISOString() : null,
@@ -494,8 +502,28 @@ privateApiRouter.all('/oauth/status', allowMethods(['GET']), privateApiLimiter, 
   }
 
   const youtubeConfigured = Boolean(env.youtubeClientId && env.youtubeClientSecret);
-  const instagramConfigured = Boolean(env.metaAppId && env.metaAppSecret);
+  const instagramConfigured = Boolean(
+    env.metaAppId &&
+      env.metaAppSecret &&
+      env.metaLoginConfigId &&
+      META_LOGIN_CONFIG_ID_RE.test(env.metaLoginConfigId)
+  );
   const appUrlConfigured = Boolean(env.appUrl);
+
+  const ytActiveRaw = activeConnections.find((c) => c.platform === 'youtube') || null;
+  const igActiveRaw = activeConnections.find((c) => c.platform === 'instagram') || null;
+  const igEval = igActiveRaw ? evaluateInstagramConnectionRecord(igActiveRaw) : null;
+  const igConnected = Boolean(igActiveRaw && igEval?.valid);
+  const igReauthRequired = Boolean(igActiveRaw && igEval && !igEval.valid);
+
+  const toPublicConnection = (c: (typeof activeConnections)[number]) => ({
+    accountLabel: c.accountLabel,
+    scopes: c.scopes,
+    status: c.status,
+    analyticsPermissionGranted: c.analyticsPermissionGranted,
+    lastRefreshedAt: c.lastRefreshedAt,
+    lastSyncedAt: c.lastSyncedAt,
+  });
 
   res.json({
     ok: true,
@@ -507,15 +535,25 @@ privateApiRouter.all('/oauth/status', allowMethods(['GET']), privateApiLimiter, 
         ...PLATFORM_OAUTH_SPECS.youtube,
         configured: youtubeConfigured && encryptionConfigured && appUrlConfigured,
         credentialsPresent: youtubeConfigured,
-        connected: activeConnections.some((c) => c.platform === 'youtube'),
-        activeConnection: activeConnections.find((c) => c.platform === 'youtube') || null,
+        connected: Boolean(ytActiveRaw),
+        activeConnection: ytActiveRaw ? toPublicConnection(ytActiveRaw) : null,
       },
       instagram: {
         ...PLATFORM_OAUTH_SPECS.instagram,
+        authorizationEndpoint: getMetaUnifiedAuthEndpoint(env.instagramApiVersion),
         configured: instagramConfigured && encryptionConfigured && appUrlConfigured,
         credentialsPresent: instagramConfigured,
-        connected: activeConnections.some((c) => c.platform === 'instagram'),
-        activeConnection: activeConnections.find((c) => c.platform === 'instagram') || null,
+        connected: igConnected,
+        reauthRequired: igReauthRequired,
+        status: igConnected
+          ? 'connected'
+          : igReauthRequired
+            ? 'reauth_required'
+            : 'disconnected',
+        ...(igReauthRequired && igEval
+          ? { reauthReason: igEval.reason }
+          : {}),
+        activeConnection: igConnected && igActiveRaw ? toPublicConnection(igActiveRaw) : null,
       },
     },
   });
@@ -629,13 +667,19 @@ privateApiRouter.all(
         const igDoc = docs.find((d) => d.platform === 'instagram');
         if (igDoc) {
           try {
+            const env = getServerEnv();
             const igToken = await getValidInstagramAccessToken({
               accountId: String(igDoc._id),
               sessionOwnerId: session.sessionOwnerId,
             });
             const probe = await testInstagramConnection(
               igToken.accessToken,
-              igToken.externalAccountId
+              igToken.externalAccountId,
+              fetch,
+              env.instagramApiVersion,
+              env.metaAppId && env.metaAppSecret
+                ? { appId: env.metaAppId, appSecret: env.metaAppSecret }
+                : undefined
             );
             const insightsCheck = probe.checks.find((c) => c.id === 'insights');
             const accountCheck = probe.checks.find((c) => c.id === 'account');
@@ -708,7 +752,12 @@ privateApiRouter.all('/oauth/:platform/authorize', allowMethods(['POST']), priva
   const credentialsPresent =
     platform === 'youtube'
       ? Boolean(env.youtubeClientId && env.youtubeClientSecret)
-      : Boolean(env.metaAppId && env.metaAppSecret);
+      : Boolean(
+          env.metaAppId &&
+            env.metaAppSecret &&
+            env.metaLoginConfigId &&
+            META_LOGIN_CONFIG_ID_RE.test(env.metaLoginConfigId)
+        );
   const encryptionReady = isPersistentTokenEncryptionConfigured();
   const appUrlReady = Boolean(env.appUrl);
 
@@ -777,10 +826,11 @@ privateApiRouter.all('/oauth/:platform/authorize', allowMethods(['POST']), priva
           })
         : await createInstagramAuthorizationRequest({
             appId: env.metaAppId!,
+            configId: env.metaLoginConfigId!,
             redirectUri: resolveInstagramRedirectUri(),
             sessionOwnerId,
             existingSessionTokenHash,
-            configId: env.metaLoginConfigId || undefined,
+            apiVersion: env.instagramApiVersion,
           });
 
     const secureCookie = env.isProduction || req.secure;
@@ -833,28 +883,8 @@ privateApiRouter.all(
       let providerRevoked = false;
 
       if (platform === 'instagram') {
-        const ownedIgDocs = await ConnectedAccountModel.find({
-          _id: mongoose.trusted({ $in: session.connectedAccountIds }),
-          sessionOwnerId: session.sessionOwnerId,
-          platform: 'instagram',
-          status: 'active',
-        })
-          .select('+accessTokenEncrypted sessionOwnerId')
-          .lean();
-
-        const revokeTasks = ownedIgDocs.map(async (doc) => {
-          if (!doc.accessTokenEncrypted) return false;
-          try {
-            const token = decryptSecret(doc.accessTokenEncrypted, instagramTokenAad(doc.sessionOwnerId));
-            return await revokeMetaPermissions(token);
-          } catch {
-            return false;
-          }
-        });
-        const settled = await Promise.allSettled(revokeTasks);
-        providerRevoked = settled.some(
-          (entry) => entry.status === 'fulfilled' && entry.value === true
-        );
+        const revokeRes = await revokeInstagramPermissions();
+        providerRevoked = revokeRes.revoked;
       }
 
       if (platform === 'youtube') {
@@ -950,7 +980,9 @@ privateApiRouter.all(
         providerRevoked,
         note: providerRevoked
           ? 'Authorization revoked with the provider, encrypted tokens cleared, and local session ended.'
-          : 'Local access revoked and encrypted tokens cleared. To remove the grant completely on the provider side, also revoke CreatorPulse in your Google or Meta account security settings.',
+          : platform === 'instagram'
+            ? 'Local Instagram access revoked, encrypted tokens cleared, and cached data invalidated. To remove access completely on Meta, revoke CreatorPulse under Meta Settings -> Business Integrations.'
+            : 'Local access revoked and encrypted tokens cleared. To remove the grant completely on the provider side, also revoke CreatorPulse in your Google account security settings.',
       });
     } catch (err) {
       logSecurityEvent('error', 'api_error', {
@@ -1303,7 +1335,7 @@ privateApiRouter.all(
 );
 
 /**
- * Live Instagram Professional account profile & counts via Meta Graph API v21.0.
+ * Live Instagram Professional account profile & counts via Meta Unified Login (graph.facebook.com).
  * Cached per owner/account in memory + Redis with single-flight coalescing.
  */
 privateApiRouter.all(
@@ -1327,7 +1359,13 @@ privateApiRouter.all(
           accountId: account.id,
           forceRefresh,
         },
-        () => fetchConnectedInstagramAccount(tokenResult.accessToken)
+        () =>
+          fetchConnectedInstagramAccount(
+            tokenResult.accessToken,
+            fetch,
+            getServerEnv().instagramApiVersion,
+            tokenResult.externalAccountId
+          )
       );
       if (cached.cacheStatus === 'fresh') {
         await ConnectedAccountModel.updateOne(
@@ -1363,7 +1401,7 @@ privateApiRouter.all(
 );
 
 /**
- * Live Instagram daily account insights via Meta Graph API v21.0 (max 30 days per Meta request).
+ * Live Instagram daily account insights via Meta Unified Login (max 30 days per Meta request).
  * Cached per owner/account/range in memory + Redis.
  */
 privateApiRouter.all(
@@ -1388,7 +1426,7 @@ privateApiRouter.all(
           accessMode: 'connected',
           errorCode: 'missing_permission',
           error:
-            'Instagram insights permission (instagram_manage_insights) was not granted or is pending Meta App Review.',
+            'Instagram insights permission (instagram_manage_insights) was not granted or is awaiting Meta App Review.',
         });
         return;
       }
@@ -1404,7 +1442,9 @@ privateApiRouter.all(
           fetchInstagramDailyInsights(
             tokenResult.accessToken,
             tokenResult.externalAccountId,
-            { startDate: range.startDate, endDate: range.endDate }
+            { startDate: range.startDate, endDate: range.endDate },
+            fetch,
+            getServerEnv().instagramApiVersion
           )
       );
       if (cached.cacheStatus === 'fresh') {
@@ -1434,7 +1474,7 @@ privateApiRouter.all(
 );
 
 /**
- * Live Instagram recent posts/Reels & per-media insights via Meta Graph API v21.0.
+ * Live Instagram recent posts/Reels & per-media insights via Meta Unified Login.
  */
 privateApiRouter.all(
   '/analytics/instagram/media',
@@ -1464,7 +1504,9 @@ privateApiRouter.all(
           fetchInstagramMediaWithInsights(
             tokenResult.accessToken,
             tokenResult.externalAccountId,
-            limit
+            limit,
+            fetch,
+            getServerEnv().instagramApiVersion
           )
       );
       res.json({
@@ -1504,9 +1546,15 @@ privateApiRouter.all(
         accountId: account.id,
         sessionOwnerId: account.sessionOwnerId,
       });
+      const env = getServerEnv();
       const probe = await testInstagramConnection(
         tokenResult.accessToken,
-        tokenResult.externalAccountId
+        tokenResult.externalAccountId,
+        fetch,
+        env.instagramApiVersion,
+        env.metaAppId && env.metaAppSecret
+          ? { appId: env.metaAppId, appSecret: env.metaAppSecret }
+          : undefined
       );
       res.json({
         ok: true,
@@ -1574,7 +1622,12 @@ privateApiRouter.all(
         accountId: account.id,
         sessionOwnerId: account.sessionOwnerId,
       });
-      const igAccount = await fetchConnectedInstagramAccount(tokenResult.accessToken);
+      const igAccount = await fetchConnectedInstagramAccount(
+        tokenResult.accessToken,
+        fetch,
+        getServerEnv().instagramApiVersion,
+        tokenResult.externalAccountId
+      );
       await ConnectedAccountModel.updateOne(
         { _id: account.id, sessionOwnerId: account.sessionOwnerId, platform: 'instagram' },
         { $set: { accountLabel: `@${igAccount.username}`.slice(0, 160), lastSyncedAt: new Date() } }
@@ -1649,7 +1702,12 @@ privateApiRouter.all(
         accountId: account.id,
         sessionOwnerId: account.sessionOwnerId,
       });
-      const igAccount = await fetchConnectedInstagramAccount(tokenResult.accessToken);
+      const igAccount = await fetchConnectedInstagramAccount(
+        tokenResult.accessToken,
+        fetch,
+        getServerEnv().instagramApiVersion,
+        tokenResult.externalAccountId
+      );
       await ConnectedAccountModel.updateOne(
         { _id: account.id, sessionOwnerId: account.sessionOwnerId, platform: 'instagram' },
         { $set: { accountLabel: `@${igAccount.username}`.slice(0, 160), lastSyncedAt: new Date() } }

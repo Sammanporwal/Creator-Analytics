@@ -734,7 +734,9 @@ async function runTests() {
     mapOAuthErrorCodeToMessage('constructor'),
     'Authorization could not be completed safely. Please try again.'
   );
-  assert.ok(mapOAuthErrorCodeToMessage('instagram_account_not_found').includes('Facebook Page'));
+  assert.ok(mapOAuthErrorCodeToMessage('instagram_account_not_found').includes('Business Portfolio'));
+  assert.ok(mapOAuthErrorCodeToMessage('unsupported_account_type').includes('Creator and Business'));
+  assert.ok(mapOAuthErrorCodeToMessage('reauth_required').includes('Meta Unified Login'));
   passed++;
 
   // 13. Daily YouTube analytics metadata, 7/28/90-day windows, sorting, and no fabricated missing days
