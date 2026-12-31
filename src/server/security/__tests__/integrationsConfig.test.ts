@@ -125,7 +125,9 @@ async function runTests() {
   assert.strictEqual(authUrl.searchParams.get('config_id'), '987654321012345');
   assert.strictEqual(authUrl.searchParams.get('redirect_uri'), 'https://creatorpulse-nywf.onrender.com/auth/callback/instagram');
   assert.strictEqual(authUrl.searchParams.get('response_type'), 'code');
+  assert.strictEqual(authUrl.searchParams.get('override_default_response_type'), 'true');
   assert.strictEqual(authUrl.searchParams.get('display'), 'popup');
+  assert.strictEqual(authUrl.searchParams.get('prompt'), 'login');
   assert.strictEqual(authUrl.searchParams.get('state'), 'M'.repeat(43));
   assert.strictEqual(authUrl.searchParams.has('scope'), false, 'Must omit raw scope when using config_id');
   assert.strictEqual(authUrl.searchParams.has('code_challenge'), false, 'Must not send undocumented PKCE params');

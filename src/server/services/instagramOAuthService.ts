@@ -203,7 +203,9 @@ export function buildMetaUnifiedLoginAuthUrl(params: {
   url.searchParams.set('config_id', params.configId);
   url.searchParams.set('redirect_uri', params.redirectUri);
   url.searchParams.set('response_type', 'code');
+  url.searchParams.set('override_default_response_type', 'true');
   url.searchParams.set('display', 'popup');
+  url.searchParams.set('prompt', 'login');
   url.searchParams.set('state', params.state);
   return url.toString();
 }
